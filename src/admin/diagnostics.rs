@@ -163,10 +163,11 @@ impl Admin {
         self.phone_probe().await;
         let link = diag().link();
         if link.wifi == "active" && diag::now_ms().saturating_sub(link.updated_ms) > 30_000 {
+            diag().link_step("wifi", "idle", "尚未收到 CarPlay 控制连接；手机关联状态尚未确认");
             diag().link_fail(
-                "wifi",
+                "carplay",
                 "30 秒内未收到 iPhone 的 CarPlay 控制连接",
-                "此超时不能单独证明 Wi‑Fi 未关联。确认手机 Wi‑Fi 和网络选择，然后点“连接 iPhone”重试。",
+                "未建立的是 CarPlay 控制连接，不能据此判定 Wi‑Fi 未关联。请在 iPhone 确认 CarPlay 提示，再点“重新连接”。",
             );
         }
         let phone = self.sys.lock().unwrap().phone.clone();

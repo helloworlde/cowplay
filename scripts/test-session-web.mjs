@@ -56,8 +56,10 @@ checks.push('incoming frames with blocked decoder trigger recovery and then clea
 await click('#r-sheet');await click('#sheet-stop');assert.equal((await fixture({})).cmds.filter(x=>x.cmd==='disconnect').length,0);await confirmation(b);await b.wait(()=>b.evaluate("document.body.dataset.view==='connect'"),'stopped');assert.equal((await fixture({})).cmds.filter(x=>x.cmd==='disconnect').length,1);checks.push('explicit confirmation before full disconnect');
 // Adding an iPhone from the stopped home reopens the video channel: the new phone's picture appears with no extra tap.
 {const ws0=(await fixture({})).wsAttempts;
- await b.wait(()=>b.evaluate("!!document.querySelector('#c-body .choice.add')"),'add row on the stopped home');await b.evaluate("document.querySelector('#c-body .choice.add').click()");await confirmation(b);
+ await b.wait(()=>b.evaluate("!!document.querySelector('#c-body .choice.add')"),'add row on the stopped home');await b.evaluate("document.querySelector('#c-body .choice.add').click()");
+ assert.equal(await b.evaluate("!!document.querySelector('.action-confirmation[open]')"),false,'an acknowledged stop leaves no live operation to interrupt; adding starts with one explicit click');
  await b.wait(async()=>(await fixture({})).cmds.some(x=>x.cmd==='openPairWindow'),'add from the stopped home');
+ assert.equal((await fixture({})).cmds.filter(x=>x.cmd==='openPairWindow').length,1,'one click opens exactly one pairing window');
  await b.wait(async()=>(await fixture({})).wsAttempts>ws0,'adding reopens the video channel');await b.wait(()=>b.evaluate("document.body.dataset.scene==='window'"),'add scene');
  await fixture({phase:'closed',open:false,mode:'session'});await b.wait(()=>b.evaluate("document.body.dataset.view==='session'"),'picture after adding from the stopped home');
  checks.push('adding a phone after a disconnect reaches the picture without another tap');

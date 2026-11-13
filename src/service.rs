@@ -104,14 +104,32 @@ where F: FnMut(tokio::sync::watch::Receiver<bool>) -> Fut, Fut: std::future::Fut
         }
     }
 }
+#[derive(Clone, Default)]
+struct RecoveryIntent { stopped: bool, blocked_phone: Option<String> }
+impl RecoveryIntent {
+    fn capture(stopped: bool, hub: &Hub) -> Self {
+        Self { stopped, blocked_phone: (!hub.phones.automatic_retry_allowed()).then(||hub.phones.snapshot().device).flatten() }
+    }
+    fn restore(&self, stopped: &std::sync::atomic::AtomicBool, hub: &Hub) -> crate::RuntimeResult<()> {
+        if self.stopped {
+            stopped.store(true,std::sync::atomic::Ordering::Release);
+            hub.pause_phone()?;
+        }
+        let selection=hub.phones.snapshot();
+        if self.blocked_phone.is_some() && self.blocked_phone==selection.device {
+            hub.phones.block_automatic_retry(&selection);
+        }
+        Ok(())
+    }
+}
 pub async fn serve(path: &str, signals: tokio::sync::watch::Receiver<bool>) -> crate::RuntimeResult<()> {
-    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    recover_runtime(signals, |signals| serve_once(path, signals, stopped.clone())).await
+    let intent = std::sync::Arc::new(std::sync::Mutex::new(RecoveryIntent::default()));
+    recover_runtime(signals, |signals| serve_once(path, signals, intent.clone())).await
 }
 async fn serve_once(
     path: &str,
     mut signals: tokio::sync::watch::Receiver<bool>,
-    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    intent: std::sync::Arc<std::sync::Mutex<RecoveryIntent>>,
 ) -> crate::RuntimeResult<()> {
     let mut config: Config = serde_json::from_slice(&settings::read(path, 32768)?)?;
     let openwrt = config.host().is_openwrt();
@@ -192,10 +210,7 @@ async fn serve_once(
         display,
         openwrt,
     )?;
-    if stopped.load(std::sync::atomic::Ordering::Acquire) {
-        admin.stopped.store(true, std::sync::atomic::Ordering::Release);
-        hub.pause_phone()?;
-    }
+    intent.lock().unwrap().clone().restore(&admin.stopped,&hub)?;
     {
         use der::Encode;
         let cert = f50_core::mfi::public_certificate(identity.certificate()).map_err(|e|format!("运行时 CarPlay 公开证书解析失败：{e:?}"))?.to_der()?;
@@ -332,7 +347,7 @@ async fn serve_once(
     f50_server::diag_log!(Info, "web", "service stopped; draining persistent diagnostics");
     let _ = f50_server::diag::diag().shutdown_sink(shutdown_deadline).await;
     // HTTP may accept a final disconnect/cancel while the old instance drains.
-    stopped.store(admin.user_stopped(), std::sync::atomic::Ordering::Release);
+    *intent.lock().unwrap() = RecoveryIntent::capture(admin.user_stopped(),&hub);
     result
 }
 
@@ -360,6 +375,23 @@ async fn finish_vehicle_worker(mut worker: tokio::task::JoinHandle<()>, deadline
 #[cfg(test)]
 mod ui_policy_tests {
     use super::*;
+    #[test]
+    fn runtime_rebuild_preserves_stop_and_trust_block_until_an_explicit_selection() {
+        let device="/org/bluez/hci0/dev_00_11_22_33_44_55";
+        for user_stopped in [false,true] {
+            let phones=f50_server::phones::Phones::new(None,None);phones.initialize(Some(device)).unwrap();
+            let (hub,_)=Hub::with_phones("123456".into(),"https://test.invalid".into(),phones);
+            hub.phones.block_automatic_retry(&hub.phones.snapshot());
+            let intent=RecoveryIntent::capture(user_stopped,&hub);
+            let phones=f50_server::phones::Phones::new(None,None);phones.initialize(Some(device)).unwrap();
+            let (next,_)=Hub::with_phones("123456".into(),"https://test.invalid".into(),phones);
+            let stopped=std::sync::atomic::AtomicBool::new(false);intent.restore(&stopped,&next).unwrap();
+            assert_eq!(stopped.load(std::sync::atomic::Ordering::Acquire),user_stopped,"trust failure is not a user disconnect");
+            assert!(!next.phones.automatic_retry_allowed());assert!(!next.phones.snapshot().admission);
+            let epoch=next.phones.pause().unwrap();let candidate=next.phones.prepare(device).unwrap();next.phones.select(candidate,epoch,||Ok(())).unwrap();
+            assert!(next.phones.automatic_retry_allowed(),"a user selection clears the carried trust failure");
+        }
+    }
     #[tokio::test(start_paused = true)]
     async fn runtime_recovery_backoff_is_capped_and_configuration_errors_do_not_loop() {
         use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};

@@ -135,7 +135,7 @@ try{
  assert.deepEqual([...released].sort(),[0,1]);
  assert.deepEqual(browserErrors,[]);
  console.log(JSON.stringify({passed:true,synthetic:true,checks:['slow-first-frame-keeps-decoder','closed-fallback-recovers-same-config','tap-release-keeps-coordinates','letterbox-drag-cancels','quick-tap-before-frame','cancel-before-slot-reuse','two-touch-release'],browserWarnings,...result}));
-}finally{ws?.close();chrome.kill('SIGTERM');await new Promise(r=>chrome.exitCode===null?chrome.once('exit',r):r());server.close();}
+}finally{ws?.close();chrome.kill('SIGTERM');await new Promise(r=>chrome.exitCode===null&&chrome.signalCode===null?chrome.once('exit',r):r());server.close();}
 
 await import('./test-session-web.mjs');
 await import('./test-connect-web.mjs');

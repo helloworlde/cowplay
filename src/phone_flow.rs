@@ -17,7 +17,13 @@ pub(crate) async fn wait_current(hub: &Hub, epoch: u64, delay: Duration) -> bool
 }
 pub(crate) async fn invite_locked(manager: &Manager, hub: &Hub, epoch: u64) -> crate::RuntimeResult<()> {
     current(hub, epoch)?;
-    tokio::select! {biased;_=hub.phones.changed_since(epoch)=>Err(SUPERSEDED.into()),r=manager.connect()=>{current(hub,epoch)?;r}}
+    let result = tokio::select! {biased;_=hub.phones.changed_since(epoch)=>Err(SUPERSEDED.into()),r=manager.connect()=>{current(hub,epoch)?;r}};
+    let selection = hub.phones.snapshot();
+    if selection.epoch == epoch && result.as_ref().is_err_and(|e|e.to_string().contains("br-connection-key-missing")) {
+        hub.phones.block_automatic_retry(&selection);
+        diag().link_fail("bluetooth","蓝牙绑定密钥不一致，需要重新配对","先在 iPhone 的设置 › 通用 › CarPlay 中忽略此车，再在两端忘记蓝牙设备并重新配对；自动重试已停止。");
+    }
+    result
 }
 pub(crate) async fn stop_locked(manager: &Manager, hub: &Hub, epoch: u64) -> crate::RuntimeResult<()> {
     current(hub, epoch)?;
@@ -97,7 +103,7 @@ async fn connect_paired(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&str, epoch
         invite_with_retry(manager, hub, epoch).await
     }.await;
     if let Err(error)=result {
-        if hub.phones.is_current(epoch) && !error.to_string().contains(SUPERSEDED) && manager.selected_phone().as_deref()==Some(device) {
+        if hub.phones.is_current(epoch) && hub.phones.automatic_retry_allowed() && !error.to_string().contains(SUPERSEDED) && manager.selected_phone().as_deref()==Some(device) {
             diag().link_fail("bluetooth",format!("配对成功，但自动连接未完成：{error}"),"点“重新连接”，或在 iPhone 列表里选择这台手机。");
         }
     }
@@ -171,7 +177,9 @@ pub async fn connect(
     current(hub, epoch)?;
     if let Err(e) = &result {
         let text = e.to_string();
-        let title = if text.contains("Timeout") || text.contains("timed out") {
+        let title = if text.contains("br-connection-key-missing") {
+            "蓝牙绑定密钥不一致，需要重新配对".to_owned()
+        } else if text.contains("Timeout") || text.contains("timed out") {
             "所选 iPhone 没有响应蓝牙连接，请确认手机已解锁且蓝牙已开启".to_owned()
         } else {
             format!("连接所选手机未完成：{text}")
@@ -179,7 +187,7 @@ pub async fn connect(
         diag().link_fail(
             "bluetooth",
             title,
-            "确认手机在附近后重试；也可以选择另一部已保存手机或配对新 iPhone。",
+            if text.contains("br-connection-key-missing") {"先在 iPhone 的设置 › 通用 › CarPlay 中忽略此车，再在两端忘记蓝牙设备并重新配对；自动重试已停止。"} else {"确认手机在附近后重试；也可以选择另一部已保存手机或配对新 iPhone。"},
         );
     }
     result

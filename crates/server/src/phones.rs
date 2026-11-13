@@ -24,6 +24,7 @@ struct State {
     record: Option<Controller>,
     base: Option<PathBuf>,
     memory: BTreeMap<String, Option<Controller>>,
+    retry_blocked: Option<u64>,
 }
 pub struct Phones {
     state: Mutex<State>,
@@ -84,6 +85,7 @@ impl Phones {
                 record,
                 base,
                 memory: BTreeMap::new(),
+                retry_blocked: None,
             }),
             changes: watch::channel(0).0,
             operation: Default::default(),
@@ -190,16 +192,31 @@ impl Phones {
         }
     }
     pub fn pause(&self) -> io::Result<u64> {
-        self.pause_expected(None)
+        self.pause_expected(None, false)
+    }
+    /// A trust failure needs a user decision, not another automatic invitation of this epoch.
+    pub fn block_automatic_retry(&self, snapshot: &Snapshot) {
+        let mut s = self.state.lock().unwrap();
+        if s.current.epoch == snapshot.epoch && s.current.device == snapshot.device {
+            s.retry_blocked = Some(snapshot.epoch);
+        }
+    }
+    pub fn automatic_retry_allowed(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.retry_blocked != Some(s.current.epoch)
     }
     pub fn pause_if_current(&self, epoch:u64) -> io::Result<u64> {
-        self.pause_expected(Some(epoch))
+        self.pause_expected(Some(epoch), false)
     }
-    fn pause_expected(&self, expected:Option<u64>) -> io::Result<u64> {
+    pub fn pause_automatically(&self, epoch:u64) -> io::Result<u64> {
+        self.pause_expected(Some(epoch), true)
+    }
+    fn pause_expected(&self, expected:Option<u64>, automatic:bool) -> io::Result<u64> {
         let mut s = self.state.lock().unwrap();
         if expected.is_some_and(|epoch|epoch!=s.current.epoch) {
             return Err(io::Error::other("此操作已被新的手机选择替代"));
         }
+        let blocked = s.retry_blocked == Some(s.current.epoch);
         s.current.epoch = s
             .current
             .epoch
@@ -207,6 +224,7 @@ impl Phones {
             .ok_or_else(|| io::Error::other("phone generation exhausted"))?;
         s.current.admission = false;
         let epoch = s.current.epoch;
+        if automatic && blocked { s.retry_blocked = Some(epoch); }
         self.changes.send_replace(epoch);
         Ok(epoch)
     }
@@ -264,6 +282,10 @@ impl Phones {
             .filter(|(known, _)| known == id)
             .map(|(_, key)| *key)
     }
+    pub fn has_record(&self, snapshot: &Snapshot) -> bool {
+        let s = self.state.lock().unwrap();
+        s.current.epoch == snapshot.epoch && s.current.device == snapshot.device && s.record.is_some()
+    }
     pub fn save(&self, snapshot: &Snapshot, id: &[u8], key: &[u8; 32]) -> io::Result<()> {
         let mut s = self.state.lock().unwrap();
         if s.current.epoch != snapshot.epoch
@@ -284,6 +306,7 @@ impl Phones {
         }
         let record = Some((id.to_vec(), *key));
         s.record = record.clone();
+        s.retry_blocked = None;
         if let Some(device) = &snapshot.device {
             s.memory.insert(device.clone(), record);
         }
@@ -325,6 +348,22 @@ mod tests {
         assert!(!phones.snapshot().admission);
         assert!(phones.handoff(epoch, device));
         phones.snapshot()
+    }
+    #[test]
+    fn trust_failure_blocks_only_its_automatic_retries_until_a_new_user_selection() {
+        let phones=Phones::new(None,None);
+        let a=selected(&phones,A);
+        phones.block_automatic_retry(&a);
+        assert!(!phones.automatic_retry_allowed());
+        let b=selected(&phones,B);
+        assert!(phones.automatic_retry_allowed());
+        phones.block_automatic_retry(&a);
+        assert!(phones.automatic_retry_allowed(),"late failures from A cannot stop B");
+        phones.block_automatic_retry(&b);
+        assert!(!phones.automatic_retry_allowed());
+        phones.save(&b,b"synthetic-new-controller",&[4;32]).unwrap();
+        assert!(phones.automatic_retry_allowed(),"successful authenticated pair setup repairs this generation");
+        assert!(phones.has_record(&b));
     }
     #[test]
     fn stale_auto_connect_cannot_advance_a_newer_phone_selection() {

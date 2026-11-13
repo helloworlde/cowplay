@@ -715,14 +715,23 @@ async fn connection(
                 });
                 crate::diag_echo!(Debug, "carplay", "info plist={parse} query={} query_txt={query_txt} qualifier_array={} body_txt={} audio_formats={} audio_latencies={} limit_reached={}",query.is_some(),qualifiers.is_some(),has("txtAirPlay"),has("audioFormats"),has("audioLatencies"),info_observations == 8);
             }
+            let mut unknown_controller = false;
             let decision = bounded(
                 auth.handle(
                     request,
                     credentials.mfi.as_ref(),
-                    |id| hub.phones.lookup(&selection, id),
+                    |id| {
+                        let key = hub.phones.lookup(&selection, id);
+                        unknown_controller = key.is_none();
+                        key
+                    },
                     started.elapsed().as_millis() as u64,
                 )
                 .inspect_err(|e| {
+                    // A corrupt/forged verify packet must not stop retries of a trusted phone.
+                    if stage == "PAIR_VERIFY" && unknown_controller && !hub.phones.has_record(&selection) && matches!(e, f50_core::Error::Authentication) {
+                        hub.phones.block_automatic_retry(&selection);
+                    }
                     crate::diag_echo!(Warn, "carplay", "CONTROL_AUTH_ERROR {stage} {e:?}");
                     let (title, hint) = auth_failure(stage, &format!("{e:?}"));
                     crate::diag::diag().link_fail("carplay", title, hint);

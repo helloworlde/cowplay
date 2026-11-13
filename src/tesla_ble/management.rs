@@ -353,7 +353,7 @@ impl Manager {
                         self.publish_climate();
                         let _ = request.reply.send(confirmed && valid && !self.state.lock().unwrap().cleanup_failed);
                     }
-                    if matches!(operation, Operation::ClimatePair | Operation::ClimateQuery | Operation::ClimateCommand(_)) { self.resume(&mut active, &runner); }
+                    if (confirmed && operation == Operation::Pair) || matches!(operation, Operation::ClimatePair | Operation::ClimateQuery | Operation::ClimateCommand(_)) { self.resume(&mut active, &runner); }
                 }
             }
         }
