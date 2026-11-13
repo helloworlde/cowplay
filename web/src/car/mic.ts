@@ -25,7 +25,8 @@ export class MicUplink {
     try {
       const {rate, channels, codec, samplesPerPacket, epoch} = request;
       if (!Number.isSafeInteger(epoch) || epoch < 1 || channels !== 1 ||
-          !['lpcm','opus'].includes(codec) || samplesPerPacket !== rate / 50 ||
+          !['lpcm','opus'].includes(codec) || !Number.isSafeInteger(samplesPerPacket) ||
+          (codec === 'opus' ? samplesPerPacket !== 960 : samplesPerPacket * 1000 < rate * 5 || samplesPerPacket * 1000 > rate * 60) ||
           (codec === 'opus' ? rate !== 48000 : ![8000,16000,24000,32000,44100,48000].includes(rate))) {
         throw new Error('不支持的麦克风格式');
       }

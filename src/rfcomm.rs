@@ -194,6 +194,31 @@ async fn drive(
                 r=tokio::time::timeout(Duration::from_secs(3),write(&fd,&output))=>{r??;}
             }
         }
+        if bootstrap.stage() != stage {
+            stage = bootstrap.stage();
+            f50_server::diag_echo!(Info, "iap2", "IAP2_STAGE {stage}");
+            match stage {
+                "ACCESSORY_IDENTIFYING" => d.link_step("bluetooth", "active", "配件识别中"),
+                "ACCESSORY_AUTHENTICATING" => d.link_step("bluetooth", "active", "MFi 配件认证中"),
+                "WIFI_HANDOFF_PENDING" | "WIFI_CONFIGURATION_SENT" | "CARPLAY_INVITATION_SENT" => {
+                    // The bonded phone just proved itself via iAP2; it will pair-setup over Wi-Fi next.
+                    if !hub.phones.handoff(selection,device) {break;}
+                    hub.open_pair_setup();
+                    d.link_step("bluetooth", "ok", "MFi 认证完成");
+                    let text = match stage {
+                        "WIFI_CONFIGURATION_SENT" => "已发送热点配置，等待 iPhone 加入热点",
+                        "CARPLAY_INVITATION_SENT" => "已发送 CarPlay 会话邀请，等待 Wi-Fi 控制连接",
+                        _ => "等待 iPhone 请求热点信息",
+                    };
+                    d.link_step("wifi", "active", text);
+                }
+                "ACCESSORY_AUTH_FAILED" => d.link_fail("bluetooth", "iAP2 配件认证失败", "检查自检中的“配件身份”；导出诊断包以便排查。"),
+                _ => {}
+            }
+            if let Some((kind, text)) = iap2_event(stage) {
+                d.event(kind, "iap2", text);
+            }
+        }
         tokio::select! {
             _=stop.changed()=>break,
             result=vehicle_updates.changed()=>{
@@ -205,26 +230,7 @@ async fn drive(
             result=read(&fd,&mut buffer)=>{let n=result?;if n==0{break}bootstrap.feed(&buffer[..n],endpoint,identity,started.elapsed().as_millis() as u64).map_err(|e|format!("iAP2: {e:?}"))?;},
             _=tokio::time::sleep(Duration::from_millis(100))=>{bootstrap.advance(started.elapsed().as_millis() as u64).map_err(|e|format!("iAP2 deadline: {e:?}"))?;}
         }
-        if bootstrap.stage() != stage {
-            stage = bootstrap.stage();
-            f50_server::diag_echo!(Info, "iap2", "IAP2_STAGE {stage}");
-            match stage {
-                "ACCESSORY_IDENTIFYING" => d.link_step("bluetooth", "active", "配件识别中"),
-                "ACCESSORY_AUTHENTICATING" => d.link_step("bluetooth", "active", "MFi 配件认证中"),
-                "WIFI_HANDOFF_PENDING" => {
-                    // The bonded phone just proved itself via iAP2; it will pair-setup over Wi-Fi next.
-                    if !hub.phones.handoff(selection,device) {break;}
-                    hub.open_pair_setup();
-                    d.link_step("bluetooth", "ok", "已认证，已把热点信息交给 iPhone");
-                    d.link_step("wifi", "active", "等待 iPhone 加入 CarPlay 热点");
-                }
-                "ACCESSORY_AUTH_FAILED" => d.link_fail("bluetooth", "iAP2 配件认证失败", "检查自检中的“配件身份”；导出诊断包以便排查。"),
-                _ => {}
-            }
-            if let Some((kind, text)) = iap2_event(stage) {
-                d.event(kind, "iap2", text);
-            }
-        }
+
     }
     bootstrap.stop();
     Ok(())
@@ -233,7 +239,9 @@ fn iap2_event(stage: &str) -> Option<(&'static str, &'static str)> {
     Some(match stage {
         "ACCESSORY_IDENTIFYING" => ("info", "iAP2 链路建立，配件识别中"),
         "ACCESSORY_AUTHENTICATING" => ("info", "iAP2 配件认证中"),
-        "WIFI_HANDOFF_PENDING" => ("ok", "iAP2 鉴权通过，下发 Wi‑Fi 凭证"),
+        "WIFI_HANDOFF_PENDING" => ("ok", "iAP2 鉴权通过，等待热点配置请求"),
+        "WIFI_CONFIGURATION_SENT" => ("info", "已发送 Wi-Fi 热点配置"),
+        "CARPLAY_INVITATION_SENT" => ("info", "已发送 CarPlay 会话邀请"),
         "ACCESSORY_AUTH_FAILED" => ("error", "iAP2 配件认证失败"),
         _ => return None,
     })

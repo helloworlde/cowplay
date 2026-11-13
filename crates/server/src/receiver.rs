@@ -41,6 +41,54 @@ fn validate_streams(streams: &[Value], ultra: bool) -> io::Result<()> {
     }
     Ok(())
 }
+// Validate the complete request before replacing a single working stream/socket.
+fn microphone_frames(stream: &bplist::Dictionary, format: f50_core::audio::Format) -> io::Result<u32> {
+    if format.codec == 2 { return Ok(960); }
+    let frames = match stream.get("framesPerPacket") {
+        Some(value) => value.as_unsigned_integer().ok_or_else(|| err("invalid microphone packet size"))?,
+        None => u64::from(format.rate / 50),
+    };
+    if frames > u64::from(format.rate) * 60 / 1000 || frames * 1000 < u64::from(format.rate) * 5 {
+        return Err(err("microphone packet size outside 5-60 ms"));
+    }
+    Ok(frames as u32)
+}
+fn validate_stream_options(streams: &[Value], spec: crate::DisplaySpec, endpoint: bool, ultra: bool) -> io::Result<()> {
+    validate_streams(streams, ultra)?;
+    for value in streams {
+        let stream = value.as_dictionary().ok_or_else(|| err("invalid stream"))?;
+        let kind = stream.get("type").and_then(Value::as_unsigned_integer).ok_or_else(|| err("missing stream type"))?;
+        let identifier = |key| stream.get(key).and_then(bplist::stream_identifier).ok_or_else(|| err("missing stream identifier"));
+        match kind {
+            100..=102 => {
+                identifier("streamConnectionID")?;
+                let bits = stream.get("audioFormat").and_then(Value::as_unsigned_integer).ok_or_else(|| err("audio format missing"))?;
+                let format = bounded(f50_core::audio::Format::from_bits(bits))?;
+                let name = stream.get("audioType").and_then(Value::as_string).unwrap_or("default");
+                let voice = kind == 100 && ["telephony", "speechRecognition"].contains(&name);
+                let port = stream.get("dataPort").and_then(Value::as_unsigned_integer).unwrap_or(0);
+                if !(voice || ["compatibility", "default", "alert", "media"].contains(&name)) || port > 65535 {
+                    return Err(err("unsupported audio stream"));
+                }
+                if spec.microphone && voice && port != 0 {
+                    if format.channels != 1 || !matches!(format.codec, 2 | 3) { return Err(err("unsupported microphone codec")); }
+                    microphone_frames(stream, format)?;
+                }
+            }
+            110 => { identifier("streamConnectionID")?; }
+            130 => {
+                identifier("seed")?;
+                let uuid = stream.get("clientTypeUUID").and_then(Value::as_string).unwrap_or("");
+                if !(ultra && crate::ultra::Probe::lane(uuid).is_some()
+                    || endpoint && uuid.eq_ignore_ascii_case("E9459FD0-BCAD-4C45-820F-1E72447EF2F2")) {
+                    return Err(err("unsupported data stream"));
+                }
+            }
+            _ => return Err(err("unsupported stream type")),
+        }
+    }
+    Ok(())
+}
 // Temporary fixed-label observations: never expose arbitrary command strings or payloads.
 fn command_category(command: &Value) -> &'static str {
     match command
@@ -356,7 +404,7 @@ async fn write(socket: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 async fn read_control(
-    socket: &mut TcpStream,
+    socket: &mut (impl tokio::io::AsyncRead + Unpin),
     bytes: &mut [u8],
     activity: &mut watch::Receiver<tokio::time::Instant>,
 ) -> io::Result<usize> {
@@ -379,6 +427,16 @@ async fn read_control(
                 deadline = deadline.max(*activity.borrow_and_update() + budget);
             },
         }
+    }
+}
+async fn read_session_control(
+    socket: &mut (impl tokio::io::AsyncRead + Unpin), bytes: &mut [u8],
+    activity: &mut watch::Receiver<tokio::time::Instant>, authentication_deadline: Option<tokio::time::Instant>,
+) -> io::Result<usize> {
+    match authentication_deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, read_control(socket, bytes, activity)).await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control authentication deadline elapsed"))?,
+        None => read_control(socket, bytes, activity).await,
     }
 }
 fn control_features(hevc: bool, iap_channel: bool, ultra: bool, phone: &bplist::Dictionary) -> Vec<Value> {
@@ -493,6 +551,7 @@ async fn connection(
     let peer = socket.peer_addr()?.ip();
     socket.set_nodelay(true)?;
     let started = Instant::now();
+    let authentication_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let spec = hub.display_spec().unwrap_or_else(|| credentials.default_spec());
     hub.set_dimensions(spec.width, spec.height).map_err(err)?;
     crate::diag::diag().event("info", "carplay", format!("声明画面 {}×{}@{} · {} · 宽 {} mm", spec.width, spec.height, spec.fps, if spec.hevc { "H.265 可选" } else { "H.264" }, spec.width_mm));
@@ -545,6 +604,7 @@ async fn connection(
         crate::diag::diag().event("info", "ultra", "Ultra只读车辆数据；缺失或过期读数不可用");
     }
     let mut audio_tasks = std::collections::BTreeMap::<u8, tokio::task::AbortHandle>::new();
+    let mut audio_ids = std::collections::HashSet::new();
     let (keepalive_activity, mut keepalive_activity_rx) =
         watch::channel(tokio::time::Instant::now());
     hub.set_status("IPHONE_CONTROL_CONNECTED; AUTHENTICATION_PENDING");
@@ -552,8 +612,23 @@ async fn connection(
         _=hub.phones.changed_since(selection.epoch)=>Ok(()),
         result=async {loop {
         let n = tokio::select! {
-         result=read_control(&mut socket,&mut read,&mut keepalive_activity_rx)=>result?,
-         result=tasks.join_next(),if !tasks.is_empty()=>{match result{Some(Ok(Ok(())))=>return Ok(()),Some(Ok(Err(e)))=>return Err(e),Some(Err(e)) if e.is_cancelled()=>continue,Some(Err(_))=>return Err(err("native media task panicked")),None=>continue}}
+         result=read_session_control(&mut socket,&mut read,&mut keepalive_activity_rx,(!auth.authenticated()).then_some(authentication_deadline))=>result?,
+         result=tasks.join_next_with_id(),if !tasks.is_empty()=>{
+             match result {
+                 Some(Ok((id, result))) => {
+                     if finish_audio_task(id, &mut audio_ids, &mut audio_tasks, &hub) {
+                         if let Err(error) = result { crate::diag_echo!(Warn, "audio", "audio_transport_stopped error={error}"); }
+                         continue;
+                     }
+                     return result;
+                 }
+                 Some(Err(error)) => {
+                     if finish_audio_task(error.id(), &mut audio_ids, &mut audio_tasks, &hub) || error.is_cancelled() { continue; }
+                     return Err(err("native media task panicked"));
+                 }
+                 None => continue,
+             }
+         }
         };
         if n == 0 {
             return Ok(());
@@ -697,7 +772,7 @@ async fn connection(
                                 let streams = streams
                                     .as_array()
                                     .ok_or_else(|| err("streams must be array"))?;
-                                if validate_streams(streams, probe.is_some()).is_err() {
+                                if validate_stream_options(streams, spec, credentials.endpoint.is_some(), probe.is_some()).is_err() {
                                     status = 461;
                                 } else {
                                     let mut configured = Vec::new();
@@ -763,6 +838,7 @@ async fn connection(
                                                         rate: format.rate,
                                                         channels: format.channels,
                                                         codec: format.codec,
+                                                        samples_per_packet: microphone_frames(stream, format)?,
                                                         bitrate: (format.codec == 2).then_some(if audio_format & 0x40000000 != 0 { 96_000 } else if audio_format & 0x20000000 != 0 { 64_000 } else { 48_000 }),
                                                     });
                                                 }
@@ -776,9 +852,7 @@ async fn connection(
                                                 {
                                                     old.abort()
                                                 }
-                                                audio_tasks.insert(
-                                                    kind as u8,
-                                                    tasks.spawn(audio_stream(
+                                                let audio_task = tasks.spawn(audio_stream(
                                                         data,
                                                         control,
                                                         peer,
@@ -787,8 +861,9 @@ async fn connection(
                                                         kind as u8,
                                                         generation,
                                                         hub.clone(),
-                                                    )),
-                                                );
+                                                    ));
+                                                audio_ids.insert(audio_task.id());
+                                                audio_tasks.insert(kind as u8, audio_task);
                                                 result = bounded(bplist::encode(&dict([(
                                                     "streams",
                                                     Value::Array(vec![dict([
@@ -1171,9 +1246,6 @@ async fn connection(
                             .encrypt(&wire),
                     )?;
                     write(&mut socket, &encrypted).await?;
-                    if request.method == "SETUP" && status != 200 {
-                        return Err(err("stream negotiation rejected; session closed"));
-                    }
                 }
             }
         }
@@ -1223,6 +1295,15 @@ async fn iap_tunnel(
         }
     }
 }
+// A replaced/removed audio task retains its role until joined. Its late completion
+// must neither close the control session nor clear a newer stream of the same kind.
+fn finish_audio_task(id: tokio::task::Id, ids: &mut std::collections::HashSet<tokio::task::Id>, current: &mut std::collections::BTreeMap<u8,tokio::task::AbortHandle>, hub: &Hub) -> bool {
+    if !ids.remove(&id) { return false; }
+    if let Some(kind) = current.iter().find_map(|(kind,handle)| (handle.id()==id).then_some(*kind)) {
+        current.remove(&kind); hub.stop_audio(kind);
+    }
+    true
+}
 async fn audio_stream(
     data: UdpSocket,
     control: UdpSocket,
@@ -1238,30 +1319,37 @@ async fn audio_stream(
     let mut rtcp = [0; 4097];
     let mut failures = 0u8;
     // Numeric-only transport probe; no payloads, keys, IDs or absolute RTP times.
-    let mut probe_count=0u64;let mut probe_errors=0u64;let mut probe_replays=0u64;let mut probe_gaps=0u64;
+    let mut probe_count=0u64;let mut probe_errors=0u64;let mut probe_gaps=0u64;
     let mut probe_seq:Option<u16>=None;let mut probe_sample:Option<u32>=None;
     let mut probe_min=u32::MAX;let mut probe_max=0u32;
     let probe_start=std::time::Instant::now();let mut probe_next=Duration::from_secs(5);let mut probe_lines=0;
-    let mut reported_loss=(0,0,0,0);
+    let mut reported_loss=(0,0,0);
     loop {
+        let reorder_wait = decoder.reorder_deadline().map(|deadline| Duration::from_millis(deadline.saturating_sub(probe_start.elapsed().as_millis() as u64)));
         tokio::select! {
-         packet=data.recv_from(&mut buffer)=>{let(n,source)=packet?;if source.ip()!=peer{continue}match decoder.decode(&buffer[..n],kind){Ok(Some(wire))=>{
-             let seq=u16::from_be_bytes(buffer[2..4].try_into().unwrap());let sample=u32::from_be_bytes(buffer[4..8].try_into().unwrap());
+         packet=data.recv_from(&mut buffer)=>{let(n,source)=packet?;if source.ip()!=peer{continue}match decoder.push(&buffer[..n],kind,probe_start.elapsed().as_millis() as u64){Ok(packets)=>{
+             let seq=u16::from_be_bytes(buffer[2..4].try_into().unwrap());
              if let Some(last)=probe_seq {let delta=seq.wrapping_sub(last);if delta>1&&delta<0x8000 {probe_gaps+=u64::from(delta-1);}}
-             if let Some(last)=probe_sample {let delta=sample.wrapping_sub(last);probe_min=probe_min.min(delta);probe_max=probe_max.max(delta);}
-             probe_seq=Some(seq);probe_sample=Some(sample);probe_count+=1;
-             failures=0;hub.audio_packet(generation,sample,wire)
-         },Ok(None)=>{probe_replays+=1},Err(_)=>{probe_errors+=1;failures+=1;if failures>=8{return Err(err("audio authentication or framing failure limit"))}}}
+             probe_seq=Some(seq);probe_count+=1;
+             failures=0;
+             for (sample, wire) in packets {
+                 if let Some(last)=probe_sample {let delta=sample.wrapping_sub(last);probe_min=probe_min.min(delta);probe_max=probe_max.max(delta);}
+                 probe_sample=Some(sample);hub.audio_packet(generation,sample,wire);
+             }
+         },Err(_)=>{probe_errors+=1;failures=failures.saturating_add(1);if failures==8{crate::diag_echo!(Warn,"audio","audio_bad_packet_burst kind={kind}; preserving other streams");}}}
          // Keep reporting new loss after the initial minute, at most once every five seconds.
          if probe_start.elapsed()>=probe_next {
-             let loss=(probe_errors,probe_replays,probe_gaps,hub.audio_dropped());
+             let loss=(probe_errors,probe_gaps,hub.audio_dropped());
              if probe_lines<12||loss!=reported_loss {
-                 crate::diag_echo!(Debug,"audio","receive kind={kind} codec={} packets={probe_count} errors={probe_errors} replay_or_late={probe_replays} sequence_gaps={probe_gaps} sample_delta_min={probe_min} sample_delta_max={probe_max} viewer_queue_dropped={} elapsed_ms={}",format.codec,loss.3,probe_start.elapsed().as_millis());
+                 crate::diag_echo!(Debug,"audio","receive kind={kind} codec={} packets={probe_count} errors={probe_errors} arrival_sequence_gaps={probe_gaps} sample_delta_min={probe_min} sample_delta_max={probe_max} viewer_queue_dropped={} elapsed_ms={}",format.codec,loss.2,probe_start.elapsed().as_millis());
                  reported_loss=loss;probe_lines+=1;
              }
              probe_next=probe_start.elapsed()+Duration::from_secs(5);
          }},
-         packet=control.recv_from(&mut rtcp)=>{let(_,source)=packet?;if source.ip()!=peer{continue} // No RTP retransmission or RTCP clock steering implemented yet.
+         _=async {match reorder_wait {Some(wait)=>tokio::time::sleep(wait).await,None=>std::future::pending::<()>().await}}=>{
+             for (sample, wire) in bounded(decoder.flush(probe_start.elapsed().as_millis() as u64))? { hub.audio_packet(generation,sample,wire); }
+         }
+         packet=control.recv_from(&mut rtcp)=>{let(_,source)=packet?;if source.ip()!=peer{continue} // RTCP retransmission remains outside the implemented protocol profile.
          }
         }
     }
@@ -1334,12 +1422,18 @@ async fn screen_stream(
     }
 }
 async fn read_screen_part(socket: &mut (impl tokio::io::AsyncRead + Unpin), bytes: &mut [u8], stage: &'static str, configured: bool, received_frame: bool, session: Option<&str>) -> io::Result<()> {
-    let result = tokio::time::timeout(Duration::from_secs(15), socket.read_exact(bytes)).await;
-    let error = match result {
-        Ok(Ok(_)) => return Ok(()),
-        Ok(Err(e)) => e,
-        Err(_) => io::Error::new(io::ErrorKind::TimedOut, "15s read deadline elapsed"),
-    };
+    let result = async {
+        // Empty time between complete records is legitimate for a static picture.
+        let read_from = if stage == "header" && configured && received_frame && !bytes.is_empty() {
+            let n = socket.read(&mut bytes[..1]).await?;
+            if n == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "video-header EOF")); }
+            1
+        } else { 0 };
+        tokio::time::timeout(Duration::from_secs(15), socket.read_exact(&mut bytes[read_from..])).await
+            .map_err(|_|io::Error::new(io::ErrorKind::TimedOut, "15s read deadline elapsed"))??;
+        Ok::<(),io::Error>(())
+    }.await;
+    let Err(error) = result else { return Ok(()); };
     let kind = match error.kind() { io::ErrorKind::TimedOut=>"TimedOut", io::ErrorKind::UnexpectedEof=>"UnexpectedEof", io::ErrorKind::ConnectionReset=>"ConnectionReset", io::ErrorKind::ConnectionAborted=>"ConnectionAborted", io::ErrorKind::BrokenPipe=>"BrokenPipe", _=>"Other" };
     if let Some(session) = session {
         crate::diag::diag().transport_failure(session,crate::diag::TransportFailure {ts_ms:crate::diag::now_ms(),stage,kind,expected_bytes:bytes.len(),read_budget_ms:15000,configured,received_frame});
@@ -1480,6 +1574,71 @@ async fn timing_loop(socket: UdpSocket, peer: SocketAddr, hub: Arc<Hub>) -> io::
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn late_old_audio_completion_cannot_stop_a_replacement() {
+        let (hub,_)=Hub::new("123456".into(),"https://test.invalid".into());
+        let format=f50_core::audio::Format::from_bits(0x4000).unwrap();
+        hub.audio_config(101,format.config(101,"default").unwrap()).unwrap();
+        let mut tasks=JoinSet::new();let old=tasks.spawn(async {Err::<(),_>(io::Error::other("old transport stopped"))});
+        tokio::task::yield_now().await;
+        let next=tasks.spawn(std::future::pending::<io::Result<()>>());
+        let mut ids=std::collections::HashSet::from([old.id(),next.id()]);
+        let mut current=std::collections::BTreeMap::from([(101,next)]);old.abort();
+        let (id,result)=tasks.join_next_with_id().await.unwrap().unwrap();assert!(result.is_err());
+        assert!(finish_audio_task(id,&mut ids,&mut current,&hub));
+        assert!(current.contains_key(&101));assert!(hub.audio.lock().unwrap().configs.contains_key(&101));
+        tasks.abort_all();
+    }
+    #[tokio::test(start_paused = true)]
+    async fn fragmented_unauthenticated_control_has_a_total_deadline() {
+        let (mut socket, mut phone)=tokio::io::duplex(128);
+        let (activity, mut activity_rx)=watch::channel(tokio::time::Instant::now());
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(60);
+        let task=tokio::spawn(async move {
+            loop { read_session_control(&mut socket,&mut [0;16],&mut activity_rx,Some(deadline)).await?; }
+            #[allow(unreachable_code)] Ok::<(),io::Error>(())
+        });
+        for _ in 0..3 {
+            phone.write_all(b"x").await.unwrap(); activity.send_replace(tokio::time::Instant::now());
+            tokio::task::yield_now().await;tokio::time::advance(Duration::from_secs(20)).await;
+        }
+        assert_eq!(task.await.unwrap().unwrap_err().kind(),io::ErrorKind::TimedOut);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn static_screen_waits_but_partial_records_still_expire() {
+        let (mut socket, mut phone)=tokio::io::duplex(128);
+        let task=tokio::spawn(async move {read_screen_part(&mut socket,&mut [0;128],"header",true,true,None).await});
+        tokio::task::yield_now().await;tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(!task.is_finished(),"a healthy static picture is not an incomplete frame");
+        phone.write_all(&[0]).await.unwrap();tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert_eq!(task.await.unwrap().unwrap_err().kind(),io::ErrorKind::TimedOut);
+    }
+    #[test]
+    fn mixed_optional_setup_is_rejected_before_replacing_working_streams() {
+        let spec=crate::DisplaySpec{width:800,height:480,fps:30,width_mm:180,hevc:false,microphone:true,right_hand_drive:false};
+        let audio=dict([("type",number(100)),("audioFormat",number(0x10)),("streamConnectionID",number(1)),("audioType",Value::String("telephony".into())),("dataPort",number(10000)),("framesPerPacket",number(160))]);
+        assert!(validate_stream_options(&[audio.clone()],spec,true,false).is_ok());
+        assert!(validate_stream_options(&[audio.clone(),dict([("type",number(999))])],spec,true,false).is_err());
+        assert_eq!(microphone_frames(audio.as_dictionary().unwrap(),f50_core::audio::Format::from_bits(0x10).unwrap()).unwrap(),160);
+        let mut invalid=audio.clone(); invalid.as_dictionary_mut().unwrap().insert("framesPerPacket".into(),number(u64::MAX));
+        assert!(validate_stream_options(&[invalid],spec,true,false).is_err());
+    }
+    #[tokio::test]
+    async fn audio_bad_packet_burst_keeps_accepting_valid_media() {
+        let data=UdpSocket::bind("127.0.0.1:0").await.unwrap();let address=data.local_addr().unwrap();
+        let control=UdpSocket::bind("127.0.0.1:0").await.unwrap();let phone=UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (hub,_)=Hub::new("123456".into(),"https://test.invalid".into());
+        let format=f50_core::audio::Format::from_bits(0x4000).unwrap();let generation=hub.audio_config(101,format.config(101,"default").unwrap()).unwrap();
+        hub.audio_metadata(101,format.rate,1);
+        let task=tokio::spawn(audio_stream(data,control,address.ip(),[9;32],format,101,generation,hub.clone()));
+        for _ in 0..9 {phone.send_to(&[0;36],address).await.unwrap();}
+        let mut packet=vec![0x80,96,0,1];packet.extend(48u32.to_be_bytes());packet.extend([0;4]);
+        packet.extend(f50_core::crypto::seal(&[9;32],&f50_core::crypto::nonce(0),&[0;2],&packet[4..12]).unwrap());packet.extend(0u64.to_le_bytes());
+        phone.send_to(&packet,address).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1),async {loop {if hub.audio_feedback.lock().unwrap()[&101].first.is_some(){break;}tokio::task::yield_now().await;}}).await.unwrap();
+        assert!(!task.is_finished());task.abort();
+    }
     #[test]
     fn setup_codec_agrees_with_info_and_preserves_negotiated_channels() {
         let phone = dict([("features", Value::Array(vec![

@@ -195,7 +195,7 @@ impl Admin {
                 diag().started.elapsed().as_secs(), status.get("VmRSS"), metrics["server"]["frames_in"], metrics["server"]["bytes_in"], metrics["server"]["dropped"], metrics["viewer"], diag().storage_status());
         }
         // Persist viewport reports without terminating an active phone for geometry alone.
-        self.apply_display(false);
+        if let Err(error) = self.apply_display(false) { f50_server::diag_echo!(Debug, "carplay", "display_not_applied={error}"); }
         self.observe_auto_fps();
         crate::console::sample_wifi(self).await;
     }

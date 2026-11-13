@@ -21,6 +21,7 @@ export class VideoPlayer {
   private state: DecoderState | null = null;
   private lastConfig: VideoConfigMessage | null = null;
   private preferHardware = true;
+  private requestedHardware = true;
   private generation = 0;
   private watchdog: number | null = null;
   private framesRendered = 0;
@@ -105,6 +106,7 @@ export class VideoPlayer {
       decoder.close();
       return;
     }
+    this.requestedHardware = this.preferHardware;
     this.adopt(decoder, descriptionPresent, message);
   }
 
@@ -116,7 +118,7 @@ export class VideoPlayer {
         codec: candidate.codec,
         codedWidth: message.width,
         codedHeight: message.height,
-        hardwareAcceleration: candidate.software ? 'no-preference' : 'prefer-hardware',
+        hardwareAcceleration: !this.preferHardware || candidate.software ? 'no-preference' : 'prefer-hardware',
         ...(candidate.description ? { description: candidate.description } : {}),
       };
       const support = await VideoDecoder.isConfigSupported(config).catch(() => null);
@@ -130,6 +132,7 @@ export class VideoPlayer {
         continue;
       }
       this.codecName = candidate.codec;
+      this.requestedHardware = config.hardwareAcceleration === 'prefer-hardware';
       this.adopt(decoder, candidate.description !== undefined, message);
       return;
     }
@@ -271,7 +274,7 @@ export class VideoPlayer {
       lastArrivalAt: this.lastArrivalAt,
       width: this.lastFrameSize.width,
       height: this.lastFrameSize.height,
-      decoder: this.state ? (this.preferHardware ? 'webcodecs 硬件优先' : 'webcodecs 软件') : '未配置',
+      decoder: this.state ? (this.requestedHardware ? 'webcodecs 硬件优先' : 'webcodecs 无硬件偏好') : '未配置',
     };
   }
 

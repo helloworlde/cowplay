@@ -66,9 +66,52 @@ impl Config {
         }))
     }
 }
-pub async fn serve(
+/// Runtime failures may restart the owned stack after its normal cleanup. Invalid
+/// configuration/identity/TLS still returns immediately and never changes procd policy.
+#[derive(Debug)]
+struct RuntimeFailure(String);
+impl std::fmt::Display for RuntimeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for RuntimeFailure {}
+fn runtime_failure(error: impl std::fmt::Display) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(RuntimeFailure(error.to_string()))
+}
+fn registration_failure(error: Box<dyn std::error::Error + Send + Sync>) -> Box<dyn std::error::Error + Send + Sync> {
+    match error.downcast_ref::<zbus::Error>() {
+        Some(zbus::Error::Address(_) | zbus::Error::Unsupported | zbus::Error::InvalidGUID | zbus::Error::Names(_)) => error,
+        Some(_) => runtime_failure(error),
+        None if error.downcast_ref::<tokio::time::error::Elapsed>().is_some() => runtime_failure(error),
+        None => error,
+    }
+}
+async fn recover_runtime<F, Fut>(mut signals: tokio::sync::watch::Receiver<bool>, mut run: F) -> crate::RuntimeResult<()>
+where F: FnMut(tokio::sync::watch::Receiver<bool>) -> Fut, Fut: std::future::Future<Output = crate::RuntimeResult<()>> {
+    let mut failures = 0u32;
+    loop {
+        if *signals.borrow() { return Ok(()); }
+        let start = tokio::time::Instant::now();
+        let result = run(signals.clone()).await;
+        let Err(error) = result else { return Ok(()); };
+        if error.downcast_ref::<RuntimeFailure>().is_none() && error.downcast_ref::<crate::platform::f50::Transient>().is_none() { return Err(error); }
+        if start.elapsed() >= Duration::from_secs(60) { failures = 0; }
+        let delay = Duration::from_secs([1,2,4,8,16,30,60][failures.min(6) as usize]);
+        failures = failures.saturating_add(1);
+        f50_server::diag_log!(Warn, "web", "运行时连接异常，清理后 {delay:?} 重建服务（第 {failures} 次，间隔封顶 60 秒）：{error}");
+        tokio::select! { biased;
+            _ = signals.changed() => return Ok(()),
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+pub async fn serve(path: &str, signals: tokio::sync::watch::Receiver<bool>) -> crate::RuntimeResult<()> {
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    recover_runtime(signals, |signals| serve_once(path, signals, stopped.clone())).await
+}
+async fn serve_once(
     path: &str,
     mut signals: tokio::sync::watch::Receiver<bool>,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> crate::RuntimeResult<()> {
     let mut config: Config = serde_json::from_slice(&settings::read(path, 32768)?)?;
     let openwrt = config.host().is_openwrt();
@@ -117,12 +160,14 @@ pub async fn serve(
         .clone()
         .ok_or("configured Wi-Fi endpoint required for Bluetooth handoff")?;
     let identity = prepared.credentials.mfi.clone();
-    let listener = tokio::net::TcpListener::bind(prepared.control_bind).await?;
+    let listener = tokio::net::TcpListener::bind(prepared.control_bind).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrNotAvailable { runtime_failure(e) } else { e.into() }
+    })?;
     let mut board = config.bluetooth.start(&config.state_dir, config.bluetooth_address_file.as_deref(), signals.clone())?;
     let phone_file = config.state_dir.join("phone");
     let (manager, mut channels) = tokio::select! {
         _=signals.changed()=>return Ok(()),
-        result=Manager::register_named_on(config.bluetooth.bus(),&phone_file,config.bluetooth.adapter(),config.bluetooth.is_f50(),&receiver_name)=>result?,
+        result=Manager::register_named_on(config.bluetooth.bus(),&phone_file,config.bluetooth.adapter(),config.bluetooth.is_f50(),&receiver_name)=>result.map_err(registration_failure)?,
     };
     prepared.pairings.initialize(manager.selected_phone().as_deref())?;
     let (hub, commands) = Hub::with_phones(
@@ -147,6 +192,10 @@ pub async fn serve(
         display,
         openwrt,
     )?;
+    if stopped.load(std::sync::atomic::Ordering::Acquire) {
+        admin.stopped.store(true, std::sync::atomic::Ordering::Release);
+        hub.pause_phone()?;
+    }
     {
         use der::Encode;
         let cert = f50_core::mfi::public_certificate(identity.certificate()).map_err(|e|format!("运行时 CarPlay 公开证书解析失败：{e:?}"))?.to_der()?;
@@ -220,7 +269,7 @@ pub async fn serve(
         tokio::select! {
             _=signals.changed()=>break Ok(()),
             r=&mut server=>{server_finished=true;break r},
-            r=&mut receiver=>break match r {Ok(Ok(()))=>Err("network receiver exited".into()),Ok(Err(e))=>Err(e.into()),Err(e)=>Err(e.into())},
+            r=&mut receiver=>break match r {Ok(Ok(()))=>Err(runtime_failure("network receiver exited")),Ok(Err(e))=>Err(runtime_failure(e)),Err(e)=>Err(runtime_failure(e))},
             Some(channel)=channels.recv()=>{
                 let selected=hub.phones.snapshot();
                 if !hub.has_phone_session() && selected.epoch==channel.selection && selected.device.as_deref()==Some(channel.device.as_str()) { admin.prepare_display(); }
@@ -228,11 +277,11 @@ pub async fn serve(
             },
             Some(result)=links.join_next(),if !links.is_empty()=>{if !matches!(result,Ok(Ok(()))){f50_server::diag_echo!(Warn, "bt", "RFCOMM_SESSION_ENDED_WITH_ERROR; reconnect available");}},
             _=tokio::time::sleep(Duration::from_secs(1))=>{
-                if let Some(board) = board.as_mut() { if let Err(e)=board.check(){break Err(e)} }
+                if let Some(board) = board.as_mut() { if let Err(e)=board.check(){break Err(runtime_failure(e))} }
                 // Read the selection before polling: a cancel racing the observed bond must win.
                 let epoch=hub.phones.epoch();
                 let polled=tokio::select!{_=signals.changed()=>break Ok(()),r=manager.poll()=>r};
-                if let Err(e)=polled{break Err(e)}
+                if let Err(e)=polled{break Err(runtime_failure(e))}
                 if let Some(device)=manager.take_new_pairing() {
                     let (m,h)=(manager.clone(),hub.clone());
                     tokio::spawn(async move{crate::phone_flow::connect_new_pairing(&m,&h,&device,epoch).await});
@@ -282,6 +331,8 @@ pub async fn serve(
     drop(board);
     f50_server::diag_log!(Info, "web", "service stopped; draining persistent diagnostics");
     let _ = f50_server::diag::diag().shutdown_sink(shutdown_deadline).await;
+    // HTTP may accept a final disconnect/cancel while the old instance drains.
+    stopped.store(admin.user_stopped(), std::sync::atomic::Ordering::Release);
     result
 }
 
@@ -309,6 +360,27 @@ async fn finish_vehicle_worker(mut worker: tokio::task::JoinHandle<()>, deadline
 #[cfg(test)]
 mod ui_policy_tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn runtime_recovery_backoff_is_capped_and_configuration_errors_do_not_loop() {
+        use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+        let (_stop,signals)=tokio::sync::watch::channel(false);
+        let attempts=Arc::new(AtomicUsize::new(0));let count=attempts.clone();
+        let started=tokio::time::Instant::now();
+        assert!(recover_runtime(signals.clone(),move |_| {let n=count.fetch_add(1,Ordering::Relaxed);async move {if n<8 {Err(runtime_failure("synthetic transient"))} else {Ok(())}}}).await.is_ok());
+        assert_eq!(attempts.load(Ordering::Relaxed),9);
+        assert_eq!(started.elapsed(),Duration::from_secs(181));
+        let attempts=Arc::new(AtomicUsize::new(0));let count=attempts.clone();
+        assert!(recover_runtime(signals,move |_| {count.fetch_add(1,Ordering::Relaxed);async {Err("invalid configuration".into())}}).await.is_err());
+        assert_eq!(attempts.load(Ordering::Relaxed),1);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn runtime_recovery_yields_to_stop_and_can_recover() {
+        let (stop,signals)=tokio::sync::watch::channel(false);
+        let task=tokio::spawn(recover_runtime(signals,move |_| async {Err(runtime_failure("synthetic transient"))}));
+        tokio::task::yield_now().await;stop.send(true).unwrap();assert!(task.await.unwrap().is_ok());
+        let (_stop,signals)=tokio::sync::watch::channel(false);let mut attempt=0;
+        assert!(recover_runtime(signals,move |_| {attempt+=1;let attempt=attempt;async move {if attempt==1 {Err(runtime_failure("synthetic transient"))}else if attempt==2 {Err(crate::platform::f50::transient("synthetic vendor initialization not ready"))}else{Ok(())}}}).await.is_ok());
+    }
     #[tokio::test]
     async fn generic_vehicle_expiry_publishes_stale_values_and_stops_without_a_vendor() {
         use f50_core::vehicle::{Reading, Update};

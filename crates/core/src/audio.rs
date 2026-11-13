@@ -97,6 +97,7 @@ impl Format {
         Ok(b)
     }
 }
+struct Packet { sequence: u16, sample: u32, kind: u8, data: Vec<u8> }
 pub struct Decoder {
     key: Zeroizing<[u8; 32]>,
     format: Format,
@@ -104,6 +105,9 @@ pub struct Decoder {
     seen: u64,
     last_sample: Option<u32>,
     samples: u64,
+    expected: Option<u16>,
+    pending: Vec<Packet>,
+    waiting_since: Option<u64>,
 }
 impl Decoder {
     pub fn new(key: [u8; 32], format: Format) -> Self {
@@ -114,9 +118,45 @@ impl Decoder {
             seen: 0,
             last_sample: None,
             samples: 0,
+            expected: None,
+            pending: Vec::new(),
+            waiting_since: None,
         }
     }
     pub fn decode(&mut self, wire: &[u8], kind: u8) -> Result<Option<Vec<u8>>> {
+        let Some(packet) = self.authenticate(wire, kind)? else { return Ok(None); };
+        self.render(packet).map(|packet| packet.map(|(_, wire)| wire))
+    }
+    /// Authenticate before buffering. At most 16 packets / 20 ms of reordering; missing
+    /// packets preserve their RTP gap when the bounded wait expires.
+    pub fn push(&mut self, wire: &[u8], kind: u8, now_ms: u64) -> Result<Vec<(u32, Vec<u8>)>> {
+        let Some(packet) = self.authenticate(wire, kind)? else { return self.flush(now_ms); };
+        let expected = *self.expected.get_or_insert(packet.sequence);
+        let ahead = packet.sequence.wrapping_sub(expected);
+        if ahead >= 0x8000 || self.pending.iter().any(|p| p.sequence == packet.sequence) { return self.flush(now_ms); }
+        self.pending.push(packet);
+        if ahead > 16 { self.waiting_since = Some(now_ms.saturating_sub(20)); }
+        self.flush(now_ms)
+    }
+    pub fn reorder_deadline(&self) -> Option<u64> { self.waiting_since.map(|since| since.saturating_add(20)) }
+    pub fn flush(&mut self, now_ms: u64) -> Result<Vec<(u32, Vec<u8>)>> {
+        let mut output = Vec::new();
+        while !self.pending.is_empty() {
+            let expected = self.expected.ok_or(Error::State)?;
+            if let Some(at) = self.pending.iter().position(|p| p.sequence == expected) {
+                let packet = self.pending.remove(at);
+                self.expected = Some(expected.wrapping_add(1));
+                if let Some(wire) = self.render(packet)? { output.push(wire); }
+                continue;
+            }
+            let since = *self.waiting_since.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) < 20 && self.pending.len() < 16 { break; }
+            self.expected = self.pending.iter().min_by_key(|p| p.sequence.wrapping_sub(expected)).map(|p| p.sequence);
+        }
+        if self.pending.is_empty() { self.waiting_since = None; }
+        Ok(output)
+    }
+    fn authenticate(&mut self, wire: &[u8], kind: u8) -> Result<Option<Packet>> {
         if wire.len() < 36 || wire.len() > 4096 || wire[0] != 0x80 || !(100..=102).contains(&kind) {
             return Err(Error::Malformed);
         }
@@ -125,7 +165,8 @@ impl Decoder {
         // Authenticate before changing replay/timestamp state. Nonce is authenticated by AEAD.
         let mut nonce = [0; 12];
         nonce[4..].copy_from_slice(&wire[end..]);
-        let mut data = open(&self.key, &nonce, &wire[12..end], &wire[4..12])?;
+        let data = open(&self.key, &nonce, &wire[12..end], &wire[4..12])?;
+        if self.format.codec == 3 && data.len() % (2 * self.format.channels as usize) != 0 { return Err(Error::Malformed); }
         if let Some(high) = self.highest {
             if counter <= high {
                 let back = high - counter;
@@ -142,7 +183,10 @@ impl Decoder {
             self.highest = Some(counter);
             self.seen = 1;
         }
-        let sample = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+        Ok(Some(Packet { sequence: u16::from_be_bytes([wire[2], wire[3]]), sample: u32::from_be_bytes(wire[4..8].try_into().unwrap()), kind, data }))
+    }
+    fn render(&mut self, packet: Packet) -> Result<Option<(u32, Vec<u8>)>> {
+        let Packet { sample, kind, mut data, .. } = packet;
         if let Some(last) = self.last_sample {
             let delta = sample.wrapping_sub(last);
             if delta >= 0x80000000 {
@@ -170,7 +214,7 @@ impl Decoder {
         let mut out = vec![4, kind];
         out.extend(timestamp.to_le_bytes());
         out.extend(data);
-        Ok(Some(out))
+        Ok(Some((sample, out)))
     }
 }
 #[cfg(test)]
@@ -185,6 +229,36 @@ mod tests {
         b.extend(c);
         b.extend(counter.to_le_bytes());
         b
+    }
+    fn sequenced(sample: u32, counter: u64, sequence: u16) -> Vec<u8> {
+        let mut wire = packet(sample, counter); wire[2..4].copy_from_slice(&sequence.to_be_bytes()); wire
+    }
+    #[test]
+    fn multiple_missing_packets_share_one_reorder_budget() {
+        let mut d=Decoder::new([9;32],Format::from_bits(0x4000).unwrap());
+        d.push(&sequenced(0,0,0),101,0).unwrap();
+        assert!(d.push(&sequenced(96,2,2),101,1).unwrap().is_empty());
+        assert!(d.push(&sequenced(192,4,4),101,2).unwrap().is_empty());
+        assert_eq!(d.reorder_deadline(),Some(21));
+        assert_eq!(d.flush(21).unwrap().iter().map(|(sample,_)|*sample).collect::<Vec<_>>(),[96,192]);
+        assert_eq!(d.reorder_deadline(),None);
+    }
+    #[test]
+    fn bounded_reordering_preserves_wrap_gaps_and_authentication() {
+        let mut decoder = Decoder::new([9;32], Format::from_bits(0x4000).unwrap());
+        assert_eq!(decoder.push(&sequenced(0,0,65535),101,0).unwrap().len(),1);
+        assert!(decoder.push(&sequenced(96,2,1),101,1).unwrap().is_empty());
+        let packets = decoder.push(&sequenced(48,1,0),101,2).unwrap();
+        assert_eq!(packets.iter().map(|(sample,_)|*sample).collect::<Vec<_>>(),[48,96]);
+        assert!(decoder.push(&sequenced(192,4,3),101,3).unwrap().is_empty());
+        assert!(decoder.flush(22).unwrap().is_empty());
+        let packets = decoder.flush(23).unwrap();
+        assert_eq!(packets[0].0,192);
+        assert_eq!(u64::from_le_bytes(packets[0].1[2..10].try_into().unwrap()),4000);
+        assert!(decoder.push(&sequenced(144,3,2),101,24).unwrap().is_empty(),"too-late packets cannot regress playback");
+        let mut bad=sequenced(240,5,4);bad[15]^=1;
+        assert!(decoder.push(&bad,101,25).is_err());
+        assert_eq!(decoder.push(&sequenced(240,5,4),101,26).unwrap().len(),1,"invalid ciphertext cannot poison replay state");
     }
     #[test]
     fn rtp_auth_replay_timestamp_wrap_and_pcm() {

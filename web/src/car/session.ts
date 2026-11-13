@@ -108,7 +108,7 @@ export function renderStats(l: Local): void {
     [1, '本页绘制 / 丢弃', `${l.decoded} / ${l.dropped} 帧`],
     // Volume is not measurable here; show the audio format actually received, or say none arrived.
     [0, '音频', l.audio ? `${l.audio.codec} · ${(l.audio.rate / 1000).toFixed(l.audio.rate % 1000 ? 1 : 0)} kHz ${l.audio.channels >= 2 ? '立体声' : '单声道'}` : noAudio],
-    [1, '解码器 / 回调', `${l.codec ?? dash} · ${l.hardware ? '硬件优先' : '软件'} / ${num(l.decodeMs, 1, ' ms（最近帧均值）')}`],
+    [1, '解码器 / 回调', `${l.codec ?? dash} · ${l.hardware ? '硬件优先' : '无硬件偏好'} / ${num(l.decodeMs, 1, ' ms（最近帧均值）')}`],
     [0, '颜色', l.color ?? dash],
     [1, '媒体接收速率', kbps===undefined?'采样中':`${kbps.toFixed(kbps<10?1:0)} Kbps · ${(history.intervalMs/1000).toFixed(1)} s 窗口${l.idle?'（无新帧）':''}`, spark(history.kbps, '#3EA6FF')],
     [0, '媒体流量', `本页累计 ${(l.bytes/1024).toFixed(1)} KiB · 本窗口 ${kb===undefined?'采样中':`${kb.toFixed(1)} KiB`}`, spark(history.kb, '#CCCCCC')],

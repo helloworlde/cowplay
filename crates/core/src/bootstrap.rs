@@ -42,7 +42,11 @@ impl Bootstrap {
             None => "IAP_LINK_NEGOTIATING",
             Some(Stage::Identifying) => "ACCESSORY_IDENTIFYING",
             Some(Stage::Authenticating) => "ACCESSORY_AUTHENTICATING",
-            Some(Stage::Ready) => "WIFI_HANDOFF_PENDING",
+            Some(Stage::Ready) => match self.wireless.as_ref() {
+                Some(w) if w.session_sent => "CARPLAY_INVITATION_SENT",
+                Some(w) if w.wifi_sent => "WIFI_CONFIGURATION_SENT",
+                _ => "WIFI_HANDOFF_PENDING",
+            },
             Some(Stage::Failed) => "ACCESSORY_AUTH_FAILED",
         }
     }

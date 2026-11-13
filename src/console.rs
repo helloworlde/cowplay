@@ -829,6 +829,8 @@ struct PrefsPatch {
     prefs: Value,
 }
 async fn prefs_post(State(a): State<Arc<Admin>>, h: HeaderMap, body: Bytes) -> Response {
+    // Keep read/merge/save/apply/rollback indivisible across car and phone writers.
+    let _preferences = a.preferences_gate.lock().unwrap();
     let me = match client(&a, &h, true) {
         Ok(c) => c,
         Err(r) => return r,
@@ -862,7 +864,13 @@ async fn prefs_post(State(a): State<Arc<Admin>>, h: HeaderMap, body: Bytes) -> R
             || prefs.resolution != target.prefs.resolution || prefs.fps != target.prefs.fps || prefs.codec != target.prefs.codec);
     match a.hub.clients.set_prefs(&target.id, prefs) {
         Ok(c) => {
-            a.apply_display(reconfigure);
+            if let Err(error) = a.apply_display(reconfigure) {
+                let restore = a.hub.clients.set_prefs(&target.id, target.prefs.clone());
+                return fail(StatusCode::CONFLICT, match restore {
+                    Ok(_) => error,
+                    Err(restore) => format!("{error}；恢复原偏好失败：{restore}"),
+                });
+            }
             json_ok(json!({"prefs": c.prefs, "spec": a.hub.display_spec()}))
         }
         Err(e) => fail(StatusCode::BAD_REQUEST, e),
@@ -950,7 +958,6 @@ async fn policy_post(State(a): State<Arc<Admin>>, h: HeaderMap, body: Bytes) -> 
     let Ok(p) = serde_json::from_slice::<PolicyPatch>(&body) else { return fail(StatusCode::BAD_REQUEST, "格式无效") };
     if p.max_res.as_ref().is_some_and(|v| crate::policy::resolution_box(v).is_none())
         || p.max_fps.is_some_and(|v| !f50_core::info::FRAME_RATES.contains(&v)) { return fail(StatusCode::BAD_REQUEST, "设备画面上限无效"); }
-    let before=a.policy();
     match a.update_policy(|x| {
         if let Some(v) = p.ask_when_multi {
             x.ask_when_multi = v;
@@ -958,7 +965,7 @@ async fn policy_post(State(a): State<Arc<Admin>>, h: HeaderMap, body: Bytes) -> 
         if let Some(v) = &p.max_res { x.max_res = v.clone(); }
         if let Some(v) = p.max_fps { x.max_fps = v; }
     }) {
-        Ok(p) => { if p.max_res!=before.max_res||p.max_fps!=before.max_fps {a.apply_display(true);} json_ok(json!({"ask_when_multi": p.ask_when_multi,"max_res":p.max_res,"max_fps":p.max_fps,"spec":a.hub.display_spec()})) },
+        Ok(p) => { if let Err(error) = a.apply_display(true) { return fail(StatusCode::CONFLICT, error); } json_ok(json!({"ask_when_multi": p.ask_when_multi,"max_res":p.max_res,"max_fps":p.max_fps,"spec":a.hub.display_spec()})) },
         Err(e) => fail(StatusCode::CONFLICT, e),
     }
 }
@@ -980,6 +987,33 @@ async fn summary_get(State(a): State<Arc<Admin>>, h: HeaderMap, Query(q): Query<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn picture_api_rolls_back_full_queue_and_identical_retry_is_applied() {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let (manager,_bluez,old,dir)=crate::bluetooth::recovery_tests::admin_fixture().await;
+        let (hub,mut commands)=f50_server::Hub::with_phones("123456".into(),"https://test.invalid".into(),old.phones.clone());
+        let selection=hub.phones.snapshot();assert!(hub.phones.handoff(selection.epoch,selection.device.as_deref().unwrap()));
+        let a=Admin::new(manager,hub.clone(),"https://test.invalid".into(),dir.path().join("cowplay.uci"),dir.path().join("config"),dir.path().to_owned(),"cert".into(),"key".into(),"127.0.0.1:8080".parse().unwrap(),"127.0.0.1:7000".parse().unwrap(),None,(800,480)).unwrap();
+        let screen=hub.clients.admit_token(&hub.clients.token(),"screen","synthetic","","").unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
+        let server=tokio::spawn(axum::serve(listener,f50_server::router(hub.clone())).into_future());
+        let mut socket=tokio::net::TcpStream::connect(address).await.unwrap();
+        let request=format!("GET /ws HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: https://test.invalid\r\nCookie: {}={}\r\n\r\n",f50_server::clients::COOKIE,screen.id);
+        socket.write_all(request.as_bytes()).await.unwrap();let mut reply=[0;4096];let n=socket.read(&mut reply).await.unwrap();assert!(std::str::from_utf8(&reply[..n]).unwrap().contains("101 Switching Protocols"));
+        let hello=br#"{"takeover":false}"#;let mut frame=vec![0x81,0x80|hello.len() as u8,0,0,0,0];frame.extend(hello);socket.write_all(&frame).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1),async {while !hub.viewer_active(){tokio::task::yield_now().await;}}).await.unwrap();
+        a.prepare_display();let original=hub.display_spec();hub.phone_active.store(true,Ordering::Release);
+        while hub.control.try_send(f50_server::Control::Keyframe).is_ok() {}
+        let mut headers=HeaderMap::new();headers.insert("cookie",format!("{}={}",f50_server::clients::COOKIE,screen.id).parse().unwrap());headers.insert("origin","https://test.invalid".parse().unwrap());
+        let body=json!({"prefs":{"quality":"custom","resolution":"720p","fps":30}}).to_string();
+        assert_eq!(prefs_post(State(a.clone()),headers.clone(),body.clone().into()).await.status(),StatusCode::CONFLICT);
+        assert_eq!(hub.display_spec(),original);assert_eq!(hub.clients.get(&screen.id).unwrap().prefs,screen.prefs);
+        while commands.try_recv().is_ok() {}
+        assert_eq!(prefs_post(State(a.clone()),headers,body.into()).await.status(),StatusCode::OK);
+        assert_ne!(hub.display_spec(),original);assert_eq!(hub.clients.get(&screen.id).unwrap().prefs.quality,"custom");
+        assert!(matches!(commands.try_recv().unwrap(),f50_server::Control::EndSession));
+        hub.pause_phone().unwrap();drop(socket);server.abort();
+    }
     #[cfg(feature = "tesla")]
     #[tokio::test]
     async fn tesla_settings_reuse_screen_authorization_without_a_management_token() {

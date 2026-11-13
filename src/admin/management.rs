@@ -136,7 +136,7 @@ fn update(a: &Admin, args: &serde_json::Value) -> Result<serde_json::Value, Stri
         policy.max_fps = p.max_fps;
         policy.auto_downgrade = p.auto_downgrade;
     })?;
-    a.apply_display(true);
+    a.apply_display(true)?;
     Ok(serde_json::json!({"policy":policy}))
 }
 
