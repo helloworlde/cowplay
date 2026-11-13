@@ -92,8 +92,8 @@ pub fn decode_state(category: Category, payload: &[u8], received_ms: u64) -> Res
                 .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 2000.0)
                 .map(|v| f64::from(v) * 1.609344);
             Ok(Update::Charge {
-                soc_pct: reading(soc, at, true),
-                range_km: reading(range, at, true),
+                soc_pct: reading(soc, at, at.is_some()),
+                range_km: reading(range, at, at.is_some()),
             })
         }
         Category::Tires => {

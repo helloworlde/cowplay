@@ -22,14 +22,15 @@ const phases: Record<string, string> = {
   unconfigured: '尚未配置车辆', configuration_error: '配置或本机密钥不可用', disabled: '车辆连接已停用',
   connecting: '正在寻找并连接车辆', authorizing: '正在验证车辆授权', reading: '已连接，正在读取车辆数据',
   not_authorized: '车辆尚未授权本机公钥', authorization_failed: '车辆授权验证失败',
-  pairing: '等待车内确认授权', pairing_succeeded: '车辆已确认配对，请连接并核对读数',
+  pairing: '等待车内确认授权', pairing_succeeded: '车辆已确认配对，正在开始读取',
   pairing_failed: '配对失败，请检查车内提示后重试', pairing_timeout: '配对超时，请检查车内提示后重试', querying: '正在读取空调状态', command_pending: '正在发送空调命令', pairing_cancelled: '配对已取消',
   disconnected: '已断开，自动重连已停止', stopped: '读取已停止',
   private_bus_unavailable: '蓝牙服务不可用', ble_scan_failed: '未发现车辆或蓝牙扫描失败',
   ble_connect_failed: '车辆蓝牙连接失败', ble_gatt_failed: '车辆数据通道不可用',
   charge_read_failed: '电量与续航读取失败', tire_read_failed: '胎压读取失败',
   cleanup_failed: '数据通道释放未确认，已停止重试', read_attempts_exhausted: '读取次数已耗尽，请重试',
-  charge_paused: '电量与续航读取已暂停，请重试', tires_paused: '胎压读取已暂停，请重试', reads_paused: '车辆数据读取已暂停，请重试',
+  charge_paused: '电量与续航暂时失败，退避后自动重试', tires_paused: '胎压暂时失败，退避后自动重试', reads_paused: '车辆数据暂时失败，退避后自动重试',
+  vehicle_asleep: '车辆休眠中，降低频率探测', ble_discovery_busy: '蓝牙扫描占用中，等待释放后重试', insufficient_privileges: '当前权限或车辆状态不允许读取，请核对车辆条件',
 };
 const field = (label: string, node: HTMLElement) => h('label', {class: 'manage-field'}, h('span', {}, label), node);
 const row = (label: string, node: HTMLElement) => h('div', {class: 'tesla-row'}, h('span', {}, label), node);
@@ -37,7 +38,8 @@ const number = (value: number | null | undefined, unit: string, digits = 0) => v
 /** A reading is shown only while fresh and trusted; otherwise "—" with a short reason (never a stale value). */
 function metric(value: number | null | undefined, reading: Reading | null | undefined, unit: string, connected: boolean, ttl: number, digits = 0): [string, string] {
   if (!connected) return ['—', '车辆未连接'];
-  if (value != null && Number.isFinite(value) && reading?.sampled_time_trusted && (reading.sampled_ms == null || reading.sampled_ms <= Date.now() + 5000) && Math.max(Date.now() - reading.received_ms, reading.sampled_ms == null ? 0 : Date.now() - reading.sampled_ms) <= ttl) return [number(value, unit, digits), ''];
+  if (value != null && Number.isFinite(value) && reading?.sampled_time_trusted && reading.sampled_ms != null && reading.sampled_ms <= Date.now() + 5000 && Math.max(Date.now() - reading.received_ms, reading.sampled_ms == null ? 0 : Date.now() - reading.sampled_ms) <= ttl) return [number(value, unit, digits), ''];
+  if (reading?.sampled_ms == null && reading) return ['—', '采样时间未知'];
   return reading ? ['—', '已过期'] : ['—', '暂无读数'];
 }
 type StepChip = '' | '下一步' | '进行中' | '已连接' | '已授权';
@@ -46,12 +48,13 @@ export function teslaSteps(s: TeslaStatus): StepChip[] {
   const needsPairing = ['not_authorized', 'authorization_failed', 'pairing_failed', 'pairing_timeout', 'pairing_cancelled'].includes(s.phase);
   const setup: StepChip = !s.configured || !s.key_ready || !s.enabled ? '下一步' : '';
   const pair: StepChip = setup ? '' : s.pairing === 'pairing' ? '进行中' : needsPairing ? '下一步' : '';
-  const link: StepChip = setup || pair ? '' : s.vehicle?.connected && s.phase === 'reading' ? '已连接' : s.enabled ? '下一步' : '';
+  const link: StepChip = setup || pair ? '' : s.vehicle?.connected && ['reading', 'vehicle_asleep', 'charge_paused', 'tires_paused', 'reads_paused'].includes(s.phase) ? '已连接' : s.enabled ? '下一步' : '';
   return [setup, pair, link, s.climate?.authorized ? '已授权' : '', s.ultra?.climate_control?.allowed ? '已授权' : ''];
 }
 export function freshnessSummary(connected: boolean, reasons: string[]): string {
   if (!connected) return '车辆未连接，读数暂不可用。';
   const stale = reasons.filter(r => r === '已过期').length, missing = reasons.filter(r => r === '暂无读数').length;
+  if (reasons.includes('采样时间未知')) return '车辆采样时间未知，已隐藏未确认的当前值';
   if (stale) return `${stale} 项读数已过期或采样时间不可信，已隐藏旧值，等待车辆新数据。`;
   if (missing === reasons.length) return '已连接，尚未收到车辆读数。';
   return '电量与续航为 30 秒内采样，胎压为 2 分钟内采样。';
@@ -119,8 +122,8 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
     driverFingerprint.textContent = climate?.public_key_fingerprint ?? '—';
     const current = data && climateFresh();
     climateValues.textContent = current ? `空调：${data.hvac_on == null ? '未知' : data.hvac_on ? '开启' : '关闭'} · 车内 ${number(data.inside_temp_celsius, '°C', 1)} · 车外 ${number(data.outside_temp_celsius, '°C', 1)} · 目标：驾驶位 ${number(data.driver_temp_celsius, '°C', 1)} / 副驾 ${number(data.passenger_temp_celsius, '°C', 1)}` : '空调与温度：— · 尚无当前读数或读数已过期';
-    const commands: Record<string, string> = {idle: '尚未发送控制命令', pending: '正在发送单次命令…', confirmed: '车辆已确认命令；当前读数以上次读取为准', unconfirmed: '命令结果未确认，请读取状态后判断，不会自动重试', cancelled: '命令已取消，车辆结果需重新读取'};
-    climateStatus.textContent = climate?.phase === 'querying' ? '正在连接车辆并读取空调状态…' : climate?.phase === 'pairing' ? '正在申请 Driver 授权，请在车内确认…' : climate?.phase === 'command_pending' ? commands.pending : climate?.last_command_status === 'unconfirmed' ? commands.unconfirmed : climate?.phase === 'failed' ? '空调任务失败，请检查车辆连接与授权后重试。' : climate?.phase === 'cancelled' ? '空调任务已取消；已发送命令的结果仍需重新读取。' : climate?.authorized ? commands[climate.last_command_status] ?? '空调状态未知' : '空调需要显式升级车辆控制授权；现有只读授权不足，可读取状态验证本机已有的 Driver 授权。';
+    const commands: Record<string, string> = {idle: '尚未发送控制命令', pending: '正在发送单次命令…', confirmed: '车辆已确认命令，当前状态以车辆读回为准', unconfirmed: '命令结果未确认，请读取状态后判断，不会自动重试', cancelled: '命令已取消，车辆结果需重新读取'};
+    climateStatus.textContent = climate?.phase === 'readback_failed' ? '车辆已确认命令，状态读回失败，请刷新核对' : climate?.phase === 'insufficient_privileges' ? '当前权限或车辆状态不允许空调操作，请核对车辆条件' : climate?.phase === 'querying' ? '正在连接车辆并读取空调状态…' : climate?.phase === 'pairing' ? '正在申请 Driver 授权，请在车内确认…' : climate?.phase === 'command_pending' ? commands.pending : climate?.last_command_status === 'unconfirmed' ? commands.unconfirmed : climate?.phase === 'failed' ? '空调任务失败，请检查车辆连接与授权后重试。' : climate?.phase === 'cancelled' ? '空调任务已取消；已发送命令的结果仍需重新读取。' : climate?.authorized ? commands[climate.last_command_status] ?? '空调状态未知' : '空调需要显式升级车辆控制授权；现有只读授权不足，可读取状态验证本机已有的 Driver 授权。';
     climateAge.textContent = `接收时间：${climate?.received_ms != null ? `${Math.max(0, Math.floor((Date.now() - climate.received_ms) / 1000))} 秒前` : '未知'} · 车辆采样时间：${data?.sampled_ms != null ? `${Math.max(0, Math.floor((Date.now() - data.sampled_ms) / 1000))} 秒前` : '未知'}`;
     climateRange.textContent = `车辆允许的温度范围：${current && data.min_temp_celsius != null && data.max_temp_celsius != null ? `${data.min_temp_celsius}–${data.max_temp_celsius} °C` : '未知，请读取车辆状态'}`;
     if (!temperatureDirty && current) { driver.value = data.driver_temp_celsius == null ? '' : String(data.driver_temp_celsius); passenger.value = data.passenger_temp_celsius == null ? '' : String(data.passenger_temp_celsius); }

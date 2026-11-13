@@ -109,7 +109,11 @@ pub async fn enroll_on(config: Config, stop: watch::Receiver<bool>, bus: &str, a
 pub(super) async fn enroll_with_progress(config: Config, stop: watch::Receiver<bool>, bus: &str, adapter: u16, progress: impl Fn(&'static str) + Send) -> Result<()> {
     enroll_for(config, stop, bus, adapter, f50_core::tesla::EnrollmentPermission::VehicleMonitor, progress).await
 }
-pub(super) async fn enroll_for(config: Config, mut stop: watch::Receiver<bool>, bus: &str, adapter: u16, permission: f50_core::tesla::EnrollmentPermission, progress: impl Fn(&'static str) + Send) -> Result<()> {
+pub(super) async fn enroll_for(config: Config, stop: watch::Receiver<bool>, bus: &str, adapter: u16, permission: f50_core::tesla::EnrollmentPermission, progress: impl Fn(&'static str) + Send) -> Result<()> {
+    enroll_shared(config, stop, bus, adapter, permission, progress, Arc::new(super::session::Store::default())).await
+}
+pub(super) async fn enroll_shared(config: Config, mut stop: watch::Receiver<bool>, bus: &str, adapter: u16, permission: f50_core::tesla::EnrollmentPermission, progress: impl Fn(&'static str) + Send, store: Arc<super::session::Store>) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     let bytes = f50_server::settings::read(
         config
             .private_key
@@ -120,110 +124,164 @@ pub(super) async fn enroll_for(config: Config, mut stop: watch::Receiver<bool>, 
     let identity = Identity::from_pkcs8(&bytes)?;
     let request = identity.enrollment_request_for(permission);
     let mut client = Client::new(&config.vin, identity)?;
-    let mut link = Link::open_on(bus, &client.local_name(), stop.clone(), adapter).await?;
+    let mut session = store.take(&config, bus, adapter, &mut stop).await?;
     let result=async{
+        let link = &mut session.link;
         link.send(&request,&mut stop).await?;
         progress("awaiting_confirmation");
-        for _ in 0..12 {
-            if *stop.borrow(){return Err::<(),Box<dyn std::error::Error+Send+Sync>>("Tesla enrollment cancelled".into());}
-            let handshake=tokio::time::timeout(Duration::from_secs(4),async{
-                link.send(&client.hello(),&mut stop).await?;
-                loop {let bytes=link.receive(&mut stop).await?;if client.accept_hello(&bytes)?{return Ok::<_,Box<dyn std::error::Error+Send+Sync>>(());}}
-            }).await;
-            if matches!(handshake,Ok(Ok(()))){progress("authorized");return Ok(());}
-            tokio::select!{_=stop.changed()=>return Err("Tesla enrollment cancelled".into()),_=tokio::time::sleep(Duration::from_secs(2))=>{}}
-        }Err("Tesla公钥授权未在有界窗口内完成；保留密钥，确认车辆权限后重试".into())
+        let mut source = EnrollmentHello { link, client: &mut client };
+        wait_for_authorization(&mut source, &mut stop, deadline, Duration::from_secs(2)).await?;
+        progress("authorized");
+        Ok(())
     }.await;
-    let cleanup = link.close().await;
-    cleanup?;
+    session.finish(None, false).await?;
     result
+}
+trait EnrollmentSource {
+    fn reusable(&self) -> bool { true }
+    fn confirm(&mut self, stop: &mut watch::Receiver<bool>) -> impl std::future::Future<Output = Result<()>> + Send;
+}
+struct EnrollmentHello<'a> { link: &'a mut Link, client: &'a mut Client }
+impl EnrollmentSource for EnrollmentHello<'_> {
+    fn reusable(&self) -> bool { self.link.can_reuse() }
+    async fn confirm(&mut self, stop: &mut watch::Receiver<bool>) -> Result<()> {
+        self.link.send(&self.client.hello(), stop).await?;
+        loop { if self.client.accept_hello(&self.link.receive(stop).await?)? { return Ok(()); } }
+    }
+}
+async fn wait_for_authorization(source: &mut impl EnrollmentSource, stop: &mut watch::Receiver<bool>, deadline: tokio::time::Instant, retry_delay: Duration) -> Result<()> {
+    while tokio::time::Instant::now() < deadline {
+        if *stop.borrow() { return Err("Tesla enrollment cancelled".into()); }
+        if !source.reusable() { return Err("Tesla enrollment incomplete frame; reconnect required".into()); }
+        let until = deadline.min(tokio::time::Instant::now() + Duration::from_secs(4));
+        if matches!(tokio::time::timeout_at(until, source.confirm(stop)).await, Ok(Ok(()))) { return Ok(()); }
+        if !source.reusable() { return Err("Tesla enrollment incomplete frame; reconnect required".into()); }
+        tokio::select! { biased;
+            _=stop.changed()=>return Err("Tesla enrollment cancelled".into()),
+            _=tokio::time::sleep_until(deadline.min(tokio::time::Instant::now()+retry_delay))=>{}
+        }
+    }
+    Err("Tesla公钥授权未在窗口内完成；保留密钥，确认车辆权限后重试".into())
 }
 pub async fn run(config: Config, feed: Arc<Feed>, stop: watch::Receiver<bool>) -> Result<()> {
     run_on(config, feed, stop, crate::board::BUS, 0).await
 }
-pub(super) async fn run_on(config: Config, feed: Arc<Feed>, mut stop: watch::Receiver<bool>, bus: &str, adapter: u16) -> Result<()> {
-    let bytes = f50_server::settings::read(
-        config
-            .private_key
-            .to_str()
-            .ok_or("invalid Tesla key path")?,
-        4096,
-    )?;
-    let identity = Identity::from_pkcs8(&bytes)?;
-    let mut client = Client::new(&config.vin, identity)?;
-    let mut failures = 0u8;
-    let mut health = ReadHealth::default();
-    let result=async{
-        loop {
-            if *stop.borrow(){break Ok(());}
-            feed.status(true,false,"connecting");
-            let mut link=match Link::open_on(bus,&client.local_name(),stop.clone(),adapter).await {
-                Ok(link)=>link,
-                Err(error)=>{
-                    if *stop.borrow(){break Ok(());}
-                    let failure=error.downcast_ref::<super::transport::Failure>();
-                    let phase=failure.map_or("private_bus_unavailable",|e|e.stage);feed.status(true,false,phase);
-                    if failure.is_some_and(|e|e.cleanup_uncertain){break Err("Tesla BLE setup cleanup failed; no automatic retry".into());}
-                    failures+=1;if failures>=3{break Err("Tesla BLE connection stopped after three attempts".into());}
-                    tokio::select!{_=stop.changed()=>break Ok(()),_=tokio::time::sleep(Duration::from_secs(u64::from(failures)*2))=>{}}continue;
-                }
-            };
-            feed.status(true,true,"authorizing");
-            let mut phase="authorization_failed";
-            let reading=read(&mut link,&mut client,&feed,&mut stop,&mut failures,&mut phase,&mut health).await;
-            let cleanup=link.close().await;feed.status(true,false,if *stop.borrow(){"stopped"}else{phase});
-            if cleanup.is_err(){feed.status(true,false,"cleanup_failed");break Err("Tesla BLE cleanup failed; not retrying an uncertain connection".into());}
-            if *stop.borrow(){break Ok(());}
-            if reading.as_ref().err().is_some_and(|e|e.downcast_ref::<f50_core::tesla::Error>()==Some(&f50_core::tesla::Error::NotAuthorized)) {feed.status(true,false,"not_authorized");break Err("Tesla has not authorized this receiver public key".into());}
-            if reading.as_ref().err().is_some_and(|e|e.downcast_ref::<ProtocolError>()==Some(&ProtocolError::Exhausted)) {
-                feed.status(true,false,"read_attempts_exhausted");break Err("Tesla read attempts exhausted; explicit retry required".into());
-            }
-            failures+=1;
-            if failures>=3{break Err("Tesla BLE read failed after three attempts".into());}
-            tokio::select!{_=stop.changed()=>break Ok(()),_=tokio::time::sleep(Duration::from_secs(u64::from(failures)*2))=>{}}
-        }
-    }.await;
-    if *stop.borrow() {
-        feed.status(true, false, "stopped");
-    }
-    result
+pub(super) async fn run_on(config: Config, feed: Arc<Feed>, stop: watch::Receiver<bool>, bus: &str, adapter: u16) -> Result<()> {
+    run_shared_on(config, feed, stop, bus, adapter, None).await
 }
-async fn read(
-    link: &mut Link,
-    client: &mut Client,
-    feed: &Feed,
-    stop: &mut watch::Receiver<bool>,
-    failures: &mut u8,
-    phase: &mut &'static str,
-    health: &mut ReadHealth,
-) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(4), async {
-        link.send(&client.hello(), stop).await?;
-        loop {
-            let packet = link.receive(stop).await?;
-            if client.accept_hello(&packet)? {
-                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
-            }
-        }
-    })
-    .await??;
-    feed.status(true, true, "reading");
-    let mut source = AuthenticatedReads { link, client };
+pub(super) async fn run_shared_on(config: Config, feed: Arc<Feed>, mut stop: watch::Receiver<bool>, bus: &str, adapter: u16, retained: Option<Arc<super::session::Store>>) -> Result<()> {
+    // Validate local configuration once; an invalid identity is not a radio retry.
+    super::session::load_identity(&config)?;
+    let local = Arc::new(super::session::Store::default());
+    let store = retained.as_ref().unwrap_or(&local);
+    let mut failures = 0u32;
     loop {
+        if *stop.borrow() { return Ok(()); }
+        if !store.retained() { feed.status(true, false, "connecting"); }
+        let mut session = match store.take(&config, bus, adapter, &mut stop).await {
+            Ok(session) => session,
+            Err(error) => {
+                let failure = error.downcast_ref::<super::transport::Failure>();
+                if failure.is_some_and(|e| e.cleanup_uncertain) { return Err(error); }
+                if *stop.borrow() { return Ok(()); }
+                feed.status(true, false, failure.map_or("private_bus_unavailable", |e| e.stage));
+                if failure.is_some_and(|e| e.cleanup_uncertain) { return Err(error); }
+                failures = failures.saturating_add(1);
+                tokio::select! { biased; _=stop.changed()=>return Ok(()), _=tokio::time::sleep(reconnect_delay(failures))=>{} }
+                continue;
+            }
+        };
+        let mut phase = "authorization_failed";
+        let reading = {
+        let mut control_stop = stop.clone();
+        let (io_cancel, mut io_stop) = watch::channel(false);
+        let reading = read_session(&mut session, &config, &feed, &mut control_stop, &mut io_stop, &mut failures, &mut phase);
+        tokio::pin!(reading);
+        tokio::select! { biased;
+            _=stop.changed()=>{
+                // A climate handoff drains only the bounded in-flight read. Explicit
+                // disconnect/service stop still cancels transport immediately.
+                if !store.handoff() { let _=io_cancel.send(true); }
+                reading.await
+            },
+            result=&mut reading=>result,
+        }
+        };
+        if *stop.borrow() {
+            // A handoff may keep only complete frames. Explicit stop/disconnect closes
+            // the service-scoped store in Manager after this inline task has exited.
+            session.finish(retained.as_ref(), true).await?;
+            return Ok(());
+        }
+        session.finish(None, false).await?;
+        feed.status(true, false, phase);
+        if reading.as_ref().err().is_some_and(|e| e.downcast_ref::<ProtocolError>() == Some(&ProtocolError::VehicleFault(7))) {
+            feed.status(true, false, "insufficient_privileges");
+            return reading;
+        }
+        if reading.as_ref().err().is_some_and(|e| e.downcast_ref::<ProtocolError>() == Some(&ProtocolError::NotAuthorized)) {
+            feed.status(true, false, "not_authorized");
+            return reading;
+        }
+        failures = failures.saturating_add(1);
+        tokio::select! { biased; _=stop.changed()=>return Ok(()), _=tokio::time::sleep(reconnect_delay(failures))=>{} }
+    }
+}
+async fn read_session(session: &mut super::session::Session, config: &Config, feed: &Feed, stop: &mut watch::Receiver<bool>, io_stop: &mut watch::Receiver<bool>, failures: &mut u32, phase: &mut &'static str) -> Result<()> {
+    loop {
+        if *stop.borrow() { return Ok(()); }
+        if tokio::time::Instant::now() >= session.sleep_check {
+            // Optional read-only VCSEC support must not gate Infotainment on older firmware.
+            session.asleep = sleep_state(session, config, stop, io_stop).await.unwrap_or(None);
+            if !session.link.can_reuse() { return Err("Tesla BLE incomplete sleep-state frame".into()); }
+            session.sleep_check = tokio::time::Instant::now() + Duration::from_secs(30);
+        }
+        if session.asleep == Some(true) {
+                feed.status(true, true, "vehicle_asleep");
+                tokio::select! { biased; _=stop.changed()=>return Ok(()), _=tokio::time::sleep_until(session.sleep_check)=>{} }
+                continue;
+        }
+        if *stop.borrow() { return Ok(()); }
+        if tokio::time::Instant::now() < session.next_poll {
+            tokio::select! { biased; _=stop.changed()=>return Ok(()), _=tokio::time::sleep_until(session.next_poll)=>{} }
+            continue;
+        }
+        let index = session.authenticate(config, false, io_stop).await?;
+        if *stop.borrow() { return Ok(()); }
+        feed.status(true, true, "reading");
+        let (link, client, health) = session.parts(index);
+        let mut source = AuthenticatedReads { link, client, io_stop };
         poll_round(&mut source, feed, stop, phase, health).await?;
         *failures = 0;
-        tokio::select! {_=stop.changed()=>return Ok(()),_=tokio::time::sleep(Duration::from_secs(5))=>{}}
+        session.next_poll = tokio::time::Instant::now()+Duration::from_secs(5);
+        if *stop.borrow() { return Ok(()); }
     }
+}
+async fn sleep_state(session: &mut super::session::Session, config: &Config, control_stop: &watch::Receiver<bool>, stop: &mut watch::Receiver<bool>) -> Result<Option<bool>> {
+    let index = session.authenticate(config, true, stop).await?;
+    if *control_stop.borrow() { return Ok(None); }
+    let (link, client, _) = session.parts(index);
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        link.send(&client.sleep_query()?, stop).await?;
+        loop {
+            if let Some(asleep) = client.accept_sleep_response(&link.receive(stop).await?)? { return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(asleep); }
+        }
+    }).await;
+    client.cancel_query();
+    result?
 }
 
 trait ReadSource {
     fn query(&mut self, category: Category, stop: &mut watch::Receiver<bool>)
         -> impl std::future::Future<Output = Result<Update>> + Send;
 }
-struct AuthenticatedReads<'a> { link: &'a mut Link, client: &'a mut Client }
+struct AuthenticatedReads<'a> { link: &'a mut Link, client: &'a mut Client, io_stop: &'a mut watch::Receiver<bool> }
 impl ReadSource for AuthenticatedReads<'_> {
-    async fn query(&mut self, category: Category, stop: &mut watch::Receiver<bool>) -> Result<Update> {
+    async fn query(&mut self, category: Category, control_stop: &mut watch::Receiver<bool>) -> Result<Update> {
+        let stop = &mut *self.io_stop;
         for attempt in 0..2 {
+            if *control_stop.borrow() { self.client.cancel_query(); return Err("Tesla read handoff".into()); }
+            if !self.link.can_reuse() { return Err("Tesla BLE incomplete frame before read".into()); }
             let outcome = tokio::time::timeout(Duration::from_secs(5), async {
                 self.link.send(&self.client.query(category)?, stop).await?;
                 loop {
@@ -240,32 +298,40 @@ impl ReadSource for AuthenticatedReads<'_> {
             // A timeout or bare fault can leave a request pending. Retire its UUID
             // before another category is sent, preserving this authenticated session.
             if outcome.is_err() { self.client.cancel_query(); }
+            if outcome.is_err() && !self.link.can_reuse() { return Err("Tesla BLE incomplete frame; reconnect required".into()); }
             return outcome;
         }
         unreachable!()
     }
 }
 #[derive(Default)]
-struct ReadHealth { failures: [u8; 2] }
+pub(super) struct ReadHealth { pub(super) failures: [u8; 2], pub(super) retry_at: [Option<tokio::time::Instant>; 2] }
+fn reconnect_delay(failures: u32) -> Duration { Duration::from_secs((2u64 << failures.saturating_sub(1).min(9)).min(900)) }
+fn category_delay(failures: u8) -> Duration { Duration::from_secs((5u64 << failures.saturating_sub(3).min(6)).min(300)) }
+pub(super) fn temporary_read_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    matches!(error.downcast_ref::<ProtocolError>(), Some(ProtocolError::VehicleFault(1 | 2 | 11)))
+        || error.is::<tokio::time::error::Elapsed>()
+        || error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+}
 async fn poll_round(source: &mut impl ReadSource, feed: &Feed, stop: &mut watch::Receiver<bool>, phase: &mut &'static str, health: &mut ReadHealth) -> Result<()> {
+    poll_round_at(source, feed, stop, phase, health, tokio::time::Instant::now()).await
+}
+async fn poll_round_at(source: &mut impl ReadSource, feed: &Feed, stop: &mut watch::Receiver<bool>, phase: &mut &'static str, health: &mut ReadHealth, now: tokio::time::Instant) -> Result<()> {
     for (index, category) in [Category::Charge, Category::Tires].into_iter().enumerate() {
         if *stop.borrow() { return Ok(()); }
-        if health.failures[index] >= 3 { continue; }
+        if health.retry_at[index].is_some_and(|at| at > now) { continue; }
         *phase = match category { Category::Charge => "charge_read_failed", Category::Tires => "tire_read_failed" };
         match source.query(category, stop).await {
-            Ok(update) => { health.failures[index] = 0; feed.apply(update); }
-            Err(error) if matches!(error.downcast_ref::<ProtocolError>(), Some(ProtocolError::VehicleFault(1 | 2 | 11))) => {
-                health.failures[index] += 1;
+            Ok(update) => { health.failures[index] = 0; health.retry_at[index] = None; feed.apply(update); }
+            Err(error) if temporary_read_error(error.as_ref()) => {
+                health.failures[index] = health.failures[index].saturating_add(1);
                 let paused = health.failures[index] >= 3;
                 feed.read_failed(category, paused);
-                if paused {
-                    f50_server::diag_log!(Warn,"tesla","Tesla {:?}连续三次暂时失败，已暂停该类；其他类别继续，tesla_retry可重新读取",category);
-                }
+                health.retry_at[index] = paused.then(|| now + category_delay(health.failures[index]));
             }
             Err(error) => return Err(error),
         }
     }
-    if health.failures.iter().all(|n| *n >= 3) { return Err(ProtocolError::Exhausted.into()); }
     Ok(())
 }
 
@@ -393,31 +459,88 @@ mod tests {
         poll_round(&mut source,&feed,&mut stop,&mut phase,&mut health).await.unwrap();
         assert_eq!(feed.snapshot().values.soc_pct,Some(0.0));
     }
-    #[tokio::test] async fn all_categories_exhaust_without_reconnecting_and_explicit_reload_recovers() {
+    #[tokio::test] async fn all_categories_back_off_and_automatically_probe_without_reconnect_or_reload() {
         let mut source=Replies::default();for replies in &mut source.replies { *replies=(0..3).map(|_|Err(ProtocolError::VehicleFault(1).into())).collect(); }
         let feed=Feed::new();feed.status(true,true,"reading");let (_cancel,mut stop)=watch::channel(false);
-        let mut health=ReadHealth::default();let mut phase="reading";
-        for _ in 0..2 { poll_round(&mut source,&feed,&mut stop,&mut phase,&mut health).await.unwrap(); }
-        let error=poll_round(&mut source,&feed,&mut stop,&mut phase,&mut health).await.unwrap_err();
-        assert_eq!(error.downcast_ref::<ProtocolError>(),Some(&ProtocolError::Exhausted));
-        let count=source.calls.len();assert!(poll_round(&mut source,&feed,&mut stop,&mut phase,&mut health).await.is_err());assert_eq!(source.calls.len(),count);
-        // supervise resets the feed and run creates new budgets only on explicit retry.
-        feed.reset();health=ReadHealth::default();
-        poll_round(&mut source,&feed,&mut stop,&mut phase,&mut health).await.unwrap();
-        assert_eq!(feed.snapshot().phase,"reading");assert_eq!(feed.snapshot().values.soc_pct,Some(0.0));assert_eq!(feed.snapshot().values.tires_kpa,[Some(250.0);4]);
+        let mut health=ReadHealth::default();let mut phase="reading";let now=tokio::time::Instant::now();
+        for _ in 0..3 { poll_round_at(&mut source,&feed,&mut stop,&mut phase,&mut health,now).await.unwrap(); }
+        assert_eq!(feed.snapshot().phase,"reads_paused");
+        let count=source.calls.len();
+        poll_round_at(&mut source,&feed,&mut stop,&mut phase,&mut health,now+Duration::from_secs(4)).await.unwrap();
+        assert_eq!(source.calls.len(),count,"no busy retry before backoff");
+        poll_round_at(&mut source,&feed,&mut stop,&mut phase,&mut health,now+Duration::from_secs(5)).await.unwrap();
+        assert_eq!(source.calls.len(),count+2,"each category automatically probes at its deadline");
+        assert_eq!(health.failures,[0,0]);assert_eq!(feed.snapshot().phase,"reading");
+        assert_eq!(feed.snapshot().values.soc_pct,Some(0.0));assert_eq!(feed.snapshot().values.tires_kpa,[Some(250.0);4]);
     }
-    #[tokio::test] async fn authentication_transport_and_local_timeout_errors_are_never_category_retries() {
+    #[tokio::test] async fn authentication_and_transport_errors_still_end_the_current_connection() {
         for error in [ProtocolError::Authentication,ProtocolError::NotAuthorized,ProtocolError::Malformed,ProtocolError::Rejected,ProtocolError::VehicleFault(5)] {
             let mut source=Replies::default();source.replies[0].push_back(Err(error.into()));
             let feed=Feed::new();feed.status(true,true,"reading");let (_cancel,mut stop)=watch::channel(false);
             assert!(poll_round(&mut source,&feed,&mut stop,&mut "reading",&mut ReadHealth::default()).await.is_err());assert_eq!(source.calls,[Category::Charge]);
         }
+    }
+    #[tokio::test] async fn complete_request_read_timeout_does_not_block_other_categories() {
         let mut source=Replies::default();source.replies[0].push_back(Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()));
-        let feed=Feed::new();let (_cancel,mut stop)=watch::channel(false);
-        assert!(poll_round(&mut source,&feed,&mut stop,&mut "reading",&mut ReadHealth::default()).await.is_err());assert_eq!(source.calls,[Category::Charge]);
+        let feed=Feed::new();feed.status(true,true,"reading");let (_cancel,mut stop)=watch::channel(false);
+        let mut health=ReadHealth::default();
+        poll_round(&mut source,&feed,&mut stop,&mut "reading",&mut health).await.unwrap();
+        assert_eq!(source.calls,[Category::Charge,Category::Tires]);assert_eq!(health.failures,[1,0]);
+        assert_eq!(feed.snapshot().values.soc_pct,None);assert_eq!(feed.snapshot().values.tires_kpa,[Some(250.0);4]);
+    }
+    #[test] fn reconnect_delays_remain_bounded_beyond_three_failures() {
+        assert_eq!((1..=5).map(reconnect_delay).collect::<Vec<_>>(), [2,4,8,16,32].map(Duration::from_secs));
+        assert_eq!(reconnect_delay(u32::MAX),Duration::from_secs(900));
     }
     #[tokio::test] async fn cancellation_prevents_the_next_category() {
         let mut source=Replies::default();let feed=Feed::new();let (cancel,mut stop)=watch::channel(true);
         poll_round(&mut source,&feed,&mut stop,&mut "reading",&mut ReadHealth::default()).await.unwrap();assert!(source.calls.is_empty());drop(cancel);
     }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    struct Replies { calls: usize, authorized_at: Option<usize> }
+    impl EnrollmentSource for Replies {
+        async fn confirm(&mut self, _: &mut watch::Receiver<bool>) -> Result<()> {
+            self.calls+=1;
+            if self.authorized_at==Some(self.calls) { Ok(()) } else { Err(ProtocolError::NotAuthorized.into()) }
+        }
+    }
+    #[tokio::test] async fn fast_not_authorized_replies_do_not_exhaust_the_confirmation_window() {
+        let mut source=Replies{calls:0,authorized_at:Some(14)};let (_stop,mut cancelled)=watch::channel(false);
+        wait_for_authorization(&mut source,&mut cancelled,tokio::time::Instant::now()+Duration::from_millis(100),Duration::ZERO).await.unwrap();
+        assert_eq!(source.calls,14,"authorization after twelve refusals is still accepted within the same absolute window");
+    }
+    #[tokio::test] async fn expiry_and_pre_cancellation_do_not_extend_the_window() {
+        let mut source=Replies{calls:0,authorized_at:None};let (_stop,mut cancelled)=watch::channel(false);
+        let until=tokio::time::Instant::now()+Duration::from_millis(20);
+        assert!(wait_for_authorization(&mut source,&mut cancelled,until,Duration::from_secs(2)).await.is_err());assert_eq!(source.calls,1);
+        let (_stop,mut cancelled)=watch::channel(true);let calls=source.calls;
+        assert!(wait_for_authorization(&mut source,&mut cancelled,tokio::time::Instant::now()+Duration::from_secs(90),Duration::ZERO).await.is_err());assert_eq!(source.calls,calls);
+    }
+    #[tokio::test] async fn passive_bus_failures_continue_beyond_three_attempts_and_stop_is_cancellable() {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let dir=tempfile::tempdir().unwrap();let key=dir.path().join("synthetic.pk8");keygen(&key).unwrap();
+        let socket=dir.path().join("synthetic-bus");let listener=tokio::net::UnixListener::bind(&socket).unwrap();
+        let accepted=Arc::new(AtomicUsize::new(0));let count=accepted.clone();
+        let server=tokio::spawn(async move { loop { let (stream,_)=listener.accept().await.unwrap();count.fetch_add(1,Ordering::SeqCst);drop(stream); } });
+        let (stop,cancelled)=watch::channel(false);let address=format!("unix:path={}",socket.display());
+        let worker=tokio::spawn(async move { run_on(Config{vin:"SYNTH000000000001".into(),private_key:key},Feed::new(),cancelled,&address,0).await });
+        tokio::time::timeout(Duration::from_secs(16),async { while accepted.load(Ordering::SeqCst)<4 { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+        assert!(!worker.is_finished());stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1),worker).await.unwrap().unwrap().unwrap();server.abort();let _=server.await;
+    }
+    #[tokio::test] async fn enrollment_never_retries_after_a_partial_frame() {
+        struct Partial {calls:usize}
+        impl EnrollmentSource for Partial {
+            fn reusable(&self)->bool {self.calls==0}
+            async fn confirm(&mut self,_:&mut watch::Receiver<bool>)->Result<()> {self.calls+=1;Err("synthetic partial frame".into())}
+        }
+        let mut source=Partial{calls:0};let (_stop,mut cancelled)=watch::channel(false);
+        let error=wait_for_authorization(&mut source,&mut cancelled,tokio::time::Instant::now()+Duration::from_secs(90),Duration::ZERO).await.unwrap_err();
+        assert!(error.to_string().contains("incomplete frame"));assert_eq!(source.calls,1);
+    }
+
 }

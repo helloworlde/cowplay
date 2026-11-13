@@ -217,3 +217,15 @@ fn climate_presence_zero_celsius_limits_and_source_time_are_preserved() {
         Err(Error::Malformed)
     );
 }
+
+#[test]
+fn charge_without_source_time_cannot_claim_a_fresh_vehicle_sample() {
+    let mut fields = Vec::new();
+    proto::int(114, 68, &mut fields);
+    let update = decode_state(Category::Charge, &proto::nested(2, &proto::nested(3, &fields)), 1000).unwrap();
+    let mut telemetry = Telemetry::default();
+    telemetry.apply(update);
+    assert_eq!(telemetry.soc_pct.unwrap().sampled_ms, None);
+    assert!(!telemetry.soc_pct.unwrap().sampled_time_trusted);
+    assert_eq!(telemetry.fresh(1001).soc_pct, None);
+}

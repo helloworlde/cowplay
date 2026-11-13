@@ -28,6 +28,7 @@ pub mod transport;
 pub mod worker;
 pub mod management;
 mod climate;
+mod session;
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct AdapterState {

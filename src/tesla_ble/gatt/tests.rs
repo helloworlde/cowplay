@@ -360,6 +360,8 @@ async fn characteristics_must_belong_to_one_service_of_exact_target() {
 #[derive(Default)]
 struct Adapter {
     discovering: AtomicBool,
+    starts: AtomicUsize,
+    stops: AtomicUsize,
 }
 #[zbus::interface(name = "org.bluez.Adapter1")]
 impl Adapter {
@@ -373,6 +375,7 @@ impl Adapter {
     }
     fn set_discovery_filter(&self, _filter: HashMap<String, OwnedValue>) {}
     async fn start_discovery(&self, #[zbus(connection)] c: &Connection) -> zbus::fdo::Result<()> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
         self.discovering.store(true, Ordering::SeqCst);
         c.emit_signal(
             None::<&str>,
@@ -389,6 +392,29 @@ impl Adapter {
         Ok(())
     }
     fn stop_discovery(&self) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
         self.discovering.store(false, Ordering::SeqCst);
     }
+}
+
+#[tokio::test]
+async fn vehicle_waits_for_an_existing_discovery_and_never_stops_its_owner() {
+    let (server,bus,remote)=fixture().await;
+    let adapter=server.object_server().interface::<_,Adapter>(ADAPTER).await.unwrap();
+    adapter.get().await.discovering.store(true,Ordering::SeqCst);
+    let (stop,mut cancelled)=watch::channel(false);
+    let open=tokio::spawn(async move { super::super::transport::Link::using_bus(bus,OWNER.into(),"S0000000000000000C",&mut cancelled).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(adapter.get().await.starts.load(Ordering::SeqCst),0);assert_eq!(adapter.get().await.stops.load(Ordering::SeqCst),0);
+    adapter.get().await.discovering.store(false,Ordering::SeqCst);
+    server.emit_signal(None::<&str>,ADAPTER,"org.freedesktop.DBus.Properties","PropertiesChanged",&("org.bluez.Adapter1",HashMap::from([("Discovering",Value::from(false))]),Vec::<String>::new())).await.unwrap();
+    let mut link=tokio::time::timeout(Duration::from_secs(1),open).await.unwrap().unwrap().unwrap();
+    assert_eq!(adapter.get().await.starts.load(Ordering::SeqCst),1);assert_eq!(adapter.get().await.stops.load(Ordering::SeqCst),1);
+    link.close().await.unwrap();assert_eq!(remote.disconnects.load(Ordering::SeqCst),1);drop(stop);
+    let (server,bus,_remote)=fixture().await;
+    let adapter=server.object_server().interface::<_,Adapter>(ADAPTER).await.unwrap();adapter.get().await.discovering.store(true,Ordering::SeqCst);
+    let (stop,mut cancelled)=watch::channel(false);
+    let open=tokio::spawn(async move { super::super::transport::Link::using_bus(bus,OWNER.into(),"S0000000000000000C",&mut cancelled).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;stop.send(true).unwrap();assert!(open.await.unwrap().is_err());
+    assert!(adapter.get().await.discovering.load(Ordering::SeqCst));assert_eq!(adapter.get().await.starts.load(Ordering::SeqCst),0);assert_eq!(adapter.get().await.stops.load(Ordering::SeqCst),0);
 }

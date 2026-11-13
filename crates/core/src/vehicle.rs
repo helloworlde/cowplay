@@ -46,6 +46,7 @@ impl Reading {
     }
     pub fn fresh(&self, now: u64, ttl: u64) -> bool {
         self.sampled_time_trusted
+            && self.sampled_ms.is_some()
             && self.age_ms(now) <= ttl
             && self
                 .sampled_ms

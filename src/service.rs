@@ -277,7 +277,9 @@ pub async fn serve(
     }
     hub.reset();
     #[cfg(feature = "tesla")]
-    finish_vehicle_worker(vehicle_worker, vehicle_deadline).await;
+    if !finish_vehicle_worker(vehicle_worker, admin.tesla.close_session(), vehicle_deadline).await {
+        let _ = admin.tesla.cleanup_error();
+    }
     drop(manager);
     drop(board);
     f50_server::diag_log!(Info, "web", "service stopped; draining persistent diagnostics");
@@ -298,11 +300,18 @@ async fn expire_vehicle_feed(feed: std::sync::Arc<f50_server::vehicle::Feed>, mu
 }
 
 #[cfg(feature = "tesla")]
-async fn finish_vehicle_worker(mut worker: tokio::task::JoinHandle<()>, deadline: tokio::time::Instant) {
+async fn finish_vehicle_worker(mut worker: tokio::task::JoinHandle<()>, cleanup: impl std::future::Future<Output = std::result::Result<(), String>>, deadline: tokio::time::Instant) -> bool {
     if tokio::time::timeout_at(deadline, &mut worker).await.is_err() {
         worker.abort();
         let _ = worker.await;
         f50_server::diag_log!(Warn,"tesla","Tesla BLE停止超时");
+    }
+    match tokio::time::timeout_at(deadline, cleanup).await {
+        Ok(Ok(())) => true,
+        _ => {
+            f50_server::diag_log!(Warn,"tesla","Tesla BLE清理未确认；共享停止期限已到或清理失败");
+            false
+        }
     }
 }
 
@@ -339,8 +348,16 @@ mod ui_policy_tests {
         let worker=tokio::spawn(async move {let _guard=Released(flag);let _=ready.send(());std::future::pending::<()>().await;});
         started.await.unwrap();
         let deadline=tokio::time::Instant::now()-Duration::from_millis(1);
-        tokio::time::timeout(Duration::from_millis(200),finish_vehicle_worker(worker,deadline)).await.expect("Tesla must consume only the remaining shared stop budget");
+        assert!(tokio::time::timeout(Duration::from_millis(200),finish_vehicle_worker(worker,async { Ok(()) },deadline)).await.expect("Tesla must consume only the remaining shared stop budget"));
         assert!(released.load(Ordering::SeqCst),"aborted worker is joined before owned BlueZ cleanup");
+    }
+    #[cfg(feature = "tesla")]
+    #[tokio::test]
+    async fn stalled_vehicle_cleanup_uses_the_same_shutdown_deadline() {
+        let worker = tokio::spawn(async {});
+        let deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+        let confirmed = tokio::time::timeout(Duration::from_millis(200), finish_vehicle_worker(worker, std::future::pending(), deadline)).await.expect("cleanup cannot start an additional stop budget");
+        assert!(!confirmed, "expired cleanup must remain explicitly unconfirmed");
     }
     #[test]
     fn wireless_rename_follows_the_explicit_section_and_rejects_ambiguous_aps() {

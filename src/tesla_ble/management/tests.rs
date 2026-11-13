@@ -248,7 +248,7 @@ async fn uncertain_cleanup_blocks_pairing_and_followup_connections() {
 
 async fn climate_ready(manager: &Manager) {
     tokio::time::timeout(Duration::from_secs(1), async {
-        while manager.status().climate.phase != "ready" {
+        while !matches!(manager.status().climate.phase, "ready" | "readback_failed") {
             tokio::task::yield_now().await;
         }
     })
@@ -390,11 +390,11 @@ async fn driver_authorization_is_separate_and_ack_never_changes_measured_tempera
     climate_ready(&manager).await;
     assert_eq!(commands.load(Ordering::SeqCst), 1);
     assert_eq!(manager.status().climate.last_command_status, "confirmed");
-    assert_eq!(
-        manager.status().climate.state,
-        before,
-        "ACK cannot invent measured state"
-    );
+    assert!(before.is_some());
+    assert!(manager.status().climate.state.is_none(), "failed readback must not present old measurements as the new control result");
+    assert_eq!(manager.status().climate.phase, "readback_failed");
+    manager.command(Command::ClimateQuery).await.unwrap();
+    climate_ready(&manager).await;
     assert!(
         manager
             .command(Command::ClimateCommand(ClimateCommand::SetTemperature {
@@ -730,4 +730,60 @@ async fn managed_settings_keep_cli_monitor_identity_and_legacy_supervisor_honors
     )
     .unwrap();
     assert_eq!(load_monitor_config(&path).unwrap().private_key, monitor);
+}
+
+#[tokio::test]
+async fn successful_pairing_starts_reading_and_repeated_connect_is_single_flight() {
+    let dir=tempfile::tempdir().unwrap();let manager=Manager::new(dir.path(),Feed::new());
+    let polls=Arc::new(AtomicUsize::new(0));let p=polls.clone();let (stop,rx)=watch::channel(false);
+    let actor=tokio::spawn(manager.clone().run_with(rx,move |operation,_,feed,mut cancelled|{
+        let polls=p.clone();Box::pin(async move {
+            if operation==Operation::Pair { return Ok(Outcome::Done); }
+            assert!(operation==Operation::Poll);polls.fetch_add(1,Ordering::SeqCst);feed.status(true,true,"reading");
+            let _=cancelled.changed().await;Ok(Outcome::Done)
+        })
+    }));
+    manager.command(configure("SYNTH000000000001",true)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1),async { while polls.load(Ordering::SeqCst)!=1 { tokio::task::yield_now().await; } }).await.unwrap();
+    for _ in 0..3 { manager.command(Command::Connect).await.unwrap(); }
+    assert_eq!(polls.load(Ordering::SeqCst),1);
+    manager.command(Command::Pair).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1),async { while polls.load(Ordering::SeqCst)!=2 { tokio::task::yield_now().await; } }).await.unwrap();
+    assert!(manager.status().connected);assert_eq!(manager.status().pairing,"succeeded");
+    manager.command(Command::Connect).await.unwrap();assert_eq!(polls.load(Ordering::SeqCst),2);
+    stop.send(true).unwrap();actor.await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_retry_interrupts_passive_failure_backoff() {
+    let dir=tempfile::tempdir().unwrap();let manager=Manager::new(dir.path(),Feed::new());
+    let polls=Arc::new(AtomicUsize::new(0));let p=polls.clone();let (stop,rx)=watch::channel(false);
+    let actor=tokio::spawn(manager.clone().run_with(rx,move |_,_,feed,mut cancelled|{
+        let polls=p.clone();Box::pin(async move { polls.fetch_add(1,Ordering::SeqCst);feed.status(true,false,"ble_scan_failed");let _=cancelled.changed().await;Ok(Outcome::Done) })
+    }));
+    manager.command(configure("SYNTH000000000001",true)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1),async { while polls.load(Ordering::SeqCst)!=1 { tokio::task::yield_now().await; } }).await.unwrap();
+    manager.command(Command::Connect).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1),async { while polls.load(Ordering::SeqCst)!=2 { tokio::task::yield_now().await; } }).await.unwrap();
+    stop.send(true).unwrap();actor.await.unwrap();
+}
+
+#[tokio::test]
+async fn acknowledged_command_stays_confirmed_when_readback_is_cancelled() {
+    let dir=tempfile::tempdir().unwrap();let manager=Manager::new(dir.path(),Feed::new());
+    let observer=manager.clone();let (stop,rx)=watch::channel(false);
+    let actor=tokio::spawn(manager.clone().run_with(rx,move |operation,_,_,mut cancelled|{
+        let manager=observer.clone();Box::pin(async move { match operation {
+            Operation::ClimatePair=>Ok(Outcome::Done),
+            Operation::ClimateQuery=>Ok(Outcome::Climate(Some(ClimateState{sampled_ms:Some(now_ms()),..Default::default()}))),
+            Operation::ClimateCommand(_)=>{ manager.state.lock().unwrap().climate.last_command_status="confirmed";let _=cancelled.changed().await;Ok(Outcome::Climate(None)) },
+            _=>{let _=cancelled.changed().await;Ok(Outcome::Done)}
+        } })
+    }));
+    manager.command(configure("SYNTH000000000001",true)).await.unwrap();manager.command(Command::ClimatePair).await.unwrap();climate_ready(&manager).await;
+    manager.command(Command::ClimateCommand(ClimateCommand::Power{on:true})).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1),async { while manager.status().climate.last_command_status!="confirmed" { tokio::task::yield_now().await; } }).await.unwrap();
+    manager.command(Command::Cancel).await.unwrap();
+    assert_eq!(manager.status().climate.last_command_status,"confirmed");assert!(manager.status().climate.state.is_none());
+    stop.send(true).unwrap();actor.await.unwrap();
 }

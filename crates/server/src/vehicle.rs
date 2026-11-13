@@ -137,8 +137,8 @@ impl Feed {
     pub fn apply(&self, update: Update) {
         self.modify(|s| {
             match &update {
-                Update::Charge { .. } => s.charge_current = s.snapshot.connected,
-                Update::Tires(_) => s.tires_current = s.snapshot.connected,
+                Update::Charge { .. } => { s.charge_current = s.snapshot.connected; s.paused[0] = false; },
+                Update::Tires(_) => { s.tires_current = s.snapshot.connected; s.paused[1] = false; },
             }
             s.snapshot.telemetry.apply(update);
             s.snapshot.phase = "reading";

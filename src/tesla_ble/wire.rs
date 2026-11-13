@@ -13,6 +13,7 @@ pub struct Frames {
     last: Option<Instant>,
 }
 impl Frames {
+    pub fn is_idle(&self) -> bool { self.partial.is_empty() }
     /// A gap over one second discards only the incomplete old message.
     /// Notifications and messages may have arbitrary, different boundaries.
     pub fn receive(&mut self, chunk: &[u8], now: Instant) -> io::Result<Vec<Vec<u8>>> {

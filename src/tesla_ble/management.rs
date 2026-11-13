@@ -18,10 +18,12 @@ const PAIR_WINDOW: Duration = Duration::from_secs(90);
 type Job = Pin<Box<dyn Future<Output = Result<Outcome>> + Send>>;
 enum Outcome {
     Done,
+    #[cfg(test)]
     Climate(Option<ClimateState>),
+    ClimateReport(super::climate::Reading),
 }
 
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
     vin: String,
@@ -152,6 +154,7 @@ pub struct Manager {
     state: Mutex<State>,
     sender: mpsc::Sender<Request>,
     receiver: Mutex<Option<mpsc::Receiver<Request>>>,
+    sessions: Arc<super::session::Store>,
 }
 impl Manager {
     pub fn new(state_dir: &Path, feed: Arc<Feed>) -> Arc<Self> {
@@ -185,6 +188,7 @@ impl Manager {
             }),
             sender,
             receiver: Mutex::new(Some(receiver)),
+            sessions: Arc::new(super::session::Store::default()),
         })
     }
     pub fn status(&self) -> Status {
@@ -199,7 +203,7 @@ impl Manager {
         Status {
             configured: s.saved.is_some(),
             enabled,
-            connected: vehicle.connected && s.phase.is_none(),
+            connected: vehicle.connected,
             phase: s.phase.unwrap_or(vehicle.phase),
             pairing: s.pairing,
             pairing_deadline_ms: s.deadline,
@@ -229,26 +233,29 @@ impl Manager {
     }
     pub async fn run(self: Arc<Self>, bus: String, adapter: u16, stop: watch::Receiver<bool>) {
         let manager = self.clone();
+        let sessions = self.sessions.clone();
         self.run_with(stop, move |operation, config, feed, cancel| {
             let bus = bus.clone();
             let manager = manager.clone();
+            let sessions = sessions.clone();
             Box::pin(async move {
                 match operation {
-                    Operation::Poll => worker::run_on(config, feed, cancel, &bus, adapter)
+                    Operation::Poll => worker::run_shared_on(config, feed, cancel, &bus, adapter, Some(sessions))
                         .await
                         .map(|_| Outcome::Done),
                     Operation::Pair => {
-                        worker::enroll_with_progress(config, cancel, &bus, adapter, |_| {})
+                        worker::enroll_shared(config, cancel, &bus, adapter, EnrollmentPermission::VehicleMonitor, |_| {}, sessions)
                             .await
                             .map(|_| Outcome::Done)
                     }
-                    Operation::ClimatePair => worker::enroll_for(
+                    Operation::ClimatePair => worker::enroll_shared(
                         config,
                         cancel,
                         &bus,
                         adapter,
                         EnrollmentPermission::Driver,
                         |_| {},
+                        sessions,
                     )
                     .await
                     .map(|_| Outcome::Done),
@@ -257,11 +264,15 @@ impl Manager {
                             Operation::ClimateCommand(c) => Some(c),
                             _ => None,
                         };
-                        super::climate::run(config, cancel, &bus, adapter, command, || {
+                        super::climate::run_shared(config, cancel, &bus, adapter, command, || {
                             manager.state.lock().unwrap().climate.authorized = true;
-                        })
+                        }, || {
+                            if let Some(command) = command { manager.validate_command(&Command::ClimateCommand(command)).map_err(Into::into) } else { Ok(()) }
+                        }, || { manager.state.lock().unwrap().climate.last_command_status = "confirmed"; }, || {
+                            manager.state.lock().unwrap().climate.authorized = false;
+                        }, sessions)
                         .await
-                        .map(Outcome::Climate)
+                        .map(Outcome::ClimateReport)
                     }
                 }
             })
@@ -306,7 +317,7 @@ impl Manager {
                         || active.as_ref().is_some_and(|a| a.operation != Operation::Poll)
                         || self.validate_command(&command).is_err()
                         || self.state.lock().unwrap().disconnected { let _ = request.reply.send(false); continue; }
-                    if self.stop_active(&mut active).await.is_err() { let _ = request.reply.send(false); continue; }
+                    if self.handoff_active(&mut active).await.is_err() { let _ = request.reply.send(false); continue; }
                     if !request.valid(self.feed.climate().context) || self.validate_command(&command).is_err() {
                         let _ = request.reply.send(false); self.resume(&mut active, &runner); continue;
                     }
@@ -322,7 +333,7 @@ impl Manager {
                     let command_pending = active.as_ref().is_some_and(|a| matches!(a.operation, Operation::ClimateCommand(_)));
                     if self.stop_active(&mut active).await.is_ok() {
                         let mut s = self.state.lock().unwrap();
-                        if command_pending { s.climate.last_command_status = "unconfirmed"; }
+                        if command_pending && s.climate.last_command_status != "confirmed" { s.climate.last_command_status = "unconfirmed"; }
                         s.climate.phase = "cancelled";
                         s.climate.clear_reading();
                         drop(s); self.resume(&mut active, &runner);
@@ -331,6 +342,7 @@ impl Manager {
                 _ = retries.changed() => {
                     let allowed = { let s = self.state.lock().unwrap(); !s.disconnected && !s.cleanup_failed && active.as_ref().is_none_or(|a| a.operation == Operation::Poll) };
                     if allowed && self.stop_active(&mut active).await.is_ok() {
+                        if self.close_session().await.is_err() { continue; }
                         self.reload();
                         self.start(Operation::Poll, &mut active, &runner);
                     }
@@ -349,16 +361,16 @@ impl Manager {
                     self.completed(operation, result);
                     if let Some(request) = native.take() {
                         let valid = request.valid(self.feed.climate().context);
-                        if request.command.is_some() { self.state.lock().unwrap().climate.clear_reading(); }
                         self.publish_climate();
                         let _ = request.reply.send(confirmed && valid && !self.state.lock().unwrap().cleanup_failed);
                     }
-                    if matches!(operation, Operation::ClimatePair | Operation::ClimateQuery | Operation::ClimateCommand(_)) { self.resume(&mut active, &runner); }
+                    if (operation == Operation::Pair && confirmed) || matches!(operation, Operation::ClimatePair | Operation::ClimateQuery | Operation::ClimateCommand(_)) { self.resume(&mut active, &runner); }
                 }
             }
         }
         native.take();
         let _ = self.stop_active(&mut active).await;
+        let _ = self.close_session().await;
         self.feed.reset_climate();
         if !self.state.lock().unwrap().cleanup_failed {
             self.phase("stopped", "idle");
@@ -446,7 +458,8 @@ impl Manager {
             self.feed.status(true, false, "configuration_error");
             return;
         }
-        self.feed.reset();
+        let retained = self.sessions.retained();
+        if !retained { self.feed.reset(); }
         let pairing = matches!(operation, Operation::Pair | Operation::ClimatePair);
         s.phase = pairing.then_some("pairing");
         s.deadline = pairing.then(|| now_ms().saturating_add(PAIR_WINDOW.as_millis() as u64));
@@ -460,13 +473,12 @@ impl Manager {
                 _ => "command_pending",
             };
             s.phase = Some(s.climate.phase);
-            s.climate.authorized = false;
+            if operation == Operation::ClimatePair { s.climate.authorized = false; }
             if matches!(operation, Operation::ClimateCommand(_)) {
                 s.climate.last_command_status = "pending";
             }
         }
-        self.feed
-            .status(true, false, if pairing { "pairing" } else { "connecting" });
+        if !retained { self.feed.status(true, false, if pairing { "pairing" } else { "connecting" }); }
         let (cancel, receiver) = watch::channel(false);
         let mut config = saved.config();
         if climate {
@@ -486,6 +498,16 @@ impl Manager {
             deadline: deadline.map(|d| tokio::time::Instant::now() + d),
         });
     }
+    pub(crate) async fn close_session(&self) -> std::result::Result<(), String> {
+        if self.sessions.close().await.is_err() { return self.cleanup_error(); }
+        Ok(())
+    }
+    async fn handoff_active(&self, active: &mut Option<Active>) -> std::result::Result<(), String> {
+        self.sessions.set_handoff(true);
+        let result = self.stop_active(active).await;
+        self.sessions.set_handoff(false);
+        result
+    }
     async fn stop_active(&self, active: &mut Option<Active>) -> std::result::Result<(), String> {
         if let Some(mut active) = active.take() {
             let _ = active.cancel.send(true);
@@ -504,7 +526,7 @@ impl Manager {
                 .and_then(|e| e.downcast_ref::<super::transport::Failure>())
                 .is_some_and(|e| e.cleanup_uncertain)
     }
-    fn cleanup_error(&self) -> std::result::Result<(), String> {
+    pub(crate) fn cleanup_error(&self) -> std::result::Result<(), String> {
         self.feed.reset_climate();
         self.state.lock().unwrap().cleanup_failed = true;
         self.phase("cleanup_failed", "failed");
@@ -526,11 +548,20 @@ impl Manager {
             Operation::ClimatePair | Operation::ClimateQuery | Operation::ClimateCommand(_)
         ) {
             let success = result.is_ok();
+            if result.as_ref().err().is_some_and(|e| e.downcast_ref::<f50_core::tesla::Error>() == Some(&f50_core::tesla::Error::NotAuthorized)) {
+                self.state.lock().unwrap().climate.authorized = false;
+            }
+            let result_privilege_denied = result.as_ref().err().is_some_and(|e| e.downcast_ref::<f50_core::tesla::Error>() == Some(&f50_core::tesla::Error::VehicleFault(7)));
+            let authorization_lost = matches!(&result, Ok(Outcome::ClimateReport(r)) if r.authorization_lost);
             let reading = match result {
+                #[cfg(test)]
                 Ok(Outcome::Climate(state)) => state,
+                Ok(Outcome::ClimateReport(report)) => report.state,
                 _ => None,
             };
             self.climate_finished(operation, success, reading);
+            if result_privilege_denied { self.state.lock().unwrap().climate.phase = "insufficient_privileges"; }
+            if authorization_lost { self.state.lock().unwrap().climate.authorized = false; }
         } else if self.feed.snapshot().phase == "connecting" {
             self.phase("configuration_error", "idle");
         }
@@ -548,7 +579,11 @@ impl Manager {
                 s.pairing = if success { "succeeded" } else { "failed" };
             }
             Operation::ClimateCommand(_) => {
-                s.climate.last_command_status = if success { "confirmed" } else { "unconfirmed" };
+                s.climate.last_command_status = if success || s.climate.last_command_status == "confirmed" { "confirmed" } else { "unconfirmed" };
+                if success {
+                    if let Some(state) = reading { s.climate.state = Some(state); s.climate.received_ms = Some(now_ms()); }
+                    else { s.climate.clear_reading(); s.climate.phase = "readback_failed"; }
+                }
             }
             Operation::ClimateQuery => {
                 if let Some(state) = reading {
@@ -595,6 +630,14 @@ impl Manager {
             return Err("Tesla连接清理未确认；请检查服务状态".into());
         }
         let operation = active.as_ref().map(|a| a.operation);
+        let same_configuration = if matches!(command, Command::Connect) {
+            let current = self.state.lock().unwrap();
+            load(&self.directory.join("config.json"), &self.legacy).ok().flatten().as_ref() == current.saved.as_ref()
+                && current.saved.as_ref().is_some_and(|s| fingerprint(&s.private_key).ok() == current.fingerprint)
+                && climate_status(current.saved.as_ref()).public_key_fingerprint == current.climate.public_key_fingerprint
+        } else { false };
+        if same_configuration && operation == Some(Operation::Poll)
+            && matches!(self.feed.snapshot().phase, "connecting" | "authorizing" | "reading" | "charge_paused" | "tires_paused" | "reads_paused" | "vehicle_asleep") { return Ok(()); }
         if matches!(command, Command::Cancel) && !operation.is_some_and(|o| o != Operation::Poll) {
             return Ok(());
         }
@@ -606,11 +649,13 @@ impl Manager {
             return Err("Tesla任务正在进行；请等待完成或先取消".into());
         }
         self.validate_command(&command)?;
-        self.stop_active(active).await?;
+        if matches!(command, Command::ClimateQuery | Command::ClimateCommand(_)) && operation == Some(Operation::Poll) { self.handoff_active(active).await?; }
+        else { self.stop_active(active).await?; }
+        if !matches!(command, Command::ClimateQuery | Command::ClimateCommand(_)) { self.close_session().await?; }
         if matches!(command, Command::Configure { .. } | Command::Connect | Command::Disconnect | Command::Pair | Command::Cancel | Command::ClimatePair) {
             self.feed.reset_climate();
         }
-        if matches!(operation, Some(Operation::ClimateCommand(_))) {
+        if matches!(operation, Some(Operation::ClimateCommand(_))) && self.state.lock().unwrap().climate.last_command_status != "confirmed" {
             self.state.lock().unwrap().climate.last_command_status = "unconfirmed";
         }
         match command {
@@ -693,7 +738,7 @@ impl Manager {
                 s.disconnected = true;
                 s.climate.clear_reading();
                 s.climate.phase = "disconnected";
-                if matches!(operation, Some(Operation::ClimateCommand(_))) {
+                if matches!(operation, Some(Operation::ClimateCommand(_))) && s.climate.last_command_status != "confirmed" {
                     s.climate.last_command_status = "unconfirmed";
                 }
                 drop(s);
@@ -725,7 +770,7 @@ impl Manager {
                         if matches!(operation, Some(Operation::ClimatePair)) {
                             s.pairing = "cancelled";
                         }
-                        if matches!(operation, Some(Operation::ClimateCommand(_))) {
+                        if matches!(operation, Some(Operation::ClimateCommand(_))) && s.climate.last_command_status != "confirmed" {
                             s.climate.last_command_status = "unconfirmed";
                         }
                     }

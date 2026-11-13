@@ -49,8 +49,9 @@ fn official_ecdh_session_hmac_and_aes_gcm_vectors() {
     assert_eq!(body, hex("38038e8c0f2e"));
     assert_eq!(tag, hex("c228e0ff64991481db3a7bbc133696c5"));
 }
-pub fn synthetic_session() -> Client {
-    let mut c = Client::new("5YJ30123456789ABC", example_identity()).unwrap();
+pub fn synthetic_session() -> Client { synthetic_session_for(3) }
+fn synthetic_session_for(domain: u8) -> Client {
+    let mut c = if domain == 2 { Client::security("5YJ30123456789ABC", example_identity()).unwrap() } else { Client::new("5YJ30123456789ABC", example_identity()).unwrap() };
     let _ = c.hello();
     let remote = Identity(SecretKey::from_slice(&[7; 32]).unwrap());
     let key = remote.shared(&c.identity.public_key()).unwrap();
@@ -73,7 +74,7 @@ pub fn synthetic_session() -> Client {
 }
 fn reply_envelope(c: &Client) -> Vec<u8> {
     let mut out = proto::nested(6, &proto::nested(2, &c.route));
-    proto::bytes(7, &[8, 3], &mut out);
+    proto::bytes(7, &[8, c.domain], &mut out);
     proto::bytes(50, &c.pending.as_ref().unwrap().uuid, &mut out);
     out
 }
@@ -84,7 +85,7 @@ pub fn synthetic_response(c: &Client, plain: &[u8]) -> Vec<u8> {
     let fault = 0u32;
     let aad = Sha256::digest(metadata(&[
         (0, &[9]),
-        (1, &[3]),
+        (1, &[c.domain]),
         (2, c.vin.as_bytes()),
         (5, &counter.to_be_bytes()),
         (7, &flags.to_be_bytes()),
@@ -337,4 +338,58 @@ fn climate_command_resync_does_not_acknowledge_or_reemit_the_command() {
     assert!(c.pending.is_none());
     assert_eq!(c.session.as_ref().unwrap().counter, 50);
     assert!(!c.accept_climate_ack(&update).unwrap());
+}
+
+#[test]
+fn handshake_wait_is_intermediate_and_insufficient_privileges_is_not_missing_key() {
+    let mut c = Client::new("SYNTH000000000001", Identity::generate()).unwrap();
+    c.hello();
+    let mut wait = reply_envelope(&c);
+    proto::bytes(12, &[8, 1], &mut wait);
+    assert_eq!(c.accept_hello(&wait), Ok(false));
+    assert!(c.session.is_none());
+    assert!(c.pending.is_some());
+    let mut denied = reply_envelope(&c);
+    proto::bytes(12, &[8, 2, 16, 7], &mut denied);
+    assert_eq!(c.accept_hello(&denied), Err(Error::VehicleFault(7)));
+}
+
+#[test]
+fn vcsec_sleep_query_is_read_only_accepts_uuidless_responses_and_rejects_old_routes() {
+    let mut c = synthetic_session_for(2);
+    assert_eq!(c.climate_query(), Err(Error::State));
+    assert_eq!(c.climate_command(ClimateCommand::Power { on: true }), Err(Error::State));
+    let query = c.sleep_query().unwrap();
+    assert_eq!(Message::parse(&query).unwrap().nested(6).unwrap().unwrap().int(1).unwrap(), Some(2));
+    let sleeping = proto::nested(1, &[24, 2]);
+    let response = synthetic_response(&c, &sleeping);
+    let parsed = Message::parse(&response).unwrap();
+    let mut uuidless = proto::nested(6, &proto::nested(2, &c.route));
+    proto::bytes(7, &[8, 2], &mut uuidless);
+    proto::bytes(10, parsed.bytes(10).unwrap().unwrap(), &mut uuidless);
+    proto::bytes(13, parsed.bytes(13).unwrap().unwrap(), &mut uuidless);
+    assert_eq!(c.accept_sleep_response(&uuidless), Ok(Some(Some(true))));
+    let previous_route = c.route;
+    c.sleep_query().unwrap();
+    assert_ne!(c.route, previous_route);
+    assert_eq!(c.accept_sleep_response(&uuidless), Ok(None));
+    let awake = synthetic_response(&c, &proto::nested(1, &[24, 1]));
+    assert_eq!(c.accept_sleep_response(&awake), Ok(Some(Some(false))));
+    c.sleep_query().unwrap();
+    let unknown = synthetic_response(&c, &proto::nested(1, &[]));
+    assert_eq!(c.accept_sleep_response(&unknown), Ok(Some(None)));
+}
+#[test]
+fn vcsec_handshake_still_requires_request_uuid_and_cannot_borrow_another_domain() {
+    let mut c = Client::security("SYNTH000000000001", Identity::generate()).unwrap();
+    c.hello();
+    let mut uuidless = proto::nested(6, &proto::nested(2, &c.route));
+    proto::bytes(7, &[8, 2], &mut uuidless);
+    proto::bytes(12, &[8, 2, 16, 3], &mut uuidless);
+    assert_eq!(c.accept_hello(&uuidless), Ok(false));
+    assert!(c.pending.is_some());
+    let mut wrong_domain = proto::nested(6, &proto::nested(2, &c.route));
+    proto::bytes(7, &[8, 3], &mut wrong_domain);
+    proto::bytes(50, &c.pending.as_ref().unwrap().uuid, &mut wrong_domain);
+    assert_eq!(c.accept_hello(&wrong_domain), Ok(false));
 }

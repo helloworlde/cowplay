@@ -27,6 +27,8 @@ pub struct Link {
     connected: bool,
     notifying: bool,
     stage: &'static str,
+    write_complete: std::sync::atomic::AtomicBool,
+    closed: bool,
 }
 async fn next(stream: &mut zbus::MessageStream) -> Option<zbus::Result<zbus::Message>> {
     std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_next(cx)).await
@@ -55,64 +57,54 @@ impl Link {
         if *stop.borrow() {
             return Err("Tesla BLE cancelled before connection".into());
         }
+        let mut link = Self::begin_on(address, stop.clone(), adapter).await?;
+        link.prepare_checked(name, &mut stop).await?;
+        Ok(link)
+    }
+    pub(super) async fn begin_on(address: &str, mut stop: watch::Receiver<bool>, adapter: u16) -> Result<Self> {
         let bus = tokio::select! {biased;_=stop.changed()=>return Err("Tesla BLE cancelled".into()),r=connect(address,Duration::from_secs(3))=>r?};
-        let owner = zbus::fdo::DBusProxy::new(&bus)
-            .await?
-            .get_name_owner(zbus::names::BusName::try_from("org.bluez")?)
-            .await?
-            .to_string();
-        Self::using_adapter(bus, owner, name, &mut stop, adapter).await
+        let owner = zbus::fdo::DBusProxy::new(&bus).await?.get_name_owner(zbus::names::BusName::try_from("org.bluez")?).await?.to_string();
+        Self::unprepared(bus, owner, adapter).await
+    }
+    async fn unprepared(bus: Connection, owner: String, adapter: u16) -> Result<Self> {
+        let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(owner.as_str())?.build();
+        let signals = zbus::MessageStream::for_match_rule(rule, &bus, Some(128)).await?;
+        Ok(Self { bus, owner, adapter: format!("/org/bluez/hci{adapter}"), device: String::new(), rx: String::new(), tx: String::new(), signals,
+            frames: Frames::default(), ready: VecDeque::new(), connected: false, notifying: false, stage: "ble_scan_failed",
+            write_complete: std::sync::atomic::AtomicBool::new(true), closed: false })
     }
     #[cfg(test)]
     pub(in crate::tesla_ble) async fn using_bus(bus: Connection, owner: String, name: &str, stop: &mut watch::Receiver<bool>) -> Result<Self> {
-        Self::using_adapter(bus, owner, name, stop, 0).await
-    }
-    async fn using_adapter(bus: Connection, owner: String, name: &str, stop: &mut watch::Receiver<bool>, adapter: u16) -> Result<Self> {
-        let rule = zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender(owner.as_str())?
-            .build();
-        let signals = zbus::MessageStream::for_match_rule(rule, &bus, Some(128)).await?;
-        let mut link = Self {
-            bus,
-            owner,
-            adapter: format!("/org/bluez/hci{adapter}"),
-            device: String::new(),
-            rx: String::new(),
-            tx: String::new(),
-            signals,
-            frames: Frames::default(),
-            ready: VecDeque::new(),
-            connected: false,
-            notifying: false,
-            stage: "ble_scan_failed",
-        };
-        if let Err(error) = link.prepare(name, stop).await {
-            let cleanup = link.close().await;
-            if cleanup.is_err() {
-                return Err(Box::new(Failure {
-                    stage: "cleanup_failed",
-                    cleanup_uncertain: true,
-                }));
-            }
-            let _ = error;
-            return Err(Box::new(Failure {
-                stage: link.stage,
-                cleanup_uncertain: false,
-            }));
-        }
+        let mut link = Self::unprepared(bus, owner, 0).await?;
+        link.prepare_checked(name, stop).await?;
         Ok(link)
+    }
+    pub(super) async fn prepare_checked(&mut self, name: &str, stop: &mut watch::Receiver<bool>) -> Result<()> {
+        if let Err(_error) = self.prepare(name, stop).await {
+            if self.close().await.is_err() {
+                return Err(Box::new(Failure { stage: "cleanup_failed", cleanup_uncertain: true }));
+            }
+            return Err(Box::new(Failure { stage: self.stage, cleanup_uncertain: false }));
+        }
+        Ok(())
     }
     async fn proxy<'a>(&'a self, path: &'a str, interface: &'a str) -> zbus::Result<Proxy<'a>> {
         Proxy::new(&self.bus, self.owner.as_str(), path, interface).await
     }
     async fn prepare(&mut self, name: &str, stop: &mut watch::Receiver<bool>) -> Result<()> {
-        let adapter = self.proxy(&self.adapter, "org.bluez.Adapter1").await?;
-        if !adapter.get_property::<bool>("Powered").await?
-            || adapter.get_property::<bool>("Discovering").await?
-        {
-            return Err("Tesla BLE requires powered adapter without another discovery".into());
+        let adapter = Proxy::new(&self.bus, self.owner.as_str(), self.adapter.as_str(), "org.bluez.Adapter1").await?;
+        if !adapter.get_property::<bool>("Powered").await? { return Err("Tesla BLE adapter is not powered".into()); }
+        let until = tokio::time::Instant::now() + Duration::from_secs(15);
+        while adapter.get_property::<bool>("Discovering").await? {
+            self.stage = "ble_discovery_busy";
+            if *stop.borrow() { return Err("Tesla BLE discovery wait cancelled".into()); }
+            tokio::select! { biased;
+                _ = stop.changed() => return Err("Tesla BLE discovery wait cancelled".into()),
+                _ = tokio::time::sleep_until(until) => return Err("Tesla BLE discovery is occupied".into()),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
         }
+        self.stage = "ble_scan_failed";
         adapter
             .call::<_, _, ()>(
                 "SetDiscoveryFilter",
@@ -195,11 +187,27 @@ impl Link {
             .await?;
         Ok(())
     }
+    pub(super) fn can_reuse(&self) -> bool {
+        self.connected && self.notifying && self.write_complete.load(std::sync::atomic::Ordering::Acquire) && self.frames.is_idle()
+    }
+    pub(super) async fn alive(&self) -> bool {
+        self.can_reuse() && match self.proxy(&self.device, "org.bluez.Device1").await {
+            Ok(device) => device.get_property::<bool>("Connected").await.unwrap_or(false), Err(_) => false,
+        }
+    }
     pub async fn send(&self, message: &[u8], stop: &mut watch::Receiver<bool>) -> Result<()> {
+        self.send_checked(message, stop, &|| Ok(())).await
+    }
+    pub(super) async fn send_checked(&self, message: &[u8], stop: &mut watch::Receiver<bool>, before_write: &(impl Fn() -> Result<()> + Sync)) -> Result<()> {
         let tx = self
             .proxy(&self.tx, "org.bluez.GattCharacteristic1")
             .await?;
-        for bytes in Frames::chunks(message, 20)? {
+        let chunks = Frames::chunks(message, 20)?;
+        if *stop.borrow() { return Err("Tesla BLE write cancelled".into()); }
+        if !self.can_reuse() { return Err("Tesla BLE incomplete frame before write".into()); }
+        before_write()?;
+        self.write_complete.store(false, std::sync::atomic::Ordering::Release);
+        for bytes in chunks {
             if *stop.borrow() {
                 return Err("Tesla BLE write cancelled".into());
             }
@@ -207,6 +215,7 @@ impl Link {
             let args = (bytes, options);
             tokio::select! {biased;_=stop.changed()=>return Err("Tesla BLE write cancelled".into()),r=tx.call::<_,_,()>("WriteValue",&args)=>r?}
         }
+        self.write_complete.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
     pub async fn receive(&mut self, stop: &mut watch::Receiver<bool>) -> Result<Vec<u8>> {
@@ -251,35 +260,32 @@ impl Link {
         }
     }
     pub async fn close(&mut self) -> Result<()> {
+        if self.closed { return Ok(()); }
         let mut failed = false;
+        let disconnected = if self.device.is_empty() { false } else {
+            match self.proxy(&self.device, "org.bluez.Device1").await {
+                Ok(device) => device.get_property::<bool>("Connected").await.ok() == Some(false),
+                Err(_) => false,
+            }
+        };
         if self.notifying {
             self.notifying = false;
-            failed |= self
-                .proxy(&self.rx, "org.bluez.GattCharacteristic1")
-                .await?
-                .call::<_, _, ()>("StopNotify", &())
-                .await
-                .is_err();
+            if !disconnected {
+                failed |= async { self.proxy(&self.rx, "org.bluez.GattCharacteristic1").await?.call::<_,_,()>("StopNotify", &()).await }.await.is_err();
+            }
         }
         if self.connected {
             self.connected = false;
-            failed |= self
-                .proxy(&self.device, "org.bluez.Device1")
-                .await?
-                .call::<_, _, ()>("Disconnect", &())
-                .await
-                .is_err();
+            if !disconnected {
+                failed |= async { self.proxy(&self.device, "org.bluez.Device1").await?.call::<_,_,()>("Disconnect", &()).await }.await.is_err();
+            }
         }
-        // A separate client owns this connection and no CowPlay/iAP2 registrations.
         failed |= self.bus.clone().close().await.is_err();
-        if failed {
-            return Err(Box::new(Failure {
-                stage: "cleanup_failed",
-                cleanup_uncertain: true,
-            }));
-        }
+        if failed { return Err(Box::new(Failure { stage: "cleanup_failed", cleanup_uncertain: true })); }
+        self.closed = true;
         Ok(())
     }
+
 }
 
 #[cfg(test)]

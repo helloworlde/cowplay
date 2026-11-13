@@ -98,10 +98,14 @@ fn seal(key: &[u8], nonce: [u8; 12], aad: &[u8], plain: &[u8]) -> Result<(Vec<u8
         .map_err(|_| Error::Authentication)?;
     Ok((bytes, tag.as_ref().to_vec()))
 }
+#[cfg(test)]
 fn command_aad(vin: &[u8], epoch: &[u8], expires: u32, counter: u32) -> [u8; 32] {
+    command_aad_for(3, vin, epoch, expires, counter)
+}
+fn command_aad_for(domain: u8, vin: &[u8], epoch: &[u8], expires: u32, counter: u32) -> [u8; 32] {
     Sha256::digest(metadata(&[
         (0, &[5]),
-        (1, &[3]),
+        (1, &[domain]),
         (2, vin),
         (3, epoch),
         (4, &expires.to_be_bytes()),
@@ -138,9 +142,11 @@ enum Request {
     Read(Category),
     ClimateQuery,
     ClimateCommand,
+    Sleep,
 }
 pub struct Client {
     vin: String,
+    domain: u8,
     identity: Identity,
     route: [u8; 16],
     pending: Option<Pending>,
@@ -157,11 +163,18 @@ impl Client {
         }
         Ok(Self {
             vin: vin.into(),
+            domain: 3,
             identity,
             route: random(),
             pending: None,
             session: None,
         })
+    }
+    /// Read-only VCSEC session; no security control commands are exposed.
+    pub fn security(vin: &str, identity: Identity) -> Result<Self> {
+        let mut client = Self::new(vin, identity)?;
+        client.domain = 2;
+        Ok(client)
     }
     pub fn local_name(&self) -> String {
         let digest = sha1::Sha1::digest(self.vin.as_bytes());
@@ -174,13 +187,14 @@ impl Client {
         )
     }
     fn envelope(&self, uuid: &[u8; 16]) -> Vec<u8> {
-        let mut m = proto::nested(6, &[8, 3]);
+        let mut m = proto::nested(6, &[8, self.domain]);
         proto::bytes(7, &proto::nested(2, &self.route), &mut m);
         proto::bytes(51, uuid, &mut m);
         m
     }
     pub fn hello(&mut self) -> Vec<u8> {
         self.session = None;
+        if self.domain == 2 { self.route = random(); }
         let uuid = random();
         let mut request = Vec::new();
         proto::bytes(1, &self.identity.public_key(), &mut request);
@@ -207,13 +221,14 @@ impl Client {
             .nested(6)?
             .and_then(|d| d.bytes(2).transpose())
             .transpose()?;
-        Ok(from == Some(3)
+        Ok(from == Some(u64::from(self.domain))
             && to == Some(self.route.as_slice())
-            && m.bytes(50)? == Some(p.uuid.as_slice()))
+            && (m.bytes(50)? == Some(p.uuid.as_slice())
+                || (self.domain == 2 && m.bytes(50)?.is_none_or(|id| id.is_empty()))))
     }
     pub fn accept_hello(&mut self, wire: &[u8]) -> Result<bool> {
         let m = Message::parse(wire)?;
-        if !self.matches(&m)? {
+        if !self.matches(&m)? || m.bytes(50)? != self.pending.as_ref().map(|p| p.uuid.as_slice()) {
             return Ok(false);
         }
         let p = self.pending.as_ref().ok_or(Error::State)?;
@@ -230,7 +245,10 @@ impl Client {
             .transpose()?
             .unwrap_or(0);
         let Some(raw) = m.bytes(15)? else {
-            return Err(if matches!(fault, 3 | 4 | 7) {
+            if fault == 0 && m.nested(12)?.and_then(|s| s.int(1).transpose()).transpose()? == Some(1) {
+                return Ok(false);
+            }
+            return Err(if matches!(fault, 3 | 4) {
                 Error::NotAuthorized
             } else {
                 Error::VehicleFault(u32::try_from(fault).map_err(|_| Error::Malformed)?)
@@ -296,7 +314,19 @@ impl Client {
     pub fn climate_command(&mut self, command: ClimateCommand) -> Result<Vec<u8>> {
         self.request(Request::ClimateCommand, &command.payload()?)
     }
+    pub fn sleep_query(&mut self) -> Result<Vec<u8>> {
+        if self.domain != 2 { return Err(Error::State); }
+        self.request(Request::Sleep, &proto::nested(1, &[]))
+    }
+    pub fn accept_sleep_response(&mut self, wire: &[u8]) -> Result<Option<Option<bool>>> {
+        self.accept_payload(wire, Some(Request::Sleep))?.map(|body| {
+            let message = Message::parse(&body)?;
+            let status = message.nested(1)?.ok_or(Error::Malformed)?;
+            Ok(match status.int(3)?.unwrap_or(0) { 0 => None, 1 => Some(false), 2 => Some(true), _ => return Err(Error::Malformed) })
+        }).transpose()
+    }
     fn request(&mut self, request: Request, payload: &[u8]) -> Result<Vec<u8>> {
+        if (self.domain == 2) != matches!(request, Request::Sleep) { return Err(Error::State); }
         if self.pending.is_some() {
             return Err(Error::State);
         }
@@ -309,7 +339,7 @@ impl Client {
             .and_then(|n| n.checked_add(5))
             .ok_or(Error::Expired)?;
         let nonce = random();
-        let aad = command_aad(self.vin.as_bytes(), &s.epoch, expires, s.counter);
+        let aad = command_aad_for(self.domain, self.vin.as_bytes(), &s.epoch, expires, s.counter);
         let (encrypted, tag) = seal(&s.key[..], nonce, &aad, payload)?;
         let mut auth = Vec::new();
         proto::bytes(1, &s.epoch, &mut auth);
@@ -319,6 +349,7 @@ impl Client {
         proto::bytes(5, &tag, &mut auth);
         let mut signature = proto::nested(1, &proto::nested(1, &self.identity.public_key()));
         proto::bytes(5, &auth, &mut signature);
+        if self.domain == 2 { self.route = random(); }
         let uuid = random();
         let mut message = self.envelope(&uuid);
         proto::bytes(10, &encrypted, &mut message);
@@ -432,7 +463,7 @@ impl Client {
             .nested(13)?
             .and_then(|s| s.nested(9).transpose())
             .transpose()?;
-        if encrypted.is_none() && matches!(fault, 3 | 4 | 7) {
+        if encrypted.is_none() && matches!(fault, 3 | 4) {
             return Err(Error::NotAuthorized);
         }
         if encrypted.is_none() && operation == 1 && fault == 0 {
@@ -449,7 +480,7 @@ impl Client {
         let fault = u32::try_from(fault).map_err(|_| Error::Malformed)?;
         let aad = Sha256::digest(metadata(&[
             (0, &[9]),
-            (1, &[3]),
+            (1, &[self.domain]),
             (2, self.vin.as_bytes()),
             (5, &counter.to_be_bytes()),
             (7, &flags.to_be_bytes()),
@@ -484,7 +515,7 @@ impl Client {
         }
         // One authenticated result consumes the request. Its replay or late replies cannot be reused.
         self.pending = None;
-        if matches!(fault, 3 | 4 | 7) {
+        if matches!(fault, 3 | 4) {
             return Err(Error::NotAuthorized);
         }
         if fault != 0 {
