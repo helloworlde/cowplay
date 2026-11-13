@@ -85,6 +85,8 @@ impl Admin {
     }
     fn commit_auto_fps(&self, expected: crate::auto_fps::Context, viewer: &f50_server::clients::Client, generation: (u64, u64)) {
         use std::sync::atomic::Ordering;
+        // Order before Phones/viewer/auto_fps locks, matching manual display commits.
+        let _display = self.display_gate.lock().unwrap();
         if self.reinviting.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             self.reject_auto_fps(&expected); return;
         }
@@ -97,7 +99,7 @@ impl Admin {
             if context != expected { return false; }
             let mut auto = self.auto_fps.lock().unwrap();
             if !auto.pending(&expected) { return false; }
-            if !self.set_auto_spec(self.spec_for(&current.prefs, current.window, &policy)) { return false; }
+            if !self.set_auto_spec_locked(self.spec_for(&current.prefs, current.window, &policy)) { return false; }
             auto.accept(&expected)
         }).unwrap_or(false);
         if applied {
@@ -114,7 +116,12 @@ impl Admin {
     }
     /// Commit only after a bounded EndSession command is accepted; a full queue
     /// must not leave a cached 30 fps declaration that was never requested.
-    pub(super) fn set_auto_spec(&self, mut spec: f50_server::DisplaySpec) -> bool {
+    #[cfg(test)]
+    pub(super) fn set_auto_spec(&self, spec: f50_server::DisplaySpec) -> bool {
+        let _display = self.display_gate.lock().unwrap();
+        self.set_auto_spec_locked(spec)
+    }
+    fn set_auto_spec_locked(&self, mut spec: f50_server::DisplaySpec) -> bool {
         let Some(previous) = self.hub.display_spec() else { return false; };
         if previous.fps <= 30 { return false; }
         spec.width = previous.width; spec.height = previous.height; spec.fps = spec.fps.min(30);
@@ -122,21 +129,34 @@ impl Admin {
         if self.hub.end_session() { true } else { self.hub.set_display_spec(previous); false }
     }
     /// Ordinary viewport changes scale the existing stream; explicit settings may renegotiate.
-    pub fn apply_display(&self, restart: bool) {
-        if let Some(spec) = self.wanted_display() { self.commit_display(spec, restart); }
+    pub fn apply_display(&self, restart: bool) -> Result<(), String> {
+        let _display = self.display_gate.lock().unwrap();
+        if let Some(spec) = self.wanted_display() { self.commit_display_locked(spec, restart)?; }
+        Ok(())
     }
     /// Use the latest screen declaration immediately before starting a new phone session.
     pub fn prepare_display(&self) {
+        let _display = self.display_gate.lock().unwrap();
         if let Some(spec) = self.wanted_display() { self.hub.set_display_spec(spec); }
     }
-    pub(super) fn commit_display(&self, mut spec: f50_server::DisplaySpec, restart: bool) {
+    #[cfg(test)]
+    pub(super) fn commit_display(&self, spec: f50_server::DisplaySpec, restart: bool) -> Result<(), String> {
+        let _display = self.display_gate.lock().unwrap();
+        self.commit_display_locked(spec, restart)
+    }
+    fn commit_display_locked(&self, mut spec: f50_server::DisplaySpec, restart: bool) -> Result<(), String> {
+        let previous = self.hub.display_spec();
         let live = self.hub.has_phone_session();
         if live && !restart {
             if let Some(current) = self.hub.display_spec() {
                 spec.width = current.width; spec.height = current.height;
             }
         }
-        if !self.hub.set_display_spec(spec) || (!restart && !live) { return; }
-        self.reinvite(&format!("画面协商为 {}×{}@{}，{}", spec.width, spec.height, spec.fps, if spec.microphone { "通话走车机浏览器麦克风" } else { "不使用浏览器麦克风" }));
+        if !self.hub.set_display_spec(spec) || !live { return Ok(()); }
+        if let Err(error) = self.try_reinvite(&format!("画面协商为 {}×{}@{}，{}", spec.width, spec.height, spec.fps, if spec.microphone { "通话走车机浏览器麦克风" } else { "不使用浏览器麦克风" })) {
+            if let Some(previous) = previous { self.hub.set_display_spec(previous); }
+            return Err(error);
+        }
+        Ok(())
     }
 }

@@ -65,6 +65,38 @@ fn configure(vin: &str, enabled: bool) -> Command {
 }
 
 #[tokio::test]
+async fn successful_vehicle_pairing_resumes_reading_without_a_service_restart() {
+    let dir=tempfile::tempdir().unwrap();
+    let manager=Manager::new(dir.path(),Feed::new());
+    let (stop,rx)=watch::channel(false);
+    let (paired,gate)=watch::channel(false);
+    let reads=Arc::new(AtomicUsize::new(0));
+    let reading=reads.clone();
+    let actor=tokio::spawn(manager.clone().run_with(rx,move|operation,_,feed,mut cancel|{
+        let mut gate=gate.clone();let reads=reading.clone();
+        Box::pin(async move {
+            if operation==Operation::Pair {
+                if !*gate.borrow(){let _=gate.changed().await;}
+            }else{
+                reads.fetch_add(1,Ordering::SeqCst);
+                feed.status(true,true,"reading");
+                let _=cancel.changed().await;
+            }
+            Ok(Outcome::Done)
+        })
+    }));
+    manager.command(configure("5YJ30123456789ABC",true)).await.unwrap();
+    manager.command(Command::Pair).await.unwrap();
+    let previous=reads.load(Ordering::SeqCst);
+    paired.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1),async{
+        while reads.load(Ordering::SeqCst)<=previous||manager.status().phase!="reading" {tokio::task::yield_now().await;}
+    }).await.expect("vehicle authorization must continue to an authenticated read");
+    assert!(manager.status().connected);
+    stop.send(true).unwrap();actor.await.unwrap();
+}
+
+#[tokio::test]
 async fn pair_cancel_waits_for_gatt_cleanup_and_disconnect_requires_explicit_connect() {
     let dir = tempfile::tempdir().unwrap();
     let manager = Manager::new(dir.path(), Feed::new());

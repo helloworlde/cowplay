@@ -159,6 +159,7 @@ test-rust:
 	cargo test --workspace --locked
 
 test-web: web
+	node scripts/test-media-timing.mjs
 	node scripts/test-browser-startup.mjs
 	node scripts/test-audio-web.mjs
 	node scripts/test-mic-web.mjs

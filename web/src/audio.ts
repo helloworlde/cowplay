@@ -9,6 +9,8 @@ interface StreamState {
   name: string;
   decoder: AudioDecoder | null;
   nextPlayTime: number;
+  originUs: number | null;
+  originTime: number;
   gain: GainNode;
   sources: Set<AudioBufferSourceNode>;
   active: boolean;
@@ -93,6 +95,8 @@ export class AudioEngine {
       name: message.name,
       decoder: null,
       nextPlayTime: 0,
+      originUs: null,
+      originTime: 0,
       gain: streamGain,
       sources: new Set(),
       active: true,
@@ -246,11 +250,18 @@ export class AudioEngine {
       this.counters.drops++;
       return;
     }
-    // Preserve queued continuity while packets arrive within the remaining buffer.
-    if (state.nextPlayTime <= now) {
-      if(state.nextPlayTime>0)this.counters.underruns++;
-      state.nextPlayTime = now + state.minLatency;
+    if (!Number.isSafeInteger(timestampUs) || timestampUs < 0) return;
+    // Anchor the RTP timeline to this context. Missing packets leave silence instead of
+    // compressing time; an underrun or a long discontinuity establishes a fresh anchor.
+    let at = state.originUs === null ? NaN : state.originTime + (timestampUs - state.originUs) / 1e6;
+    if (!Number.isFinite(at) || at < now || at > now + state.maxLatency) {
+      if (state.nextPlayTime > 0 && state.nextPlayTime <= now) this.counters.underruns++;
+      state.originUs = timestampUs;
+      state.originTime = state.nextPlayTime > now ? state.nextPlayTime : now + state.minLatency;
+      at = state.originTime;
     }
+    // Never overlap earlier samples after rounding or a discontinuity.
+    state.nextPlayTime = Math.max(at, state.nextPlayTime);
     const source = this.context.createBufferSource();
     source.buffer = buffer;
     source.connect(state.gain);

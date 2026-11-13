@@ -729,17 +729,40 @@ impl Manager {
         Ok(stopped)
     }
     pub async fn pair(&self, device:&str, generation:u64, mut stopped:watch::Receiver<bool>) -> crate::RuntimeResult<()> {
-        // Pair waits for both confirmations. Unlike ordinary calls it needs its own bounded
-        // deadline, and must leave the operation gate free for confirm/cancel/status requests.
-        let result = tokio::select! {biased;
-            _ = stopped.changed() => return Err("配对已取消".into()),
-            result = tokio::time::timeout(Duration::from_secs(120), async {
+        // BlueZ's Pair reply also waits for SDP, after the confirmed bond is already saved.
+        // Observe that bond without blocking confirmation/cancellation on the operation gate.
+        let request = tokio::time::timeout(Duration::from_secs(120), async {
                 self.proxy(device, "org.bluez.Device1").await?
                     .call_with_flags::<_, _, ()>("Pair", Default::default(), &()).await?;
                 Ok::<_, zbus::Error>(())
-            }) => result.map_err(|_| "iPhone 配对超时，请保持设置 › 蓝牙页面打开后重试".to_owned())
+            });
+        tokio::pin!(request);
+        let mut observe = tokio::time::interval(Duration::from_millis(250));
+        observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let result = loop { tokio::select! {biased;
+            _ = stopped.changed() => return Err("配对已取消".into()),
+            result = &mut request => break result
+                .map_err(|_| "iPhone 配对超时，请保持设置 › 蓝牙页面打开后重试".to_owned())
                 .and_then(|r| r.map_err(|e| format!("蓝牙配对未完成：{e}"))),
-        };
+            _ = observe.tick() => {
+                let _guard = self.gate.lock().await;
+                let current = {let state = self.state.lock().unwrap(); !state.stopping && state.attempt.as_ref()
+                    .is_some_and(|a| a.generation == generation && a.device.as_deref() == Some(device))};
+                if !current {
+                    return Err("配对已被新的操作替代".into());
+                }
+                match self.observe_bonded_pairing(device).await {
+                    Ok(true) => {
+                        // ConnectProfile is busy while SDP is pending. Disconnect ends that browse
+                        // and preserves its bond; CancelPairing can remove the completed bond.
+                        f50_server::diag_log!(Info,"bt","蓝牙绑定已保存；结束尚未返回的服务发现后连接 CarPlay");
+                        break self.cancel_outgoing_locked().await.map_err(|e|format!("配对已保存，但服务发现清理失败：{e}"));
+                    }
+                    Ok(false) => {}
+                    Err(error) => break Err(format!("无法保存配对结果：{error}")),
+                }
+            }
+        }};
         let _guard = self.gate.lock().await;
         let phase = {
             let mut state = self.state.lock().unwrap();
@@ -1306,11 +1329,12 @@ pub(crate) mod recovery_tests {
         paired: AtomicBool,
         fail_pair: AtomicBool,
         hold_pair_reply: AtomicBool,
+        pair_browse_pending: AtomicBool,
         hold_pair_start: AtomicBool,
     }
     struct Device(Arc<Remote>, bool, &'static str, &'static str, Option<Arc<HeldObjects>>);
     #[derive(Default)]
-    struct Adapter {pairable:bool,discoverable:bool,discovering:bool,alias:String,transport:String,stored_alias:String,powered_off:bool}
+    struct Adapter {pairable:bool,discoverable:bool,discovering:bool,alias:String,transport:String,stored_alias:String,powered_off:bool,removed:Vec<String>}
     #[zbus::interface(name = "org.bluez.Adapter1")]
     impl Adapter {
         #[zbus(property)] fn pairable(&self)->bool {self.pairable}
@@ -1328,6 +1352,7 @@ pub(crate) mod recovery_tests {
         }
         fn start_discovery(&mut self) {self.discovering=true;}
         fn stop_discovery(&mut self) {self.discovering=false;}
+        fn remove_device(&mut self,device:OwnedObjectPath) {self.removed.push(device.to_string());}
     }
     #[zbus::interface(name = "org.bluez.Device1")]
     impl Device {
@@ -1352,7 +1377,11 @@ pub(crate) mod recovery_tests {
             agent.call::<_,_,()>("RequestConfirmation",&(header.path().unwrap(),42u32)).await
                 .map_err(|e|zbus::fdo::Error::Failed(e.to_string()))?;
             self.0.paired.store(true,Ordering::SeqCst);
-            if self.0.hold_pair_reply.load(Ordering::SeqCst) {self.0.release.notified().await;}
+            if self.0.hold_pair_reply.load(Ordering::SeqCst) {
+                self.0.pair_browse_pending.store(true,Ordering::SeqCst);
+                self.0.release.notified().await;
+                self.0.pair_browse_pending.store(false,Ordering::SeqCst);
+            }
             Ok(())
         }
         fn cancel_pairing(&self) {
@@ -1363,6 +1392,9 @@ pub(crate) mod recovery_tests {
             self.0.release.notify_one();
         }
         async fn connect_profile(&self, _uuid: &str) -> zbus::fdo::Result<()> {
+            if self.0.pair_browse_pending.load(Ordering::SeqCst) {
+                return Err(zbus::fdo::Error::Failed("br-connection-busy: service discovery in progress".into()));
+            }
             self.0.calls.fetch_add(1, Ordering::SeqCst);
             self.0.connect_pending.store(true, Ordering::SeqCst);
             self.0.connecting.notify_one();
@@ -1383,6 +1415,7 @@ pub(crate) mod recovery_tests {
                     "synthetic cancellation failure".into(),
                 ));
             }
+            self.0.pair_browse_pending.store(false,Ordering::SeqCst);
             self.0.release.notify_one();
             if self.0.connect_pending.swap(false, Ordering::SeqCst) { self.0.connect_release.notify_one(); }
             Ok(())
@@ -1834,7 +1867,7 @@ pub(crate) mod recovery_tests {
         assert_eq!(remote.disconnects.load(Ordering::SeqCst),1);
     }
     #[tokio::test]
-    async fn outbound_pair_is_not_published_before_the_pair_reply_finishes() {
+    async fn outbound_pair_is_not_published_before_human_confirmation() {
         let (manager,server,_a,_b,hub,_dir)=phones_fixture().await;
         manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
         crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
@@ -1843,12 +1876,73 @@ pub(crate) mod recovery_tests {
         remote.hold_pair_reply.store(true,Ordering::SeqCst);
         crate::phone_flow::pair_device(&manager,&hub,target,manager.status().generation).await.unwrap();
         wait_for(||manager.status().request.is_some()).await;
-        let status=manager.status();manager.confirm(status.generation,status.request.unwrap(),true).unwrap();
-        wait_for(||remote.paired.load(Ordering::SeqCst)).await;
-        assert!(!manager.observed_pairing(target).await.unwrap(),"Paired/Bonded alone must not publish a pending outbound Pair RPC");
+        assert!(!remote.paired.load(Ordering::SeqCst));
+        assert!(!manager.observed_pairing(target).await.unwrap(),"unconfirmed pairing must not be published");
         assert_eq!(manager.selected_phone().as_deref(),Some(PHONE));
-        assert_eq!(manager.status().phase,"Pairing");
+        assert_eq!(manager.status().phase,"Confirm");
         manager.cancel().await.unwrap();
+    }
+    #[tokio::test]
+    async fn confirmed_bond_with_pending_sdp_is_released_then_invited_without_unpairing() {
+        let (manager,server,a,b,hub,_dir)=phones_fixture().await;
+        manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
+        crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
+        const TARGET:&str="/org/bluez/hci0/dev_00_11_22_33_44_88";
+        let remote=nearby(&manager,&server,TARGET,"iPhone X","phone").await;
+        remote.hold_pair_reply.store(true,Ordering::SeqCst);
+        crate::phone_flow::pair_device(&manager,&hub,TARGET,manager.status().generation).await.unwrap();
+        wait_for(||manager.status().request.is_some()).await;
+        assert_eq!(manager.status().phase,"Confirm");
+        let status=manager.status();manager.confirm(status.generation,status.request.unwrap(),true).unwrap();
+        wait_for(||remote.pair_browse_pending.load(Ordering::SeqCst)).await;
+        tokio::time::timeout(Duration::from_secs(1),remote.connecting.notified()).await.expect("a completed bond must progress without waiting for the SDP Pair reply");
+        assert_eq!(manager.status().phase,"Paired");
+        assert_eq!(manager.selected_phone().as_deref(),Some(TARGET));
+        assert!(remote.paired.load(Ordering::SeqCst));
+        assert!(!remote.pair_browse_pending.load(Ordering::SeqCst));
+        assert_eq!(remote.disconnects.load(Ordering::SeqCst),1,"release the pending SDP before ConnectProfile");
+        assert_eq!(remote.cancel_pairings.load(Ordering::SeqCst),0,"never revoke a completed bond");
+        assert_eq!(remote.calls.load(Ordering::SeqCst),1);
+        assert_eq!(a.calls.load(Ordering::SeqCst)+b.calls.load(Ordering::SeqCst),0);
+        let epoch=hub.pause_phone().unwrap();manager.quiesce(epoch).await.unwrap();
+    }
+    #[tokio::test]
+    async fn failed_sdp_cleanup_preserves_the_bond_and_never_invites_the_phone() {
+        let (manager,server,_a,_b,hub,_dir)=phones_fixture().await;
+        manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
+        crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
+        const TARGET:&str="/org/bluez/hci0/dev_00_11_22_33_44_88";
+        let remote=nearby(&manager,&server,TARGET,"iPhone X","phone").await;
+        remote.hold_pair_reply.store(true,Ordering::SeqCst);
+        remote.fail_disconnect.store(true,Ordering::SeqCst);
+        crate::phone_flow::pair_device(&manager,&hub,TARGET,manager.status().generation).await.unwrap();
+        wait_for(||manager.status().request.is_some()).await;
+        let status=manager.status();manager.confirm(status.generation,status.request.unwrap(),true).unwrap();
+        wait_for(||manager.status().pairing_error.is_some()).await;
+        assert!(manager.status().pairing_error.unwrap().contains("服务发现清理失败"));
+        assert_eq!(remote.calls.load(Ordering::SeqCst),0);
+        assert!(remote.paired.load(Ordering::SeqCst));
+        assert_eq!(remote.cancel_pairings.load(Ordering::SeqCst),0);
+        remote.fail_disconnect.store(false,Ordering::SeqCst);
+        manager.cancel().await.unwrap();
+    }
+    #[tokio::test]
+    async fn cancelling_during_sdp_cleanup_does_not_invite_the_completed_bond() {
+        let (manager,server,_a,_b,hub,_dir)=phones_fixture().await;
+        manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
+        crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
+        const TARGET:&str="/org/bluez/hci0/dev_00_11_22_33_44_88";
+        let remote=nearby(&manager,&server,TARGET,"iPhone X","phone").await;
+        remote.hold_pair_reply.store(true,Ordering::SeqCst);
+        remote.disconnect_delay_ms.store(100,Ordering::SeqCst);
+        crate::phone_flow::pair_device(&manager,&hub,TARGET,manager.status().generation).await.unwrap();
+        wait_for(||manager.status().request.is_some()).await;
+        let status=manager.status();manager.confirm(status.generation,status.request.unwrap(),true).unwrap();
+        wait_for(||remote.disconnects.load(Ordering::SeqCst)>0).await;
+        crate::phone_flow::cancel_pairing(&manager,&hub,status.generation).await.unwrap();
+        assert_eq!(remote.calls.load(Ordering::SeqCst),0);
+        assert!(remote.paired.load(Ordering::SeqCst));
+        assert!(!hub.phones.snapshot().admission);
     }
     #[tokio::test]
     async fn saved_phone_list_excludes_nonphones_and_unpaired_devices() {

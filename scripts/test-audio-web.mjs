@@ -130,6 +130,12 @@ try {
       cases.push({name: '350 ms playback limit drops only the late burst and keeps queued audio playing', pass: result.active === 11520 && result.runs.length === 1 && result.runs[0].start === 5760 && e.audio.counters.drops === 1 && e.errors.length === 0, result, errors: e.errors});
     }
     {
+      const e = engine(); await e.audio.unlock(); e.audio.handleConfig(config());
+      e.audio.handlePacket(packet(960,0));e.audio.handlePacket(packet(960,40000));
+      const result = await render();
+      cases.push({name:'missing RTP packet leaves a 20 ms gap instead of compressing time',pass:result.active===1920&&result.runs.length===2&&result.runs[0].start===5760&&result.runs[1].start===7680,result,errors:e.errors});
+    }
+    {
       // Music (type 102) gets a deeper jitter buffer: a 200 ms arrival gap stays continuous.
       const e = engine(); await e.audio.unlock();
       const bytes = new Uint8Array([3, 102, 3, 0x80, 0xbb, 0, 0, 2, 5, ...new TextEncoder().encode('media')]);

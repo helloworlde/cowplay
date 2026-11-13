@@ -104,6 +104,7 @@ impl Standby {
     }
     fn allowed(&self, a: &Admin, viewer: u64) -> bool {
         self.manual.load(Ordering::Acquire) == 0
+            && a.hub.phones.automatic_retry_allowed()
             && !a.user_stopped()
             && a.hub.viewer_active()
             && a.hub.viewer_generation() == viewer
@@ -210,7 +211,7 @@ impl Admin {
                     {
                         return;
                     }
-                    let Ok(epoch) = self.hub.pause_phone_if_current(selection.epoch) else {
+                    let Ok(epoch) = self.hub.pause_phone_automatically(selection.epoch) else {
                         return;
                     };
                     auto.owned.store(epoch, Ordering::Release);
@@ -237,7 +238,7 @@ impl Admin {
             }
             return;
         }
-        if self.hub.has_phone_session() || crate::console::handoff_now(self) {
+        if !self.hub.phones.automatic_retry_allowed() || self.hub.has_phone_session() || crate::console::handoff_now(self) {
             return;
         }
         let target = {
@@ -296,7 +297,7 @@ impl Admin {
         });
         s.next = Some(now.max(Instant::now()) + delay);
         if let Some(r) = result {
-            if !matches!(r, Ok(Ok(()))) {
+            if !matches!(r, Ok(Ok(()))) && self.hub.phones.automatic_retry_allowed() {
                 diag().link_step(
                     "bluetooth",
                     "idle",
@@ -334,7 +335,7 @@ impl Admin {
             if !self.automatic.allowed(self, viewer) || !self.hub.phones.is_current(expected) {
                 return Ok(());
             }
-            let epoch = self.hub.pause_phone_if_current(expected)?;
+            let epoch = self.hub.pause_phone_automatically(expected)?;
             self.automatic.owned.store(epoch, Ordering::Release);
             epoch
         };

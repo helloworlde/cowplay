@@ -70,6 +70,13 @@ try {
       const before=captures,status=[],mic=new MicUplink(()=>{},s=>status.push(s));await mic.start(request('opus',45));
       cases.push({name:'unsupported Opus fails before capture and never sends PCM under an Opus negotiation',pass:captures===before&&!mic.active&&status.some(s=>s.includes('不支持 Opus')),result:{captures,status}});
     }
+    {
+      const sent=[],status=[],mic=new MicUplink(b=>sent.push(new Uint8Array(b)),s=>status.push(s));
+      await mic.start({...request('lpcm',46),samplesPerPacket:160});feed(320);mic.stop();
+      cases.push({name:'negotiated 10 ms PCM packet size reaches the uplink unchanged',pass:sent.length===2&&sent.every(b=>b.length===329&&new DataView(b.buffer).getBigUint64(1,true)===46n),result:{packets:sent.length,status}});
+      const before=captures;await mic.start({...request('lpcm',47),samplesPerPacket:Number.MAX_SAFE_INTEGER});
+      cases.push({name:'invalid PCM packet size fails before microphone capture',pass:captures===before&&!mic.active,result:{status}});
+    }
     return {userAgent:navigator.userAgent,physicalMicrophone:false,physicalSpeaker:false,cases};
   })()`);
   report.browserErrors=browser.errors;fs.mkdirSync(output,{recursive:true});fs.writeFileSync(path.join(output,'mic-results.json'),JSON.stringify(report,null,2)+'\n');

@@ -11,8 +11,9 @@ try {
  assert.equal(await b.evaluate('document.title'),'CowPlay · LuCI 合成验证');
  const click=async text=>{assert.ok(await b.evaluate(`(()=>{const e=[...document.querySelectorAll('button,a')].find(e=>e.offsetParent!==null&&e.textContent.trim()===${JSON.stringify(text)});if(!e||e.disabled)return false;e.click();return true})()`),text)};
  const calls=async()=>await(await fetch(luci.origin+'/__calls')).json();
- const patch=async updateState=>fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({updateState})});
- const runningBuild=async build=>fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({statusPatch:{version:'0.0.2',build}})});
+ const refresh=async()=>{await click('刷新状态');await b.wait(()=>b.evaluate("!document.querySelector('#cowplay-refresh').disabled"),'manual refresh completed');};
+ const patch=async updateState=>{await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({updateState})});await refresh();};
+ const runningBuild=async build=>{await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({statusPatch:{version:'0.0.2',build}})});await refresh();};
  await runningBuild('cowplay-0.0.2-r5-ui-consistency-20261113');
  await b.wait(()=>b.evaluate("(async()=>(await L.require('view.cowplay.main')).data.build==='cowplay-0.0.2-r5-ui-consistency-20261113')()"),'running build observed');
  await patch({installed:{cowplay:'0.0.2-r5','luci-app-cowplay':'0.0.2-r5'}});
@@ -54,7 +55,7 @@ try {
  checks.push('navigation invalidates stale confirmation; chosen tag is sent exactly once after explicit confirmation');
  await patch({phase:'complete',locked:false,installed:{cowplay:'0.3.15-r0','luci-app-cowplay':'0.3.15-r0'},message:'核心与 LuCI 已更新，原运行状态已恢复',backup:'/etc/cowplay/updates/synthetic/backup.tgz'});
  await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('原运行状态已恢复')"),'completed job');await b.evaluate("document.querySelector('[data-cw-updater]').scrollIntoView({block:'center'})");shots.push(await b.shot('updater-complete-desktop'));
- await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({failStatus:true,updateState:{phase:'failed',locked:true,message:'APK 安装未完成；请本地修复',recovery_required:true}})});
+ await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({failStatus:true,updateState:{phase:'failed',locked:true,message:'APK 安装未完成；请本地修复',recovery_required:true}})});await refresh();
  await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('APK 安装未完成')"),'update remains visible while core is stopped');
  await click('检查恢复后解除锁定');await luciConfirmation(b,'cancel');assert.equal((await calls()).some(c=>c.method==='update_acknowledge'),false);
  await click('检查恢复后解除锁定');await luciConfirmation(b);await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('已确认人工检查')"),'acknowledged recovery');
@@ -67,11 +68,11 @@ try {
  checks.push('current installed version has no install action');
  await patch({phase:'ready',version:'0.3.16-r0',channel:'stable'});
  await b.wait(()=>b.evaluate("![...document.querySelectorAll('[data-cw-updater] button')].find(e=>e.textContent==='安装所选版本').disabled"),'ready candidate before status loss');
- await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({rpcErrors:{update_status:7}})});
+ await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({rpcErrors:{update_status:7}})});await refresh();
  await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('无法读取更新状态')"),'unknown updater state');assert.equal(await b.evaluate("[...document.querySelectorAll('button')].find(e=>e.textContent==='保存').disabled"),true);
  await b.evaluate("(()=>{const c=document.querySelector('[aria-label=\"更新渠道\"]');c.value='dev';c.dispatchEvent(new Event('change',{bubbles:true}));const t=document.querySelector('[aria-label=\"GitHub 发布标签\"]');t.value='v0.3.16';t.dispatchEvent(new Event('input',{bubbles:true}))})()");
  assert.equal(await b.evaluate("[...document.querySelectorAll('button')].find(e=>e.textContent==='保存').disabled&&[...document.querySelectorAll('[data-cw-updater] button')].filter(e=>!e.hidden).every(e=>e.disabled)"),true,'changing channel or tag cannot unlock unknown state');
- await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({rpcErrors:{}})});
+ await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({rpcErrors:{}})});await refresh();
  checks.push('unknown updater status blocks configuration writes until status recovers');
  await patch({phase:'ready',configuration_error:null,version:'0.3.16-r0',arch:'aarch64_generic',message:'发布清单签名已验证'});
  await b.viewport(390,844);await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('0.3.16-r0')"),'mobile candidate');
@@ -79,6 +80,21 @@ try {
  await b.evaluate("document.querySelector('[data-cw-updater]').scrollIntoView({block:'center'})");shots.push(await b.shot('updater-ready-mobile'));
  assert.equal(await b.evaluate("[...document.querySelectorAll('[data-cw-updater] *')].some(e=>/^(null|undefined)$/.test(e.textContent))"),false);
  checks.push('390 px mobile layout has readable version, action and trust information');
+ // One manual read must use the refreshed host build before drawing updater state.
+ await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({failStatus:false,statusPatch:{version:'0.0.2',build:'cowplay-0.0.2-r6-synthetic'},updateState:{phase:'idle',locked:false,configuration_error:null,installed:{cowplay:'0.0.2-r6','luci-app-cowplay':'0.0.2-r6'}}})});
+ await b.evaluate("(async()=>{const cp=await L.require('cowplay.rpc'),original=cp.call.bind(cp);window.restoreStatusRead=()=>cp.call=original;cp.call=(method,...args)=>method==='status'?new Promise(resolve=>{window.releaseStatusRead=()=>original(method,...args).then(resolve)}):original(method,...args);})()");
+ const statusReadsBefore=(await calls()).filter(c=>c.method==='update_status').length;
+ await click('刷新状态');await b.wait(()=>b.evaluate("!!window.releaseStatusRead"),'host status held');
+ assert.equal((await calls()).filter(c=>c.method==='update_status').length,statusReadsBefore,'updater waits for the dependent host status');
+ await b.evaluate("window.releaseStatusRead();window.restoreStatusRead()");await b.wait(()=>b.evaluate("!document.querySelector('#cowplay-refresh').disabled"),'dependent manual refresh');
+ assert.equal(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('重启 CowPlay 后才会')"),false);
+ checks.push('one manual refresh reads host first and never draws a stale running-version mismatch');
+ // A status response started before a new check cannot replace its new candidate.
+ await b.evaluate("(async()=>{const cp=await L.require('cowplay.rpc'),original=cp.call.bind(cp),updater=await L.require('cowplay.updater'),old=await original('update_status');cp.call=(method,...args)=>method==='update_status'?new Promise(resolve=>window.releaseOldUpdateStatus=()=>resolve(old)):original(method,...args);window.restoreUpdateStatus=()=>cp.call=original;window.pendingOldUpdateStatus=updater.refresh();})()");
+ await click('检查 GitHub 版本');await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('0.3.15-r0 / aarch64_generic')"),'new candidate before stale status');
+ await b.evaluate("(async()=>{window.releaseOldUpdateStatus();await window.pendingOldUpdateStatus;window.restoreUpdateStatus()})()");
+ assert.equal(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('0.3.15-r0 / aarch64_generic')"),true);
+ checks.push('a late update_status response cannot overwrite a newer candidate');
  assert.deepEqual(b.errors,[]);console.log(JSON.stringify({runtime:process.env.LUCI_DEVICE_APPEND==='1'?'pinned upstream plus observed append replay':'pinned upstream',checks,shots,errors:b.errors},null,2));
 } catch(e) { console.log(JSON.stringify({error:String(e),errors:b.errors,text:await b.evaluate('document.body.innerText'),shot:await b.shot('updater-failure')}));throw e; }
 finally {await b.close();await luci.close();await service.close();}

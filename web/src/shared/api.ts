@@ -107,6 +107,7 @@ export type PairStage = 'start' | 'waiting' | 'code' | 'finishing' | 'connecting
 export function pairStage(s: State): PairStage {
   const p = s.pairing, dev = p.device ? s.phones?.find(x => x.id === p.device) : undefined;
   if (pairingCode(p)) return 'code';
+  if (!s.hub.phone && recentLinkError(s)) return 'failed';
   if (pairingFinishing(p)) return 'finishing';
   if (pairingWaiting(p)) return 'waiting';
   if (dev?.current) return 'connected';

@@ -170,6 +170,9 @@ pub struct Wireless {
     after: u8,
     transport: bool,
     invites: u8,
+    invite_window: u64,
+    pub wifi_sent: bool,
+    pub session_sent: bool,
 }
 impl Wireless {
     pub fn new(now: u64) -> Self {
@@ -182,6 +185,9 @@ impl Wireless {
             after: 0,
             transport: false,
             invites: 0,
+            invite_window: now,
+            wifi_sent: false,
+            session_sent: false,
         }
     }
     pub fn deadline(&self) -> Option<u64> {
@@ -250,15 +256,24 @@ impl Wireless {
                             return Ok(vec![]);
                         }
                         *count += 1;
-                        Ok(vec![endpoint.wifi()?])
+                        let reply = endpoint.wifi()?;
+                        self.wifi_sent = true;
+                        Ok(vec![reply])
                     }
                     0x4300 => {
                         params(&f.body)?;
+                        // Bound bursts, not the lifetime of an authenticated channel.
+                        if now.saturating_sub(self.invite_window) >= 1000 {
+                            self.invite_window = now;
+                            self.invites = 0;
+                        }
                         if self.invites >= 3 {
                             return Ok(vec![]);
                         }
                         self.invites += 1;
-                        Ok(vec![endpoint.start_session()?])
+                        let reply = endpoint.start_session()?;
+                        self.session_sent = true;
+                        Ok(vec![reply])
                     }
                     0x4e0d => {
                         let p = params(&f.body)?;
@@ -306,6 +321,20 @@ mod tests {
             pairing_public_key: [3; 32],
             source_version: "366.0".into(),
         }
+    }
+    #[test]
+    fn authenticated_invitation_bursts_are_bounded_but_later_requests_recover() {
+        let mut w = Wireless::new(0); w.stage = Stage::Ready;
+        let request = Csm { id: 0x4300, body: vec![] };
+        let e = endpoint();
+        assert!(!w.wifi_sent && !w.session_sent);
+        for _ in 0..3 { assert_eq!(w.handle(&request, &e, &Synthetic, 0).unwrap().len(), 1); }
+        assert!(w.handle(&request, &e, &Synthetic, 0).unwrap().is_empty());
+        for now in [1000, 2000, 3000, 60_000] { assert_eq!(w.handle(&request, &e, &Synthetic, now).unwrap()[0].id, 0x4301); }
+        assert!(w.session_sent);
+        assert!(!w.wifi_sent, "session invitation and Wi-Fi configuration have distinct progress");
+        w.handle(&Csm {id:0x5702,body:vec![]}, &e, &Synthetic, 60_001).unwrap();
+        assert!(w.wifi_sent);
     }
     #[test]
     fn no_wifi_secrets_before_authentication() {

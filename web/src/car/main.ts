@@ -186,6 +186,8 @@ window.addEventListener('offline', () => { void poll(); });
 function resumeChannel(): void {
   if (!app.authorized || app.stopped || app.state?.stopped || app.takeover) return;
   if (socket && (socket.readyState >= WebSocket.CLOSING || (app.channel && performance.now() - lastChannelMessage > 60_000))) closeSocket();
+  // A suspended page must get a fresh probe budget before judging the old Pong.
+  lastPong = performance.now(); ping.sent.clear();
   if (!socket) { clearTimeout(retryTimer); retry = 0; connectSocket(false); }
   void poll();
 }
@@ -265,7 +267,7 @@ setInterval(() => {
 }, 1000);
 function local(): Local {
   const st = player.stats();
-  return {fps: st.fps, decodeMs: st.decodeMs, decoded: st.decoded, dropped: st.dropped, frameW: st.width, frameH: st.height, hardware: !/软件/.test(st.decoder),
+  return {fps: st.fps, decodeMs: st.decodeMs, decoded: st.decoded, dropped: st.dropped, frameW: st.width, frameH: st.height, hardware: /硬件优先/.test(st.decoder),
     codec: player.codecName, color: player.color, audio: audio.info, queueFrames: player.isConfigured ? player.decodeQueueSize : null,
     bytes: bytesIn, idle: player.isConfigured && st.lastArrivalAt>0 && performance.now()-st.lastArrivalAt>1500,
     arrivalAgeMs: st.lastArrivalAt ? performance.now()-st.lastArrivalAt : null,
@@ -671,7 +673,7 @@ const settingsActions: SettingsActions = {
     finally{if(segmentsRequest===token){segmentsRequest=null;app.segmentsRunning=false;render();}}
   },
   back,
-  local() { const r = region(k); return {rw: r.rw, rh: r.rh, hardware: !/软件/.test(player.stats().decoder), audio: audio.info, wake: !!wake}; },
+  local() { const r = region(k); return {rw: r.rw, rh: r.rh, hardware: /硬件优先/.test(player.stats().decoder), audio: audio.info, wake: !!wake}; },
 };
 
 onRender(() => {

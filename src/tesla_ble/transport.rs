@@ -80,7 +80,15 @@ impl Link {
         Ok(link)
     }
     pub(super) async fn prepare_checked(&mut self, name: &str, stop: &mut watch::Receiver<bool>) -> Result<()> {
-        if let Err(_error) = self.prepare(name, stop).await {
+        if let Err(error) = self.prepare(name, stop).await {
+            // Log only fixed causes, never VIN-derived names, addresses or payloads.
+            let reason = match error.to_string().as_str() {
+                "Tesla BLE requires powered adapter without another discovery" => "adapter_not_ready_or_busy",
+                "Tesla BLE target not found" => "target_not_found",
+                "Tesla BLE discovery cancelled" | "Tesla BLE cancelled before scan" | "Tesla BLE cancelled before connect" => "cancelled",
+                _ => if error.downcast_ref::<zbus::Error>().is_some() {"dbus_call_failed"} else {"transport_failed"},
+            };
+            f50_server::diag_log!(Warn,"tesla","Tesla BLE setup failed stage={} reason={reason}",self.stage);
             if self.close().await.is_err() {
                 return Err(Box::new(Failure { stage: "cleanup_failed", cleanup_uncertain: true }));
             }

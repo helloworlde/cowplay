@@ -34,6 +34,11 @@ await click('#sheet-diagnostics-group > summary');await click('#sheet-debug [rol
 await b.viewport(800,480);await delay(250);assert.equal(await b.evaluate("document.querySelector('#region').clientWidth"),736);assert.equal(await b.evaluate("document.querySelectorAll('#stats-rows .row').length"),9);assert.ok(await b.evaluate("document.querySelector('#stats').getBoundingClientRect().height<240&&[...document.querySelectorAll('#stats-rows .row')].every(e=>e.getBoundingClientRect().height<=20)"),'compact statistics stay in a short overlay rather than inheriting settings row heights');await shot('car-session-stats-800');checks.push('compact 736x480 region and 9 debug rows');
 await b.viewport(1920,720);await delay(250);assert.equal(await b.evaluate("document.querySelector('#region').clientWidth"),1848);await click('#r-sheet');await shot('car-session-controls-1920');checks.push('wide 1848x720 region');
 await click('#sheet-done');await click('#r-full');assert.equal(await b.evaluate("!document.querySelector('#handle').hidden"),true);await shot('car-session-full');await click('#handle');assert.equal(await b.evaluate("document.querySelector('#handle').hidden"),true);checks.push('fullscreen and handle exit');
+// Resume after suspension must probe before judging the pre-suspension heartbeat.
+{const before=(await fixture({})).wsAttempts;
+ await b.evaluate(`(()=>{const original=performance.now.bind(performance);Object.defineProperty(performance,'now',{configurable:true,value:()=>original()+6000});document.dispatchEvent(new Event('visibilitychange'));})()`);
+ await delay(1500);assert.equal((await fixture({})).wsAttempts,before,'resume renews the heartbeat budget before the next timer');
+ checks.push('resume after suspension probes a healthy channel without reconnecting');}
 // A healthy static source can stop sending frames while pongs continue.
 await fixture({paused:true});const quietAt=await b.evaluate('wsTrace.length');await delay(6600);
 assert.equal(await b.evaluate("document.querySelector('#stall').hidden"),true,'static picture must not be marked stalled');
@@ -51,8 +56,10 @@ checks.push('incoming frames with blocked decoder trigger recovery and then clea
 await click('#r-sheet');await click('#sheet-stop');assert.equal((await fixture({})).cmds.filter(x=>x.cmd==='disconnect').length,0);await confirmation(b);await b.wait(()=>b.evaluate("document.body.dataset.view==='connect'"),'stopped');assert.equal((await fixture({})).cmds.filter(x=>x.cmd==='disconnect').length,1);checks.push('explicit confirmation before full disconnect');
 // Adding an iPhone from the stopped home reopens the video channel: the new phone's picture appears with no extra tap.
 {const ws0=(await fixture({})).wsAttempts;
- await b.wait(()=>b.evaluate("!!document.querySelector('#c-body .choice.add')"),'add row on the stopped home');await b.evaluate("document.querySelector('#c-body .choice.add').click()");await confirmation(b);
+ await b.wait(()=>b.evaluate("!!document.querySelector('#c-body .choice.add')"),'add row on the stopped home');await b.evaluate("document.querySelector('#c-body .choice.add').click()");
+ assert.equal(await b.evaluate("!!document.querySelector('.action-confirmation[open]')"),false,'an acknowledged stop leaves no live operation to interrupt; adding starts with one explicit click');
  await b.wait(async()=>(await fixture({})).cmds.some(x=>x.cmd==='openPairWindow'),'add from the stopped home');
+ assert.equal((await fixture({})).cmds.filter(x=>x.cmd==='openPairWindow').length,1,'one click opens exactly one pairing window');
  await b.wait(async()=>(await fixture({})).wsAttempts>ws0,'adding reopens the video channel');await b.wait(()=>b.evaluate("document.body.dataset.scene==='window'"),'add scene');
  await fixture({phase:'closed',open:false,mode:'session'});await b.wait(()=>b.evaluate("document.body.dataset.view==='session'"),'picture after adding from the stopped home');
  checks.push('adding a phone after a disconnect reaches the picture without another tap');

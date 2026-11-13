@@ -1,54 +1,49 @@
+// Manual-refresh lifecycle against official LuCI and synthetic RPCs.
 import assert from 'node:assert/strict';
 import {start} from './lib/ui-browser.mjs';
 import {startFixture} from './lib/ui-fixture.mjs';
 import {startLuciFixture} from './lib/luci-fixture.mjs';
-
-const api = await startFixture();
-const luci = await startLuciFixture(process.env.LUCI_RUNTIME_DIR, api.origin);
-const b = await start(), checks = [], failures = [];
-const run = async (name, fn) => { try { await fn(); checks.push(name); console.log('PASS:', name); } catch (e) { failures.push({name, error: String(e)}); console.log('FAIL:', name, String(e)); } };
-const settled = () => b.wait(() => b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');return !v.diagPending&&!v.refreshPending})()"), 'settled');
-const count = async () => (await fetch(luci.origin + '/__calls').then(r => r.json())).filter(c => c.method === 'diag').length;
-const resume = async () => { await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');v.sampling=true;await v.loadDiag()})()"); await settled(); };
+const api=await startFixture(),luci=await startLuciFixture(process.env.LUCI_RUNTIME_DIR,api.origin),b=await start(),checks=[];
+const delay=ms=>new Promise(r=>setTimeout(r,ms));
+const calls=()=>fetch(luci.origin+'/__calls').then(r=>r.json());
+const reads=async()=> (await calls()).filter(c=>c.object==='cowplay').length;
+const settled=()=>b.wait(()=>b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');return !v.diagPending&&!v.refreshPending&&!document.querySelector('#cowplay-refresh').disabled})()"),'manual read settled');
+const refresh=async()=>{await b.evaluate("document.querySelector('#cowplay-refresh').click()");await settled();};
 try {
-  await api.fixture({mode: 'session', auth: true});
-  await b.goto(luci.origin + '/luci#checks');
-  await b.wait(() => b.evaluate("!!document.querySelector('.cw-measurements')"), 'initial sample');
-  await settled();
-  await run('leaving real-time stops sampling and returning needs an explicit restart', async () => {
-    await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');await v.select('overview')})()");
-    const before = await count();
-    await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');await v.refresh();await v.select('checks')})()");
-    await settled();
-    assert.equal(await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');return v.sampling})()"), false);
-    assert.equal(await count(), before);
-    assert.ok(await b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('开始采样')"));
-  });
-  await run('a paused view stays paused after the connection context changes', async () => {
-    await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');v.sampling=false;v.lastSample=null;await v.loadDiag()})()");
-    const before = await count();
-    await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');v.data.context={session:'new-synthetic-session'};v.update();if(v.diagPending)await v.diagPending.promise})()");
-    assert.equal(await count(), before);
-    assert.equal(await b.evaluate("document.querySelectorAll('[data-page=diag] .cw-reading').length"), 0);
-  });
-  await run('hiding the page stops sampling and discards a late diagnostic reply', async () => {
-    await resume();
-    const result = await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main'),cp=await L.require('cowplay.rpc'),call=cp.call.bind(cp);const reply=await call('diag');reply.stats.server.frames_in=987654321;let release;cp.call=(m,...a)=>m==='diag'?new Promise(r=>release=()=>r(reply)):call(m,...a);try{const pending=v.loadDiag();Object.defineProperty(document,'hidden',{configurable:true,value:true});document.dispatchEvent(new Event('visibilitychange'));release();await pending;const stopped=!v.sampling,stale=v.lastSample?.stats?.server?.frames_in===987654321;cp.call=call;delete document.hidden;document.dispatchEvent(new Event('visibilitychange'));await v.loadDiag();return {stopped,stale};}finally{delete document.hidden;cp.call=call;}})()");
-    assert.deepEqual(result, {stopped: true, stale: false});
-  });
-  await run('pagehide stops sampling, including history cache navigation', async () => {
-    await resume();
-    await b.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}))");
-    assert.equal(await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');return v.sampling})()"), false);
-    const before = await count();
-    await b.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))");
-    await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');await v.refresh();if(v.diagPending)await v.diagPending.promise})()");
-    assert.equal(await count(), before);
-  });
-  await run('real-time no longer contains duplicate check and export actions', async () => {
-    assert.equal(await b.evaluate("/连接检查与导出|开始检查|下载诊断包/.test(document.querySelector('[data-page=diag]').textContent)"), false);
-  });
-  assert.deepEqual(b.errors, []);
-  console.log(JSON.stringify({checks, failures, errors: b.errors}, null, 2));
-  assert.deepEqual(failures, []);
-} finally { await b.close(); await luci.close(); await api.close(); }
+ await api.fixture({mode:'session',auth:true});await b.goto(luci.origin+'/luci#checks');
+ await b.wait(()=>b.evaluate("!!document.querySelector('.cw-measurements')"),'initial diagnostic snapshot');await settled();
+ assert.equal(await b.evaluate("/每 2 秒刷新|开始采样|停止采样|采样中/.test(document.querySelector('.cw').textContent)"),false);
+ let before=await reads();await delay(2300);assert.equal(await reads(),before,'no requests after the former two-second period');
+ const diagBefore=(await calls()).filter(c=>c.method==='diag').length;await refresh();
+ assert.equal((await calls()).filter(c=>c.method==='diag').length,diagBefore+1,'one refresh reads one current diagnostic snapshot');
+ checks.push('initial snapshot, no two-second polling, and one explicit refresh');
+ before=await reads();
+ await b.evaluate("Object.defineProperty(document,'hidden',{configurable:true,value:true});document.dispatchEvent(new Event('visibilitychange'));delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))");
+ await delay(2300);assert.equal(await reads(),before,'visibility changes never resume requests');
+ checks.push('returning to a visible page does not refresh');
+ const late=await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main'),cp=await L.require('cowplay.rpc'),original=cp.call.bind(cp),reply=await original('diag');reply.stats.server.frames_in=987654321;let release;cp.call=(m,...args)=>m==='diag'?new Promise(r=>release=()=>r(reply)):original(m,...args);try{const pending=v.loadDiag();Object.defineProperty(document,'hidden',{configurable:true,value:true});document.dispatchEvent(new Event('visibilitychange'));release();await pending;return !v.diagBody.textContent.includes('987654321');}finally{cp.call=original;delete document.hidden;document.dispatchEvent(new Event('visibilitychange'));}})()");
+ assert.equal(late,true,'hidden-page response cannot replace the snapshot');checks.push('late diagnostic success is discarded after hiding');
+ before=await reads();await b.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))");
+ await delay(2300);assert.equal(await reads(),before,'history restore does not resume requests');await refresh();
+ checks.push('history restore stays manual and the refresh button still works');
+ await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({failStatus:true})});await refresh();
+ assert.equal(await b.evaluate("document.querySelector('.cw-pill').textContent"),'服务状态未知');
+ await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({failStatus:false})});await refresh();
+ await b.wait(()=>b.evaluate("!!document.querySelector('.cw-measurements')"),'manual service recovery');
+ checks.push('manual refresh recovers from an unavailable service');
+ await b.goto(luci.origin+'/cgi-bin/luci/admin/services/cowplay/tesla');
+ await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-refresh')"),'Tesla manual refresh');
+ before=await reads();await delay(2300);assert.equal(await reads(),before,'Tesla stays idle');
+ await b.evaluate("document.querySelector('#tesla-refresh').click()");
+ await b.wait(async()=>await reads()===before+2,'one Tesla refresh reads host and vehicle state');
+ await delay(2300);assert.equal(await reads(),before+2,'Tesla does not resume polling after manual refresh');
+ checks.push('Tesla only reads on entry or explicit refresh');
+ await b.goto(luci.origin+'/luci#system');await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]')?.textContent.includes('example/cowplay')"),'updater ready');await settled();
+ before=await reads();await delay(2300);assert.equal(await reads(),before,'updater stays idle');
+ await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({updateState:{phase:'installing',locked:true,message:'合成安装进行中'}})});await refresh();
+ assert.ok(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('合成安装进行中')&&!document.querySelector('#cowplay-refresh').disabled"));
+ await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({updateState:{phase:'complete',locked:false,message:'合成安装已完成'}})});await refresh();
+ assert.ok(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('合成安装已完成')"));
+ checks.push('the updater is manual and a locked job cannot disable refresh');
+ assert.deepEqual(b.errors,[]);console.log(JSON.stringify({checks,errors:b.errors},null,2));
+}finally{await b.close();await luci.close();await api.close();}

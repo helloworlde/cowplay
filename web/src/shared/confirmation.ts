@@ -32,8 +32,8 @@ export function preferenceChanges(before:ScreenPrefs,patch:Partial<ScreenPrefs>)
 export const preferencePrompt=(changes:string[],remote=false):Confirmation=>({title:'应用设置并重新连接？',description:`${remote?'车机屏幕上正在投屏的':'正在投屏的'} CarPlay 会断开后重新连接，画面和声音将短暂中断，配对保留。`,changes,confirm:'应用并重新连接'});
 export function commandPrompt(cmd:string,s:State,id?:string):Confirmation|null{
  const busy=!s.stopped&&linkBusy(s);
- if(cmd==='forgetPhone'){const name=s.phones?.find(p=>p.id===id)?.name??'这台 iPhone';return {title:`忘记${name}？`,description:'将删除这台 iPhone 的配对，之后需要重新配对才能使用。其他手机不受影响。',confirm:'确认忘记',destructive:true};}
- if(cmd==='openPairWindow'&&(s.hub.phone||busy||s.pairing.open||s.pairing.request!=null))return {title:s.pairing.open?'重新开始配对？':'添加新 iPhone？',description:'当前 CarPlay、正在进行的连接或配对会停止，然后打开新的配对窗口。已保存的手机配对保留。',confirm:'开始配对'};
+ if(cmd==='forgetPhone'){const name=s.phones?.find(p=>p.id===id)?.name??'这台 iPhone';return {title:`忘记${name}？`,description:'将删除这台 iPhone 的蓝牙与 CarPlay 配对。重新添加前，请先在 iPhone「设置 › 通用 › CarPlay」中忽略此车，再忘记蓝牙设备。其他手机不受影响。',confirm:'确认忘记',destructive:true};}
+ if(cmd==='openPairWindow'&&!s.stopped&&(s.hub.phone||busy||s.pairing.open||s.pairing.request!=null))return {title:s.pairing.open?'重新开始配对？':'添加新 iPhone？',description:'当前 CarPlay、正在进行的连接或配对会停止，然后打开新的配对窗口。已保存的手机配对保留。',confirm:'开始配对'};
  if(cmd==='disconnect')return {title:'断开 CarPlay？',description:'画面和声音将停止，已有配对保留。断开后不会自动重连，需要手动选择连接。',confirm:'确认断开',destructive:true};
  if(cmd==='reconnect'&&(s.hub.phone||busy))return {title:'重新连接 CarPlay？',description:'当前 CarPlay 会断开后重新连接，画面和声音将短暂中断，配对保留。',confirm:'重新连接'};
  if((cmd==='connect'||cmd==='switchPhone')&&(s.hub.phone||busy)){const phone=s.phones?.find(p=>p.id===id);return {title:phone?`连接${phone.name}？`:'切换 iPhone？',description:'当前 CarPlay 会断开，随后连接所选 iPhone。画面和声音将中断，已有配对保留。',confirm:'确认连接'};}

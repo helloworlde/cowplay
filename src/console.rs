@@ -246,7 +246,7 @@ pub async fn sample_wifi(a: &Admin) {
     }
 }
 fn station_status(stations: &[(String,Value)], mac: Option<&str>, connected: bool, nonempty: bool) -> &'static str {
-    if !connected { return "disconnected"; }
+    if !connected { return "unidentified"; }
     if stations.is_empty() && nonempty { return "query_failed"; }
     let Some(mac) = mac else { return "unidentified"; };
     match stations.iter().find(|(m,_)| m==mac) {
@@ -668,8 +668,21 @@ async fn reconnect(a: &Arc<Admin>, device: Option<String>, automatic_epoch: Opti
     }.map_err(|e| e.to_string())
 }
 async fn forget(a: &Arc<Admin>, device: &str) -> Result<(), String> {
+    let _manual = a.automatic.manual();
+    let observed = a.hub.phones.epoch();
+    let _guard = a.hub.phones.operation.lock().await;
+    if !a.hub.phones.is_current(observed) {
+        return Err("手机选择已改变，请刷新后重试".into());
+    }
     if current_phone(a).as_deref() == Some(device) {
         return Err("正在投屏的 iPhone 不能忘记，先切到另一台".into());
+    }
+    // Close admission before RemoveDevice. Otherwise Phones::forget can reject after BlueZ
+    // has already deleted the bond, and a concurrent invitation can use half-forgotten state.
+    if a.hub.phones.snapshot().device.as_deref() == Some(device) {
+        let epoch = a.hub.pause_phone_if_current(observed).map_err(|e|e.to_string())?;
+        a.manager.supersede_new_pairing(None);
+        crate::phone_flow::stop_locked(&a.manager,&a.hub,epoch).await.map_err(|e|e.to_string())?;
     }
     a.manager.forget(device).await.map_err(|e| e.to_string())?;
     a.hub.phones.forget(device).map_err(|e| format!("蓝牙已忘记，但 CarPlay 配对记录尚未保存：{e}"))?;
@@ -829,6 +842,8 @@ struct PrefsPatch {
     prefs: Value,
 }
 async fn prefs_post(State(a): State<Arc<Admin>>, h: HeaderMap, body: Bytes) -> Response {
+    // Keep read/merge/save/apply/rollback indivisible across car and phone writers.
+    let _preferences = a.preferences_gate.lock().unwrap();
     let me = match client(&a, &h, true) {
         Ok(c) => c,
         Err(r) => return r,
@@ -862,7 +877,13 @@ async fn prefs_post(State(a): State<Arc<Admin>>, h: HeaderMap, body: Bytes) -> R
             || prefs.resolution != target.prefs.resolution || prefs.fps != target.prefs.fps || prefs.codec != target.prefs.codec);
     match a.hub.clients.set_prefs(&target.id, prefs) {
         Ok(c) => {
-            a.apply_display(reconfigure);
+            if let Err(error) = a.apply_display(reconfigure) {
+                let restore = a.hub.clients.set_prefs(&target.id, target.prefs.clone());
+                return fail(StatusCode::CONFLICT, match restore {
+                    Ok(_) => error,
+                    Err(restore) => format!("{error}；恢复原偏好失败：{restore}"),
+                });
+            }
             json_ok(json!({"prefs": c.prefs, "spec": a.hub.display_spec()}))
         }
         Err(e) => fail(StatusCode::BAD_REQUEST, e),
@@ -950,7 +971,6 @@ async fn policy_post(State(a): State<Arc<Admin>>, h: HeaderMap, body: Bytes) -> 
     let Ok(p) = serde_json::from_slice::<PolicyPatch>(&body) else { return fail(StatusCode::BAD_REQUEST, "格式无效") };
     if p.max_res.as_ref().is_some_and(|v| crate::policy::resolution_box(v).is_none())
         || p.max_fps.is_some_and(|v| !f50_core::info::FRAME_RATES.contains(&v)) { return fail(StatusCode::BAD_REQUEST, "设备画面上限无效"); }
-    let before=a.policy();
     match a.update_policy(|x| {
         if let Some(v) = p.ask_when_multi {
             x.ask_when_multi = v;
@@ -958,7 +978,7 @@ async fn policy_post(State(a): State<Arc<Admin>>, h: HeaderMap, body: Bytes) -> 
         if let Some(v) = &p.max_res { x.max_res = v.clone(); }
         if let Some(v) = p.max_fps { x.max_fps = v; }
     }) {
-        Ok(p) => { if p.max_res!=before.max_res||p.max_fps!=before.max_fps {a.apply_display(true);} json_ok(json!({"ask_when_multi": p.ask_when_multi,"max_res":p.max_res,"max_fps":p.max_fps,"spec":a.hub.display_spec()})) },
+        Ok(p) => { if let Err(error) = a.apply_display(true) { return fail(StatusCode::CONFLICT, error); } json_ok(json!({"ask_when_multi": p.ask_when_multi,"max_res":p.max_res,"max_fps":p.max_fps,"spec":a.hub.display_spec()})) },
         Err(e) => fail(StatusCode::CONFLICT, e),
     }
 }
@@ -980,6 +1000,49 @@ async fn summary_get(State(a): State<Arc<Admin>>, h: HeaderMap, Query(q): Query<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn picture_api_rolls_back_full_queue_and_identical_retry_is_applied() {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let (manager,_bluez,old,dir)=crate::bluetooth::recovery_tests::admin_fixture().await;
+        let (hub,mut commands)=f50_server::Hub::with_phones("123456".into(),"https://test.invalid".into(),old.phones.clone());
+        let selection=hub.phones.snapshot();assert!(hub.phones.handoff(selection.epoch,selection.device.as_deref().unwrap()));
+        let a=Admin::new(manager,hub.clone(),"https://test.invalid".into(),dir.path().join("cowplay.uci"),dir.path().join("config"),dir.path().to_owned(),"cert".into(),"key".into(),"127.0.0.1:8080".parse().unwrap(),"127.0.0.1:7000".parse().unwrap(),None,(800,480)).unwrap();
+        let screen=hub.clients.admit_token(&hub.clients.token(),"screen","synthetic","","").unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
+        let server=tokio::spawn(axum::serve(listener,f50_server::router(hub.clone())).into_future());
+        let mut socket=tokio::net::TcpStream::connect(address).await.unwrap();
+        let request=format!("GET /ws HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: https://test.invalid\r\nCookie: {}={}\r\n\r\n",f50_server::clients::COOKIE,screen.id);
+        socket.write_all(request.as_bytes()).await.unwrap();let mut reply=[0;4096];let n=socket.read(&mut reply).await.unwrap();assert!(std::str::from_utf8(&reply[..n]).unwrap().contains("101 Switching Protocols"));
+        let hello=br#"{"takeover":false}"#;let mut frame=vec![0x81,0x80|hello.len() as u8,0,0,0,0];frame.extend(hello);socket.write_all(&frame).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1),async {while !hub.viewer_active(){tokio::task::yield_now().await;}}).await.unwrap();
+        a.prepare_display();let original=hub.display_spec();hub.phone_active.store(true,Ordering::Release);
+        while hub.control.try_send(f50_server::Control::Keyframe).is_ok() {}
+        let mut headers=HeaderMap::new();headers.insert("cookie",format!("{}={}",f50_server::clients::COOKIE,screen.id).parse().unwrap());headers.insert("origin","https://test.invalid".parse().unwrap());
+        let body=json!({"prefs":{"quality":"custom","resolution":"720p","fps":30}}).to_string();
+        assert_eq!(prefs_post(State(a.clone()),headers.clone(),body.clone().into()).await.status(),StatusCode::CONFLICT);
+        assert_eq!(hub.display_spec(),original);assert_eq!(hub.clients.get(&screen.id).unwrap().prefs,screen.prefs);
+        while commands.try_recv().is_ok() {}
+        assert_eq!(prefs_post(State(a.clone()),headers,body.into()).await.status(),StatusCode::OK);
+        assert_ne!(hub.display_spec(),original);assert_eq!(hub.clients.get(&screen.id).unwrap().prefs.quality,"custom");
+        assert!(matches!(commands.try_recv().unwrap(),f50_server::Control::EndSession));
+        hub.pause_phone().unwrap();drop(socket);server.abort();
+    }
+    #[tokio::test]
+    async fn forgetting_a_selected_phone_without_a_session_closes_admission_before_deleting_either_pairing() {
+        let (manager,server,hub,dir)=crate::bluetooth::recovery_tests::admin_fixture().await;
+        let a=Admin::new(manager.clone(),hub.clone(),"https://test.invalid".into(),dir.path().join("cowplay.uci"),dir.path().join("config"),dir.path().to_owned(),"cert".into(),"key".into(),"127.0.0.1:8080".parse().unwrap(),"127.0.0.1:7000".parse().unwrap(),None,(800,480)).unwrap();
+        let device=manager.selected_phone().unwrap();
+        let current=hub.phones.snapshot();
+        assert!(hub.phones.handoff(current.epoch,&device));
+        assert!(!hub.has_phone_session());
+        hub.phones.save(&hub.phones.snapshot(),b"synthetic-controller",&[3;32]).unwrap();
+        forget(&a,&device).await.expect("selected but not streaming must be forgotten consistently");
+        assert!(!hub.phones.snapshot().admission);
+        assert!(hub.phones.snapshot().device.is_none());
+        assert!(manager.selected_phone().is_none());
+        assert!(hub.phones.lookup(&current,b"synthetic-controller").is_none());
+        drop(server);
+    }
     #[cfg(feature = "tesla")]
     #[tokio::test]
     async fn tesla_settings_reuse_screen_authorization_without_a_management_token() {
@@ -1102,7 +1165,13 @@ mod tests {
         assert_eq!(station_status(&stations,None,true,true),"unidentified");
         assert_eq!(station_status(&stations,Some("00:11:22:33:44:66"),true,true),"station_missing");
         assert_eq!(station_status(&[],None,true,true),"query_failed");
-        assert_eq!(station_status(&[],None,false,false),"disconnected");
+        assert_eq!(station_status(&[],None,false,false),"unidentified");
+    }
+    #[test]
+    fn stations_before_carplay_control_do_not_prove_the_phone_is_disconnected() {
+        let stations=parse_station_dump("Station 00:11:22:33:44:55 (on wlan0)\nStation 00:11:22:33:44:66 (on wlan0)\n");
+        assert_eq!(stations.len(),2);
+        assert_eq!(station_status(&stations,None,false,true),"unidentified","CarPlay has no peer yet; either associated station could be the iPhone");
     }
     #[test]
     fn wifi_sampling_cannot_fall_back_to_an_unrelated_access_point() {

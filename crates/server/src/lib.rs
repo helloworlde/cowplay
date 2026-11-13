@@ -139,6 +139,7 @@ pub struct MicTarget {
     pub channels: u8,
     pub codec: u8,
     pub bitrate: Option<u32>,
+    pub samples_per_packet: u32,
 }
 struct MicUplink {
     epoch: u64,
@@ -533,6 +534,13 @@ impl Hub {
         *self.pair_setup_until.lock().unwrap()=None;
         Ok(epoch)
     }
+    /// Standby must not turn a terminal trust failure into permission to retry the same phone.
+    pub fn pause_phone_automatically(&self,expected:u64)->std::io::Result<u64> {
+        let epoch=self.phones.pause_automatically(expected)?;
+        self.revoke_ultra_climate_control();
+        *self.pair_setup_until.lock().unwrap()=None;
+        Ok(epoch)
+    }
     pub fn take_planned_restart(&self) -> bool {
         self.planned_restart.swap(false, Ordering::AcqRel)
     }
@@ -560,7 +568,7 @@ impl Hub {
     }
     fn mic_state(&self) -> serde_json::Value {
         match self.mic.lock().unwrap().as_ref() {
-            Some(m) => serde_json::json!({"type":"mic","state":"start","epoch":m.epoch,"rate":m.target.rate,"channels":m.target.channels,"codec":if m.target.codec==2 {"opus"} else {"lpcm"},"samplesPerPacket":m.target.rate/50,"bitrate":m.target.bitrate,"audioType":m.target.audio_type}),
+            Some(m) => serde_json::json!({"type":"mic","state":"start","epoch":m.epoch,"rate":m.target.rate,"channels":m.target.channels,"codec":if m.target.codec==2 {"opus"} else {"lpcm"},"samplesPerPacket":m.target.samples_per_packet,"bitrate":m.target.bitrate,"audioType":m.target.audio_type}),
             None => serde_json::json!({"type":"mic","state":"stop"}),
         }
     }
@@ -576,7 +584,7 @@ impl Hub {
             }
             return;
         }
-        let frame = (m.target.rate as usize / 50) * 2 * m.target.channels as usize;
+        let frame = m.target.samples_per_packet as usize * 2 * m.target.channels as usize;
         if m.pending.len() > frame * 25 {
             m.pending.clear(); // never let a stalled uplink build latency
         }
@@ -1319,7 +1327,7 @@ mod tests {
         let (h, _) = Hub::new("synthetic-token-for-tests-only".into(), "https://example.invalid".into());
         let phone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         phone.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        h.mic_start(MicTarget { kind: 100, audio_type: "telephony".into(), addr: phone.local_addr().unwrap(), key: [9; 32], rate: 16000, channels: 1, codec:3, bitrate:None });
+        h.mic_start(MicTarget { kind: 100, audio_type: "telephony".into(), addr: phone.local_addr().unwrap(), key: [9; 32], rate: 16000, channels: 1, codec:3, bitrate:None, samples_per_packet:320 });
         let epoch = h.mic_state()["epoch"].as_u64().unwrap();
         let pcm: Vec<u8> = (0..320u16).flat_map(|i| i.to_le_bytes()).collect();
         h.mic_input(8, epoch, &pcm[..300]);
@@ -1342,7 +1350,7 @@ mod tests {
         let (h, _) = Hub::new("synthetic-token-for-tests-only".into(), "https://example.invalid".into());
         let phone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         phone.set_nonblocking(true).unwrap();
-        let target = || MicTarget {kind:100,audio_type:"speechRecognition".into(),addr:phone.local_addr().unwrap(),key:[7;32],rate:48000,channels:1,codec:2,bitrate:Some(64000)};
+        let target = || MicTarget {kind:100,audio_type:"speechRecognition".into(),addr:phone.local_addr().unwrap(),key:[7;32],rate:48000,channels:1,codec:2,bitrate:Some(64000),samples_per_packet:960};
         h.mic_start(target());
         let old_epoch = h.mic_state()["epoch"].as_u64().unwrap();
         // RFC 6716: CELT 20 ms mono, one raw frame (the framing layer does not decode it).

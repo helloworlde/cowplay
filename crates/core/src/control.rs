@@ -44,6 +44,7 @@ impl Control {
             info,
         })
     }
+    pub fn authenticated(&self) -> bool { self.verified && self.accessory_proof_sent }
     pub fn handle(
         &mut self,
         request: Message,

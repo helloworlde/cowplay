@@ -13,7 +13,7 @@
 .cw-intro:empty { display: none; }
 .cw-section { margin-bottom: 1.75em; }
 .cw .cw-section > h3 { display: flex; justify-content: space-between; align-items: baseline; gap: .75em; flex-wrap: wrap; }
-.cw-aside { font-weight: normal; opacity: .7; font-size: .75em; }
+.cw-aside { color: inherit; font-weight: normal; font-size: .75em; }
 .cw-row { display: grid; grid-template-columns: minmax(9em,14em) minmax(0,1fr); align-items: baseline; gap: 1em; padding: .55em 0; }
 .cw-key { min-width: 0; }
 .cw-value { text-align: start; overflow-wrap: anywhere; }

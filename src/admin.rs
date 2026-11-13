@@ -50,6 +50,8 @@ fn log_storage_check(enabled: bool, storage: &Value) -> (&'static str, String) {
 // ---------- shared state ----------
 
 pub struct Admin {
+    pub(crate) preferences_gate: Mutex<()>,
+    pub(super) display_gate: Mutex<()>,
     pub(crate) management_enabled: std::sync::atomic::AtomicBool,
     #[cfg(feature = "tesla")]
     pub(crate) tesla: Arc<crate::tesla_ble::management::Manager>,
@@ -140,6 +142,8 @@ impl Admin {
         let uci_path = policy_store.path().to_owned();
         let public_tls = crate::certificates::public_chain(Path::new(&tls_certificate)).ok();
         let admin = Arc::new(Self {
+            preferences_gate: Mutex::new(()),
+            display_gate: Mutex::new(()),
             management_enabled: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "tesla")]
             tesla: crate::tesla_ble::management::Manager::new(&state_dir, hub.vehicle.clone()),
@@ -176,7 +180,7 @@ impl Admin {
             automatic: Arc::new(standby::Standby::default()),
         });
         admin.reload()?;
-        admin.apply_display(false);
+        admin.apply_display(false)?;
         Ok(admin)
     }
     /// Re-read `/etc/config/cowplay` (first start: migrate the legacy JSON settings) and apply it.
@@ -268,13 +272,20 @@ impl Admin {
         Ok(())
     }
     /// End the live CarPlay session and invite the same phone again over Bluetooth.
-    pub fn reinvite(&self, reason: &str) {
-        if self.stopped.load(std::sync::atomic::Ordering::Acquire) { return; }
-        let selection=self.hub.phones.snapshot();
-        if selection.admission && self.reinviting.compare_exchange(false,true,std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire).is_ok() {
-            if !self.hub.end_session() { self.reinviting.store(false,std::sync::atomic::Ordering::Release); return; }
-            self.reinvite_task(reason, selection.epoch);
+    pub fn reinvite(&self, reason: &str) { let _ = self.try_reinvite(reason); }
+    pub(super) fn try_reinvite(&self, reason: &str) -> Result<(), String> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) { return Ok(()); }
+        let selection = self.hub.phones.snapshot();
+        if !selection.admission { return Err("手机正在切换，请稍后重新保存设置".into()); }
+        if self.reinviting.compare_exchange(false,true,std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire).is_err() {
+            return Err("CarPlay 正在重新连接，请连接完成后重试".into());
         }
+        if !self.hub.end_session() {
+            self.reinviting.store(false,std::sync::atomic::Ordering::Release);
+            return Err("重协商请求未提交，连接通道忙；请重试".into());
+        }
+        self.reinvite_task(reason, selection.epoch);
+        Ok(())
     }
     fn reinvite_task(&self, reason: &str, epoch: u64) {
         diag().event_detail("info", "carplay", "重新连接 iPhone", reason.to_owned());
@@ -492,11 +503,11 @@ mod tests {
         let original = a.hub.display_spec().unwrap();
         a.hub.phone_active.store(true,Ordering::Release);
         let resized = f50_server::DisplaySpec {width:1280,height:800,..original};
-        a.commit_display(resized,false);
+        a.commit_display(resized,false).unwrap();
         assert_eq!(a.hub.display_spec(),Some(original),"resize must not rewrite an active phone's declaration");
         assert!(commands.try_recv().is_err(),"passive geometry must not end CarPlay");
         a.hub.phone_active.store(false,Ordering::Release);
-        a.commit_display(resized,false);
+        a.commit_display(resized,false).unwrap();
         assert_eq!(a.hub.display_spec(),Some(resized),"next idle session uses the new window");
         assert!(commands.try_recv().is_err());
     }
@@ -519,10 +530,10 @@ mod tests {
         arm_auto_fps(&a, &viewer);
         let capped = a.display_for(&a.policy(), Some(&viewer)).unwrap(); assert_eq!(capped.fps, 30);
         assert_eq!((capped.width,capped.height),(original.width,original.height));
-        a.commit_display(capped, false);
+        a.commit_display(capped, false).unwrap();
         assert_eq!(a.hub.display_spec(), Some(capped)); assert_eq!(a.auto_fps_limit(), Some(30));
         assert!(matches!(commands.try_recv().unwrap(), f50_server::Control::EndSession));
-        a.commit_display(capped, false); assert!(commands.try_recv().is_err());
+        a.commit_display(capped, false).unwrap(); assert!(commands.try_recv().is_err());
         // The planned transport reconnect keeps the selection epoch and 30 fps decision.
         assert_eq!(a.display_for(&a.policy(), Some(&viewer)).unwrap().fps, 30);
         assert!(a.display_for(&a.policy(), None).is_none());
@@ -582,10 +593,10 @@ mod tests {
             a.hub.phone_active.store(true,Ordering::Release);
             let requested = if explicit { f50_server::DisplaySpec {width:1280,height:800,..original} }
                 else { f50_server::DisplaySpec {fps:30,microphone:true,..original} };
-            a.commit_display(requested,explicit);
+            a.commit_display(requested,explicit).unwrap();
             assert_eq!(a.hub.display_spec(),Some(requested));
             assert!(matches!(commands.try_recv().unwrap(),f50_server::Control::EndSession));
-            a.commit_display(requested,explicit);
+            a.commit_display(requested,explicit).unwrap();
             assert!(commands.try_recv().is_err());
             a.hub.pause_phone().unwrap();
         }

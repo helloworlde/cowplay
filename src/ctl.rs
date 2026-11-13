@@ -117,7 +117,7 @@ pub async fn dispatch(a: &Arc<Admin>, method: &str, args: &Value) -> Result<Valu
         "reload" => {
             let before = a.policy();
             let after = a.reload()?;
-            a.apply_display(true);
+            a.apply_display(true)?;
             let wifi_changed = a.openwrt && a.wifi.as_ref().is_some_and(|(ssid, channel)| {
                 crate::uci::Package::read(Path::new("/etc/config/wireless")).ok()
                     .and_then(|p| crate::service::uci_hotspot(&p, &after.wifi_iface, ssid).ok().flatten())

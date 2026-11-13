@@ -9,6 +9,15 @@ use std::{
 };
 
 pub type Result<T> = crate::RuntimeResult<T>;
+/// Hardware/process readiness can recover; ownership, missing files and storage
+/// validation remain ordinary permanent errors and are never retried by this type.
+#[derive(Debug)]
+pub(crate) struct Transient(String);
+impl std::fmt::Display for Transient {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str(&self.0)}
+}
+impl std::error::Error for Transient {}
+pub(crate) fn transient(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> { Box::new(Transient(message.into())) }
 pub const RUNTIME: &str = "/usr/lib/cowplay/bluez";
 pub const RUN: &str = "/var/run/cowplay";
 pub const BUS: &str = "unix:path=/var/run/cowplay/system_bus_socket";
@@ -74,13 +83,13 @@ fn run(mut command: Command, seconds: u64, stop: &Stop) -> Result<()> {
             return if status.success() {
                 Ok(())
             } else {
-                Err(format!("{} exited: {status}", operation.to_string_lossy()).into())
+                Err(transient(format!("{} exited: {status}", operation.to_string_lossy())))
             };
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("{} timed out", operation.to_string_lossy()).into());
+            return Err(transient(format!("{} timed out", operation.to_string_lossy())));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -126,6 +135,7 @@ impl Board {
             return Err("F50 backend requires aarch64 OpenWrt".into());
         }
         for file in [
+            "lib/ld-musl-aarch64.so.1",
             "usr/bin/dbus-daemon",
             "usr/bin/btattach",
             "usr/bin/bluetoothd",
@@ -189,9 +199,10 @@ impl Board {
             pause(Duration::from_millis(50), &board.stop)?;
         }
         if !Path::new("/dev/ttyBT0").exists() {
-            return Err("vendor Bluetooth tty did not appear".into());
+            return Err(transient("vendor Bluetooth tty did not appear"));
         }
         let radio_list = radios()?;
+        if radio_list.is_empty() { return Err(transient("vendor Bluetooth rfkill did not appear")); }
         if radio_list.len() != 1 {
             return Err("expected one vendor Bluetooth rfkill".into());
         }
@@ -274,7 +285,7 @@ impl Board {
             pause(Duration::ZERO, &self.stop)?;
             self.check()?;
             if Instant::now() >= deadline {
-                return Err("Bluetooth start timed out".into());
+                return Err(transient("Bluetooth start timed out"));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -284,7 +295,7 @@ impl Board {
     pub fn check(&mut self) -> Result<()> {
         for child in &mut self.children {
             if let Some(status) = child.try_wait()? {
-                return Err(format!("Bluetooth child exited: {status}").into());
+                return Err(transient(format!("Bluetooth child exited: {status}")));
             }
         }
         Ok(())
@@ -376,6 +387,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         (board, path)
+    }
+    #[test]
+    fn operational_failures_are_typed_without_retrying_missing_programs() {
+        let (_stop,stop)=tokio::sync::watch::channel(false);
+        let mut fail=Command::new("/bin/sh");fail.args(["-c","exit 7"]);
+        assert!(run(fail,1,&stop).unwrap_err().downcast_ref::<Transient>().is_some());
+        assert!(run(Command::new("/nonexistent-cowplay-synthetic-program"),1,&stop).unwrap_err().downcast_ref::<Transient>().is_none());
+        let mut board=Board{children:vec![],storage:None,lock:None,stop};
+        assert!(board.wait_for(||false,0).unwrap_err().downcast_ref::<Transient>().is_some());
     }
     #[test]
     fn child_cleanup_keeps_dependencies_until_their_users_exit() {
