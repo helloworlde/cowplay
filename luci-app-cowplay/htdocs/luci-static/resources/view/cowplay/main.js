@@ -3,7 +3,6 @@
 'require form';
 'require uci';
 'require ui';
-'require poll';
 'require cowplay.rpc as cp';
 'require cowplay.network as network';
 'require cowplay.updater as updater';
@@ -74,7 +73,7 @@ function measurements(checks, stats) {
 return view.extend({
     load: function() {
         var route = location.hash.slice(1); if (route === 'diag') route = 'checks';
-        this.maps = []; this.pendingActions = new Map(); this.actionEpoch = 0; this.formEpoch = 0; this.page = tabs.some(function(t) { return t[0] === route; }) ? route : 'overview'; this.diagTab = diagnosticTabs.some(function(t) { return t[0] === route; }) ? route : 'checks'; if (diagnosticTabs.some(function(t) { return t[0] === route; })) this.page = 'diag'; this.sampling = true; this.lastSample = null; this.diagEpoch = 0; this.logLevel = ''; this.logModule = ''; this.timelineScope = 'current'; this.disableDdnsPending = false; this.editState = 'clean';
+        this.maps = []; this.pendingActions = new Map(); this.actionEpoch = 0; this.formEpoch = 0; this.page = tabs.some(function(t) { return t[0] === route; }) ? route : 'overview'; this.diagTab = diagnosticTabs.some(function(t) { return t[0] === route; }) ? route : 'checks'; if (diagnosticTabs.some(function(t) { return t[0] === route; })) this.page = 'diag'; this.diagEpoch = 0; this.logLevel = ''; this.logModule = ''; this.timelineScope = 'current'; this.disableDdnsPending = false; this.editState = 'clean';
         return Promise.all([uci.load('cowplay'), cp.call('config_export').catch(function(e) { return {error: e.message}; }), cp.call('status').catch(function(e) { return {error: e.message}; }), cp.call('phones').catch(function(e) { return {error: e.message}; })]);
     },
     actionUI: function() { return JSON.stringify([this.actionEpoch, location.hash, this.page, this.diagTab]); },
@@ -243,19 +242,18 @@ return view.extend({
     },
     select: function(route) {
         if (this.importRunning) return;
-        if (this.page === 'diag' && this.diagTab === 'checks' && route !== 'checks') this.stopSampling();
         this.actionEpoch++; this.diagEpoch++; this.diagPending = null; confirmation.cancel();
         if (this.hideManagementToken) this.hideManagementToken();
         var diagnostic = diagnosticTabs.some(function(t) { return t[0] === route; }), page = diagnostic ? 'diag' : route;
         if (diagnostic) this.diagTab = route;
         this.page = page; history.replaceState(null, '', '#' + route);
-        if (diagnostic) { this.diagBody.replaceChildren(note('正在读取此视图…')); this.loadDiag(); }
+        if (diagnostic) this.diagBody.replaceChildren(note('正在读取此视图…'));
         this.root.querySelectorAll('[data-page]').forEach(function(p) { p.hidden = p.dataset.page !== page; });
         this.root.querySelectorAll('[role=tab][data-target]').forEach(function(b) { var on = b.dataset.target === route; b.setAttribute('aria-selected', String(on)); b.parentElement.className = on ? 'cbi-tab' : 'cbi-tab-disabled'; });
         this.intro.textContent = diagnostic ? '' : subtitles[page];
         this.updateFooter();
         if (page === 'network') this.networkInfoLoaded = false;
-        return this.refresh();
+        return this.refresh().then(function() { if (page === 'system') return updater.refresh(); });
     },
     refresh: function() {
         var self = this, route = this.page + ':' + this.diagTab, epoch = this.actionEpoch;
@@ -297,7 +295,7 @@ return view.extend({
                 panel('iPhone', d.phone ? d.phone.name : d.error ? '未知' : '尚未连接', status(observed(hub.phone, '会话已建立', '会话未建立'), hub.phone ? 'ok' : 'idle'), [
                     row('蓝牙 / iAP2', linkState(link, 'bluetooth')), row('Wi-Fi', linkState(link, 'wifi')),
                     row('CarPlay', linkState(link, 'carplay')), row('媒体输入', observed(hub.video, '已收到视频', '未收到视频'))])
-            ]), '每 2 秒刷新'),
+            ])),
             // Return paths to the projection surfaces; LuCI otherwise has no way back to them.
             net.origin ? section('快捷入口', E('div', {class: 'cw-actions'}, [
                 E('a', {class: 'btn cbi-button cbi-button-neutral', href: net.origin + '/phone', target: '_blank', rel: 'noopener'}, '打开手机控制台 ↗'),
@@ -329,9 +327,8 @@ return view.extend({
         this.runtime.replaceChildren(card([row('状态', d.error ? '状态未知' : '运行中 · PID ' + d.pid + ' · ' + Math.floor((d.uptime_s || 0) / 60) + ' 分钟'), row('开机自动启动', typeof enabled === 'boolean' ? E('div', {class: 'cw-actions'}, [status(enabled ? '已开启' : '已关闭', enabled ? 'ok' : 'idle'), this.action(enabled ? '关闭开机自启' : '开启开机自启', 'service', [enabled ? 'disable' : 'enable'])]) : E('a', {href: L.url('admin/system/startup')}, '状态未知；打开系统 › 启动项 ↗')), row('进程守护', (this.procData.process || {}).launcher || '未测得'), row('操作', E('div', {class: 'cw-actions'}, [this.action('启动服务', 'service', ['start'], false, null, function() { return !!d.error; }), this.action('重启服务', 'service', ['restart'], true), this.action('停止服务', 'service', ['stop'], true)]))]));
         var sys = this.procData.system || {};
         this.about.replaceChildren(card([row('当前版本', d.version || '—'), row('构建', d.build || '—'), row('架构', sys.arch || '—'), row('系统', [sys.openwrt, sys.kernel].filter(Boolean).join(' · ') || '—'), row('蓝牙运行时', sys.bluez || '—'), row('许可证', 'GPL-3.0-only')]));
-        if (this.lastSample && JSON.stringify(this.lastSample.context) !== JSON.stringify(d.context)) this.lastSample = null;
         if (this.mfiStatus) this.mfiStatus.textContent = (d.identity || {}).pending_restart ? '新身份已保存，等待手动重启 CowPlay；当前会话继续使用原身份。' : d.error ? '无法读取当前身份状态' : '当前服务已加载配件身份；文件内容不回显。';
-        if (d.error) { ++this.diagEpoch; this.diagBody.replaceChildren(note('当前无法读取服务诊断。服务恢复后会自动刷新；已保存的手机与屏幕记录不会因此删除。')); }
+        if (d.error) { ++this.diagEpoch; this.diagBody.replaceChildren(note('当前无法读取服务诊断。服务恢复后请点击“刷新状态”；已保存的手机与屏幕记录不会因此删除。')); }
         else if (this.page === 'diag') this.loadDiag();
         this.updateCert(); this.updateFooter(); this.syncActions();
     },
@@ -347,30 +344,28 @@ return view.extend({
         var pre = E('pre', {class: 'cw-pre cw-raw', 'data-scroll': id, tabindex: '0'}, text);
         return E('div', {}, [E('div', {class: 'cw-actions'}, E('button', {type: 'button', class: 'btn cbi-button cbi-button-neutral', click: function() { pre.scrollTop = pre.scrollHeight; }}, '滚动到底部')), pre]);
     },
-    stopSampling: function() {
-        this.sampling = false;
+    invalidateDiag: function() {
         this.diagEpoch++;
         this.diagPending = null;
     },
     loadDiag: function() {
-        var self = this, tab = this.diagTab, key = JSON.stringify([tab, this.sampling, this.logLevel, this.logModule, this.timelineScope, this.data.context]);
+        var self = this, tab = this.diagTab, key = JSON.stringify([tab, this.logLevel, this.logModule, this.timelineScope, this.data.context]);
         if (document.hidden) return Promise.resolve();
         if (this.diagPending && this.diagPending.key === key) return this.diagPending.promise;
         var epoch = ++this.diagEpoch;
         if (this.data.error || this.page !== 'diag') return Promise.resolve();
         this.root.querySelectorAll('[data-diag]').forEach(function(b) { var on = b.dataset.diag === tab; b.setAttribute('aria-selected', String(on)); b.parentElement.className = on ? 'cbi-tab' : 'cbi-tab-disabled'; });
-        var request = tab === 'checks' && !this.sampling ? Promise.resolve(this.lastSample || {diag: {checks: []}, stats: {}, context: this.data.context}) : tab === 'logs' ? cp.call('logs', this.logLevel, 150, this.logModule) : tab === 'timeline' ? cp.call('timeline', this.timelineScope) : cp.call(tab === 'info' || tab === 'proc' ? 'proc' : 'diag');
+        var request = tab === 'logs' ? cp.call('logs', this.logLevel, 150, this.logModule) : tab === 'timeline' ? cp.call('timeline', this.timelineScope) : cp.call(tab === 'info' || tab === 'proc' ? 'proc' : 'diag');
         var pending = request.then(function(r) {
             if (epoch !== self.diagEpoch || self.data.error || self.page !== 'diag' || tab !== self.diagTab) return;
             var content = [], st = self.data.stats || {}, car = screenReport(st), f = st.f50 || {}, phone = st.phone || {}, viewer = self.data.viewer || {}, win = viewer.window || {}, spec = self.data.spec;
             if (tab === 'checks') {
-                var d = r.diag; self.lastSample = r;
+                var d = r.diag;
                 if (!d) { self.diagBody.replaceChildren(note('暂时无法读取诊断。')); return; }
                 var stats = r.stats || {}, actual = screenReport(stats), server = stats.server || {}, device = stats.f50 || {}, requested = self.data.spec;
-                var samplingButton = E('button', {type: 'button', class: 'btn cbi-button cbi-button-neutral', click: function() { self.sampling = !self.sampling; this.textContent = self.sampling ? '停止采样' : '开始采样'; self.loadDiag(); }}, self.sampling ? '停止采样' : '开始采样');
-                content = [section('实时数据', [E('div', {class: 'cw-actions'}, samplingButton),
-                    note(stats.ts_ms ? (self.sampling ? '采样中 · ' : '已读快照，未持续采样 · ') + '最后读取 ' + new Date(stats.ts_ms).toLocaleString() : self.sampling ? '正在读取当前快照。' : '采样已停止，点击“开始采样”读取当前数据。'),
-                    stats.ts_ms ? measurements(d.checks || [], stats) : note('尚未开始采样'),
+                content = [section('实时数据', [
+                    note(stats.ts_ms ? '手动刷新 · 最后读取 ' + new Date(stats.ts_ms).toLocaleString() : '尚未读取当前快照，请点击“刷新状态”。'),
+                    stats.ts_ms ? measurements(d.checks || [], stats) : note('尚未取得当前快照'),
                     stats.ts_ms ? card([
                         row('实际解码尺寸', actual.width && actual.height ? actual.width + '×' + actual.height : '当前查看通道尚无有效画面'),
                         row('请求尺寸', requested ? requested.width + '×' + requested.height : '尚未声明'),
@@ -379,7 +374,7 @@ return view.extend({
                         row('可用内存', val(device.mem_free_mb, ' MB')),
                         row('设备 / 屏幕采样年龄', val(device.sample_age_ms, ' ms') + ' / ' + val(stats.car_sample_age_ms, ' ms'))
                     ]) : null].filter(Boolean)),
-                    note('未采集的数据以“—”显示。离开此页后停止采样；运行记录可在“日志”页查看和下载。')];
+                    note('未采集的数据以“—”显示。点击“刷新状态”读取最新数据；运行记录可在“日志”页查看和下载。')];
             } else if (tab === 'info') {
                 self.procData = r;
                 var sys = r.system || {};
@@ -419,7 +414,7 @@ return view.extend({
                 content = [section('进程', card([row('cowplay', proc.pid ? 'PID ' + proc.pid + ' · ' + val(proc.threads) + ' 线程 · RSS ' + val(proc.rss_kb, ' KB') + ' · CPU ' + val(proc.cpu_percent, '%') : '—'), row('程序', proc.binary || '—'), row('启动方式', proc.launcher || '—')])), section('端口与用途', card([table(['用途','地址 / 端口','传输协议','活动状态'], (proc.ports || []).map(function(p) { return [p.use,E('code',{},p.port),p.transport || '未上报',p.activity || '未采集']; })),note(proc.ports_note || '固定端点来自配置与服务声明；动态媒体端口未逐个采集，不是完整 socket 扫描。')])), section('当前 CowPlay 配置', card(E('pre', {class: 'cw-pre', 'data-scroll': 'config', tabindex: '0'}, r.config || '暂无配置')))];
             }
             self.replaceDiag(content);
-        }).catch(function(e) { if (epoch === self.diagEpoch && !self.data.error && self.page === 'diag' && tab === self.diagTab) self.diagBody.replaceChildren(note('暂时无法读取此视图：' + e.message), E('button', {type: 'button', class: 'btn cbi-button cbi-button-neutral', click: function() { if (tab === 'checks' && self.sampling) self.sampling = false; self.loadDiag(); }}, tab === 'checks' && self.sampling ? '停止采样' : '重试')); }).finally(function() { if (self.diagPending && self.diagPending.promise === pending) self.diagPending = null; });
+        }).catch(function(e) { if (epoch === self.diagEpoch && !self.data.error && self.page === 'diag' && tab === self.diagTab) self.diagBody.replaceChildren(note('暂时无法读取此视图：' + e.message), E('button', {type: 'button', class: 'btn cbi-button cbi-button-neutral', click: function() { self.loadDiag(); }}, '重试')); }).finally(function() { if (self.diagPending && self.diagPending.promise === pending) self.diagPending = null; });
         this.diagPending = {key: key, promise: pending};
         return pending;
     },
@@ -602,16 +597,21 @@ return view.extend({
                 diag: self.diagBody,
                 system: E('div', {}, [section('服务', self.runtime), forms[3], section('备份与恢复', card([row('CowPlay 配置（不含配件身份）', self.action('下载备份', 'config_export', [], false, function(r) { cp.download('cowplay.uci', r.text); })), row('导入配置', backupInput), importNotice, row('操作', E('div', {class: 'cw-actions'}, [restore])), note('恢复操作会替换 CowPlay 配置并刷新页面，未保存的编辑将丢弃；不修改配对和配件身份。')])), section('GitHub 安装与升级', updater.render(function() { return self.page === 'system'; }, function(busy) { self.updateBusy = busy; if (self.root) self.syncActions(); self.updateFooter(); }, function() { return !self.importRunning && !self.applyPending && ['dirty', 'saved', 'applying', 'reload_failed'].indexOf(self.editState) < 0; }, function() { return self.data && !self.data.error && self.data.build; })), section('关于', self.about)])
             };
-            self.root.append.apply(self.root, shell.styles(self.data).concat([shell.header(self.version, self.pill), shell.navigation(self.page === 'diag' ? self.diagTab : self.page, function(route) { self.select(route); }), self.intro, self.error]));
+            var refreshButton = E('button', {id: 'cowplay-refresh', type: 'button', class: 'btn cbi-button cbi-button-neutral cw-btn', click: async function() {
+                if (this.disabled) return;
+                this.disabled = true;
+                try { self.networkInfoLoaded = false; self.procLoaded = false; await self.refresh(); if (self.page === 'system') await updater.refresh(); }
+                finally { this.disabled = false; }
+            }}, '刷新状态');
+            self.root.append.apply(self.root, shell.styles(self.data).concat([shell.header(self.version, E('div', {class: 'cw-actions'}, [self.pill, refreshButton])), shell.navigation(self.page === 'diag' ? self.diagTab : self.page, function(route) { self.select(route); }), self.intro, self.error]));
             Object.keys(panes).forEach(function(page) { self.root.append(E('div', {'data-page': page, role: 'tabpanel'}, panes[page])); });
             self.update(); self.select(self.page === 'diag' ? self.diagTab : self.page);
             var markDirty = function(ev) { if (ev.target.closest('.cbi-map') && !ev.target.closest('.cw-pem-editor')) { self.formEpoch++; confirmation.cancel(); self.setEditState('dirty'); } };
             self.root.addEventListener('input', markDirty);
             self.root.addEventListener('change', markDirty);
             uci.changes().then(function(changes) { if (Object.keys(changes).length && self.editState === 'clean') self.setEditState('saved'); });
-            poll.add(function() { if (!document.hidden) return self.refresh(); }, 2);
-            document.addEventListener('visibilitychange', function() { if (document.hidden) self.stopSampling(); else if (self.page === 'diag' && self.diagTab === 'checks') self.loadDiag(); });
-            window.addEventListener('pagehide', function() { self.stopSampling(); });
+            document.addEventListener('visibilitychange', function() { if (document.hidden) self.invalidateDiag(); });
+            window.addEventListener('pagehide', function() { self.invalidateDiag(); });
             setTimeout(function() { network.inspect(self, Number(self.portOption.formvalue('main'))); network.resume(self).catch(cp.failure); }, 0);
             return self.root;
         });

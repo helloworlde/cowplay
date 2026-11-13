@@ -1,6 +1,5 @@
 'use strict';
 'require view';
-'require poll';
 'require cowplay.rpc as cp';
 'require cowplay.confirmation as confirmation';
 'require cowplay.shell as shell';
@@ -34,7 +33,7 @@ return view.extend({
     context: function() { var s=this.data||{};return JSON.stringify([s.vin||s.vin_masked,s.public_key_fingerprint,s.enabled,(s.climate||{}).authorized,(s.ultra||{}).session,((s.ultra||{}).climate_control||{}).context,((s.ultra||{}).climate_control||{}).allowed]); },
     busy: function() { return this.data.pairing==='pairing'||['pairing','querying','command_pending'].indexOf((this.data.climate||{}).phase)>=0; },
     climateFresh: function() { var climate=this.data.climate||{},data=climate.state;return !!climate.fresh&&climate.received_ms!=null&&data&&data.sampled_ms!=null&&Math.max(Date.now()-climate.received_ms,Date.now()-data.sampled_ms)<=30000&&data.sampled_ms<=Date.now()+5000; },
-    dispose: function() { this.disposed=true;this.epoch++;poll.remove(this.pollTesla);confirmation.cancel('tesla'); },
+    dispose: function() { this.disposed=true;this.epoch++;confirmation.cancel('tesla'); },
     sync: function() {
         var self=this;
         this.buttons.forEach(function(v) { v.button.disabled=self.pending||self.disposed||!L.hasViewPermission()||!v.available(); });
@@ -132,7 +131,7 @@ return view.extend({
             step(4,'空调控制（可选）',[this.climateStatus,this.climateValues,this.climateAge,E('div',{class:'cw-actions'},[query,upgrade]),note('升级授权需在车内确认，车辆授予的权限范围大于空调；页面只发送空调开关与双区温度，每条命令只发一次。'),E('div',{class:'cw-actions'},[on,off]),this.climateRange,field('驾驶位目标温度（°C）',this.driver),field('副驾目标温度（°C）',this.passenger),E('div',{class:'cw-actions'},[temperature])]),
             step(5,'CarPlay 原生空调（实验）',[this.ultra,E('div',{class:'cw-actions'},[nativeGrant,nativeRevoke]),note('需先完成第 4 步并读取空调状态，再允许当前 CarPlay 会话控制。换手机、重连或停服后需重新允许；真实车辆效果需现场验收。')]),
             E('details',{class:'cw-tesla-details'},[E('summary',{},'技术详情'),row('只读身份密钥',this.key),row('只读公钥指纹',this.fingerprint),row('只读车辆授权',this.permission),row('独立控制身份',this.driverKey),row('控制公钥指纹',this.driverFingerprint)])].filter(Boolean)));
-        this.update();var mounted=false;this.pollTesla=function(){if(self.root.isConnected)mounted=true;else if(mounted){self.dispose();return;}else return;return self.refresh();};poll.add(this.pollTesla,2);window.addEventListener('pagehide',function(){self.dispose();},{once:true});return this.root;
+        this.update();window.addEventListener('pagehide',function(){self.dispose();},{once:true});return this.root;
     },
     handleSaveApply:null,handleSave:null,handleReset:null
 });

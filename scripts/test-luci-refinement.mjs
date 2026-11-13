@@ -54,9 +54,8 @@ try {
   await b.wait(()=>b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');return !v.uploadCert&&!v.uploadKey;})()"),'uploaded secrets cleared');
   checks.push('4 / 5: certificate file selection submits both PEM values and DNS-01 is explained');
   await click('实时数据');
-  await click('停止采样');
-  await b.wait(()=>b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('未持续采样')"),'sampling explicitly paused');
-  await click('开始采样');
+  await b.wait(()=>b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('手动刷新')"),'manual snapshot is labelled');
+  await click('刷新状态');
   await b.wait(()=>b.evaluate("document.querySelectorAll('.cw-sample').length===11"),'all measurements');
   assert.ok(await b.evaluate("[...document.querySelectorAll('.cw-reading')].some(e=>e.textContent.includes('12 ms'))"));
   assert.equal(await b.evaluate("/开始检查|下载诊断包/.test(document.querySelector('[data-page=diag]').textContent)"),false);
@@ -68,7 +67,7 @@ try {
   await b.wait(()=>b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('热点关联')"),'phone association information');
   assert.ok(await b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('未知，未识别到当前手机的关联记录')"));
   assert.equal(await b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('信号 / 速率 / 重传')"),false,'device details do not substitute unmeasured wireless metrics');
-  await click('实时数据');await click('开始采样');
+  await click('实时数据');await click('刷新状态');
   await b.wait(()=>b.evaluate("!!document.querySelector('.cw-measurements')&&!Array.from(document.querySelectorAll('.cw-measurements h4')).some(e=>['F50 ⟷ iPhone','接收端 ⟷ iPhone'].includes(e.textContent))"),'unavailable phone wireless measurements remain omitted');
   await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({wifiStatus:null})});
   await click('时间线');
@@ -94,7 +93,7 @@ try {
   await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');v.certSection.scrollIntoView({block:'start'});})()");
   shots.push(await b.shot('refinement-certificates-1440'));
   await b.viewport(390,844);shots.push(await b.shot('refinement-certificates-390'));await b.viewport(1440,1100);
-  await click('实时数据');await click('开始采样');
+  await click('实时数据');await click('刷新状态');
   await b.wait(()=>b.evaluate("document.querySelectorAll('.cw-sample').length===11"),'final measurements');
   await b.evaluate("document.querySelector('.cw-measurements').scrollIntoView({block:'start'})");
   shots.push(await b.shot('refinement-measurements-1440'));

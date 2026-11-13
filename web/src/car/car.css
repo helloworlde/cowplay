@@ -31,20 +31,20 @@ body[data-view="connect"] #v-connect, body[data-view="session"] #v-session, body
 .capsule { height: max(48px, calc(52px * var(--k))); padding: 0 calc(22px * var(--k)); border-radius: 999px; background: var(--group); display: flex; align-items: center; font-size: max(12px, calc(17px * var(--k))); font-weight: 500; }
 .c-main { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: safe center; gap: calc(40px * var(--k)); padding: calc(12px * var(--k)) 24px; overflow-y: auto; }
 body.compact .c-main { gap: calc(16px * var(--k)); }
-.pipe { width: min(calc(780px * var(--k)), calc(100vw - 48px)); display: flex; align-items: flex-start; }
+.pipe { --ring: max(52px, calc(72px * var(--k))); width: min(calc(780px * var(--k)), calc(100vw - 48px)); display: flex; align-items: flex-start; flex-shrink: 0; }
 body.compact .pipe:not(.keep) { display: none; }
-.node { width: max(100px, calc(150px * var(--k))); flex-shrink: 0; display: flex; flex-direction: column; align-items: center; gap: calc(8px * var(--k)); text-align: center; }
-.ring { --ring: max(52px, calc(72px * var(--k))); position: relative; width: var(--ring); height: var(--ring); border-radius: 50%; background: var(--group); display: flex; align-items: center; justify-content: center; color: #FFFFFF; }
+.node { width: max(100px, calc(150px * var(--k))); min-width: 0; display: flex; flex-direction: column; align-items: center; gap: calc(8px * var(--k)); text-align: center; }
+.ring { position: relative; width: var(--ring); height: var(--ring); border-radius: 50%; background: var(--group); display: flex; align-items: center; justify-content: center; color: #FFFFFF; }
 .ring svg { width: calc(var(--ring) * 0.44); height: calc(var(--ring) * 0.44); }
 .node.idle .ring { color: #8E8E93; }
-.badge { position: absolute; right: 0; bottom: 0; width: calc(18px * var(--k)); height: calc(18px * var(--k)); border-radius: 50%; border: calc(3px * var(--k)) solid #000; box-sizing: content-box; background: var(--st); }
+.badge { position: absolute; right: calc(var(--ring) * -0.04); bottom: calc(var(--ring) * -0.04); width: calc(var(--ring) * 0.3); height: calc(var(--ring) * 0.3); border-radius: 50%; border: max(2px, calc(var(--ring) / 24)) solid #000; background: var(--st); }
 .node-label { font-size: max(12px, calc(15px * var(--k))); font-weight: 600; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.node-sub { font-size: var(--fs-footnote); color: var(--sec); white-space: nowrap; }
+.node-sub { font-size: var(--fs-footnote); color: var(--sec); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node.warn .node-sub { color: var(--orange); }
 .node.active .node-sub { color: var(--blue-text); }
 .st-ok { --st: var(--green); } .st-active { --st: var(--blue); } .st-warn { --st: var(--orange); } .st-idle { --st: var(--idle); }
-.plink { flex: 1; min-width: 24px; display: flex; flex-direction: column; align-items: center; gap: calc(8px * var(--k)); padding-top: calc(max(52px, calc(72px * var(--k))) / 2 - 18px * var(--k)); }
-.plink-metric { font-size: var(--fs-footnote); font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--st); }
+.plink { position: relative; flex: 1; min-width: 48px; height: var(--ring); display: flex; align-items: center; }
+.plink-metric { position: absolute; bottom: calc(50% + 8px * var(--k)); width: 100%; font-size: var(--fs-footnote); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; font-variant-numeric: tabular-nums; color: var(--st); }
 .plink.st-idle .plink-metric { color: var(--sec); }
 .plink-line { width: 100%; height: 0; border-top: 2px dashed var(--st); }
 .plink.st-idle .plink-line { border-top-color: var(--gray3); }
@@ -126,7 +126,7 @@ body.compact .pipe:not(.keep) { display: none; }
 .qr-sub { font-size: var(--fs-footnote); color: var(--sec); font-family: var(--mono); overflow-wrap: anywhere; }
 .c-foot { height: max(44px, calc(60px * var(--k))); flex-shrink: 0; padding: 0 max(20px, calc(40px * var(--k))); display: flex; align-items: center; justify-content: space-between; gap: 16px; font-size: var(--fs-footnote); color: var(--sec); }
 .c-foot span:last-child { white-space: nowrap; }
-.token-layer { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.7); display: flex; align-items: center; justify-content: center; z-index: 10; }
+.token-layer { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.7); display: flex; align-items: safe center; justify-content: center; padding: 16px; overflow-y: auto; z-index: 10; }
 .token-dialog { width: min(calc(460px * var(--k)), calc(100vw - 48px)); background: var(--group); border-radius: calc(28px * var(--k)); padding: calc(28px * var(--k)); display: flex; flex-direction: column; gap: calc(22px * var(--k)); }
 body.compact .token-dialog { gap: 12px; padding: 18px; }
 .token-head { display: flex; flex-direction: column; gap: 6px; text-align: center; }
@@ -363,6 +363,9 @@ body.compact .control-group > summary small {display:none;}
 
 /* Settings use a horizontal group strip before the sidebar can squeeze the content. */
 @media(max-width:680px){
+ .qrs{flex-direction:column}.qr-card{flex:none;width:100%}.qr-text{flex:1}
+ .choose.grid{grid-template-columns:minmax(0,1fr)}
+ .c-foot{height:auto;min-height:44px;flex-direction:column;align-items:flex-start;gap:6px;padding-block:10px}.c-foot span:last-child{white-space:normal}
  #v-settings{flex-direction:column}
  .s-side{width:100%;padding:12px;gap:8px;flex-shrink:0;box-sizing:border-box}
  .s-title{font-size:19px;padding:0 4px}.s-grow,.s-side .s-note{display:none}
@@ -403,8 +406,8 @@ a.s-tab{color:inherit;text-decoration:none}
 
 /* Compact car screens (height < 560): keep the connection flow and the settings list reachable. */
 body.compact .c-head { height: 56px; }
-.c-main.tight .pipe .node-sub, .c-main.tight .plink-metric { display: none; }
-.c-main.tight .ring { --ring: 44px; }
+.c-main.tight { gap: calc(12px * var(--k)); }
+.c-main.tight .pipe { --ring: 44px; }
 body.compact .s-side .s-note { display: none; }
 body.compact .s-back { height: 48px; border-radius: 12px; }
 body.compact .s-tab { min-height: 48px; }

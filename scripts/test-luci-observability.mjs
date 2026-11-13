@@ -6,48 +6,42 @@ import {startFixture} from './lib/ui-fixture.mjs';
 import {startLuciFixture} from './lib/luci-fixture.mjs';
 const api=await startFixture(), luci=await startLuciFixture(process.env.LUCI_RUNTIME_DIR,api.origin), b=await start();
 const checks=[],failures=[];
-const test=async(name,run)=>{try{await run();checks.push(name);}catch(e){failures.push({name,error:String(e),state:await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');return {sampling:v.sampling,pending:v.diagPending?.key,text:v.diagBody.textContent}})()")});}};
+const test=async(name,run)=>{try{await run();checks.push(name);}catch(e){failures.push({name,error:String(e),state:await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');return {pending:v.diagPending?.key,text:v.diagBody.textContent}})()")});}};
 const click=async text=>{await b.evaluate(`(()=>{const e=[...document.querySelectorAll('button,a')].find(e=>e.offsetParent!==null&&e.textContent.trim()===${JSON.stringify(text)});if(!e||e.disabled)throw Error('button unavailable: '+${JSON.stringify(text)});e.click();})()`);await b.wait(()=>b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');return !v.refreshPending&&!v.diagPending})()"),'selected view settled');};
 try {
  await api.fixture({mode:'session',auth:true});await b.viewport(1440,1000);await b.goto(luci.origin+'/luci#checks');
  await b.wait(()=>b.evaluate("!!document.querySelector('[data-diag]')"),'diagnostics');
  await test('one functional menu exposes every view and routes directly',async()=>{
   assert.equal(await b.evaluate("document.querySelectorAll('.cw [role=tablist]').length"),1);
-  assert.deepEqual(await b.evaluate("[...document.querySelectorAll('.cw-tabs [role=tab]')].map(e=>e.textContent)"),['概览','设备与访问','投屏策略','网络与证书','实时数据','设备信息','时间线','日志','进程与配置','系统']);
+  assert.deepEqual(await b.evaluate("[...document.querySelectorAll('.cw-tabs [role=tab]')].map(e=>e.textContent)"),['概览','设备与访问','投屏策略','网络与证书','实时数据','设备信息','时间线','日志','进程与配置','系统','Tesla 车辆']);
   await click('日志');await b.wait(()=>b.evaluate("location.hash==='#logs'&&!!document.querySelector('[data-scroll=logs]')"),'direct log route');
-  await click('实时数据');await click('开始采样');
+  await click('实时数据');await click('刷新状态');
  });
  if(process.env.COWPLAY_AURORA_CSS){
   const css=fs.readFileSync(process.env.COWPLAY_AURORA_CSS,'utf8');
   await b.evaluate(`(()=>{document.getElementById('luci-theme').remove();const s=document.createElement('style');s.textContent=${JSON.stringify(css)};document.head.append(s);})()`);
  }
- await test('sampling starts automatically and can be explicitly paused',async()=>{
-  assert.ok(await b.evaluate("[...document.querySelectorAll('button')].some(e=>e.offsetParent!==null&&e.textContent==='停止采样')"));await b.wait(()=>b.evaluate("document.querySelector('.cw-measurements')?.textContent.includes('12 ms')"),'sample result');
-  assert.ok(await b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('累计收到视频帧')"));
-  assert.ok(await b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('实际解码尺寸')"));
-  assert.ok(await b.evaluate("[...document.querySelectorAll('.cw-reading')].some(e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0&&e.textContent==='12 ms')"),'sample values are actually visible');
-  await b.shot('sampling-1440');
-  await click('停止采样');
-  const before=await fetch(luci.origin+'/__calls').then(r=>r.json());
-  await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');await v.refresh();if(v.diagPending)await v.diagPending.promise;})()");
-  const after=await fetch(luci.origin+'/__calls').then(r=>r.json());
-  assert.equal(after.filter(c=>c.method==='diag').length,before.filter(c=>c.method==='diag').length,'stopped sampling does not issue more diagnostic reads');
+ await test('manual snapshots remain visible and recover from an invalid reply',async()=>{
+  assert.ok(await b.evaluate("!!document.querySelector('#cowplay-refresh')"));
+  await b.wait(()=>b.evaluate("document.querySelector('.cw-measurements')?.textContent.includes('12 ms')"),'sample result');
+  assert.ok(await b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('累计收到视频帧')&&document.querySelector('[data-page=diag]').textContent.includes('实际解码尺寸')"));
+  assert.ok(await b.evaluate("[...document.querySelectorAll('.cw-reading')].some(e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0&&e.textContent==='12 ms')"),'readings are visible');
+  await b.shot('manual-snapshot-1440');
   await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({emptyReplies:{diag:true}})});
-  await click('开始采样');await b.wait(()=>b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('暂时无法读取此视图')"),'invalid sampling response is visible');
-  await click('停止采样');await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({emptyReplies:{}})});
-  await click('开始采样');await b.wait(()=>b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');return !v.diagPending&&v.sampling&&document.querySelector('[data-page=diag] .cw-reading')?.textContent==='12 ms'})()"),'sampling recovers after invalid response');
-  await click('停止采样');
+  await click('刷新状态');await b.wait(()=>b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('暂时无法读取此视图')"),'invalid reply is visible');
+  await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({emptyReplies:{}})});
+  await click('刷新状态');await b.wait(()=>b.evaluate("document.querySelector('[data-page=diag] .cw-reading')?.textContent==='12 ms'"),'manual refresh recovers');
  });
  await test('background viewer keeps actual RTT visible with its source limitation',async()=>{
   await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({backgroundViewer:true})});
-  await click('开始采样');await b.wait(()=>b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('投屏页在后台')"),'background source');
+  await click('刷新状态');await b.wait(()=>b.evaluate("document.querySelector('[data-page=diag]').textContent.includes('投屏页在后台')"),'background source');
   assert.equal(await b.evaluate("document.querySelector('[data-page=diag] .cw-reading').textContent"),'12 ms');
-  await click('停止采样');await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({backgroundViewer:false})});
+  await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({backgroundViewer:false})});
  });
  await test('real-time has no redundant check or export actions',async()=>{
   assert.equal(await b.evaluate("/开始检查|连接检查与导出|下载诊断包/.test(document.querySelector('[data-page=diag]').textContent)"),false);
  });
- await test('configuration scroll survives a real poll update',async()=>{
+ await test('configuration scroll survives a manual refresh',async()=>{
   await click('进程与配置');await b.wait(()=>b.evaluate("!!document.querySelector('[data-diag=proc][aria-selected=true]')"),'proc tab');
   await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main');if(v.diagPending)await v.diagPending.promise;const cp=await L.require('cowplay.rpc'),old=cp.call.bind(cp);cp.call=(m,...a)=>old(m,...a).then(r=>m==='proc'?{...r,config:Array.from({length:200},(_,i)=>' option synthetic_'+i+' test').join('\\n')}:r);await v.loadDiag();document.querySelector('[data-page=diag] pre').scrollTop=900;})()");
   assert.equal(await b.evaluate("document.querySelector('[data-page=diag] pre').scrollTop"),900,'reproduction starts with a scrolled long config');
