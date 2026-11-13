@@ -105,10 +105,15 @@ where F: FnMut(tokio::sync::watch::Receiver<bool>) -> Fut, Fut: std::future::Fut
     }
 }
 #[derive(Clone, Default)]
-struct RecoveryIntent { stopped: bool, blocked_phone: Option<String> }
+struct RecoveryIntent {
+    stopped: bool,
+    blocked_phone: Option<String>,
+    #[cfg(feature = "tesla")]
+    tesla: crate::tesla_ble::management::RecoveryIntent,
+}
 impl RecoveryIntent {
     fn capture(stopped: bool, hub: &Hub) -> Self {
-        Self { stopped, blocked_phone: (!hub.phones.automatic_retry_allowed()).then(||hub.phones.snapshot().device).flatten() }
+        Self { stopped, blocked_phone: (!hub.phones.automatic_retry_allowed()).then(||hub.phones.snapshot().device).flatten(), ..Self::default() }
     }
     fn restore(&self, stopped: &std::sync::atomic::AtomicBool, hub: &Hub) -> crate::RuntimeResult<()> {
         if self.stopped {
@@ -210,7 +215,10 @@ async fn serve_once(
         display,
         openwrt,
     )?;
-    intent.lock().unwrap().clone().restore(&admin.stopped,&hub)?;
+    let recovery = intent.lock().unwrap().clone();
+    recovery.restore(&admin.stopped,&hub)?;
+    #[cfg(feature = "tesla")]
+    admin.tesla.restore_recovery_intent(recovery.tesla);
     {
         use der::Encode;
         let cert = f50_core::mfi::public_certificate(identity.certificate()).map_err(|e|format!("运行时 CarPlay 公开证书解析失败：{e:?}"))?.to_der()?;
@@ -349,7 +357,10 @@ async fn serve_once(
     f50_server::diag_log!(Info, "web", "service stopped; draining persistent diagnostics");
     let _ = f50_server::diag::diag().shutdown_sink(shutdown_deadline).await;
     // HTTP may accept a final disconnect/cancel while the old instance drains.
-    *intent.lock().unwrap() = RecoveryIntent::capture(admin.user_stopped(),&hub);
+    let recovery = RecoveryIntent::capture(admin.user_stopped(),&hub);
+    #[cfg(feature = "tesla")]
+    let recovery = RecoveryIntent { tesla: admin.tesla.recovery_intent(), ..recovery };
+    *intent.lock().unwrap() = recovery;
     result
 }
 

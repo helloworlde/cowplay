@@ -11,7 +11,7 @@ import tempfile
 
 root = Path(__file__).resolve().parent.parent
 target = Path(os.environ.get("CARGO_TARGET_DIR", root / "target")).resolve()
-result = subprocess.run(["cargo", "test", "-p", "cowplay", "--locked", "--no-run", "--message-format=json", "--target-dir", str(target)], cwd=root, text=True, stdout=subprocess.PIPE, check=False)
+result = subprocess.run(["cargo", "test", "--workspace", "--locked", "--no-run", "--message-format=json", "--target-dir", str(target)], cwd=root, text=True, stdout=subprocess.PIPE, check=False)
 libs = {}
 for line in result.stdout.splitlines():
     item = json.loads(line)

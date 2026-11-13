@@ -112,6 +112,11 @@ struct State {
     cleanup_failed: bool,
     climate: ClimateStatus,
 }
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RecoveryIntent {
+    disconnected: bool,
+    cleanup_failed: bool,
+}
 
 pub enum Command {
     Configure { vin: Option<String>, enabled: bool },
@@ -157,6 +162,19 @@ pub struct Manager {
     sessions: Arc<super::session::Store>,
 }
 impl Manager {
+    pub(crate) fn recovery_intent(&self) -> RecoveryIntent {
+        let state = self.state.lock().unwrap();
+        RecoveryIntent { disconnected: state.disconnected, cleanup_failed: state.cleanup_failed }
+    }
+    pub(crate) fn restore_recovery_intent(&self, intent: RecoveryIntent) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.disconnected = intent.disconnected;
+            state.cleanup_failed = intent.cleanup_failed;
+        }
+        if intent.cleanup_failed { let _ = self.cleanup_error(); }
+        else if intent.disconnected { self.phase("disconnected", "idle"); }
+    }
     pub fn new(state_dir: &Path, feed: Arc<Feed>) -> Arc<Self> {
         let directory = state_dir.join("tesla");
         let legacy = state_dir.join("tesla-ble.json");
@@ -291,9 +309,7 @@ impl Manager {
         let Some(mut climate_requests) = self.feed.take_climate_requests() else { return; };
         let mut native: Option<f50_server::vehicle::ClimateRequest> = None;
         let mut active = None;
-        if !*stop.borrow() {
-            self.start(Operation::Poll, &mut active, &runner);
-        }
+        if !*stop.borrow() { self.resume(&mut active, &runner); }
         loop {
             self.publish_climate();
             if *stop.borrow() {

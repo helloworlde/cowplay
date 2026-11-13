@@ -65,6 +65,40 @@ fn configure(vin: &str, enabled: bool) -> Command {
 }
 
 #[tokio::test]
+async fn runtime_rebuild_preserves_vehicle_disconnect_and_uncertain_cleanup() {
+    for cleanup_failed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Manager::new(dir.path(), Feed::new());
+        let observed = Arc::new(Observed::default());
+        let (stop, rx) = watch::channel(false);
+        let actor = tokio::spawn(manager.clone().run_with(rx, runner(observed.clone())));
+        manager.command(configure("5YJ30123456789ABC", true)).await.unwrap();
+        started(&observed, 1).await;
+        manager.command(Command::Disconnect).await.unwrap();
+        if cleanup_failed { assert!(manager.cleanup_error().is_err()); }
+        stop.send(true).unwrap();
+        actor.await.unwrap();
+        let intent = manager.recovery_intent();
+        let next = Manager::new(dir.path(), Feed::new());
+        next.restore_recovery_intent(intent);
+        let (stop, rx) = watch::channel(false);
+        let actor = tokio::spawn(next.clone().run_with(rx, runner(observed.clone())));
+        let result = next.command(Command::Cancel).await;
+        assert_eq!(result.is_err(), cleanup_failed);
+        next.feed.request_retry();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(observed.started.load(Ordering::SeqCst), 1, "runtime rebuild and feed retry must not revoke the carried stop/block");
+        assert_eq!(next.status().phase, if cleanup_failed { "cleanup_failed" } else { "disconnected" });
+        let result = next.command(Command::Connect).await;
+        assert_eq!(result.is_err(), cleanup_failed);
+        if !cleanup_failed { started(&observed, 2).await; }
+        else { assert_eq!(observed.started.load(Ordering::SeqCst), 1, "uncertain cleanup blocks explicit retries too"); }
+        stop.send(true).unwrap();
+        actor.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn successful_vehicle_pairing_resumes_reading_without_a_service_restart() {
     let dir=tempfile::tempdir().unwrap();
     let manager=Manager::new(dir.path(),Feed::new());
