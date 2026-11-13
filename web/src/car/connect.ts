@@ -37,6 +37,7 @@ export function scene(): Scene {
   if (app.stopped || s.stopped) return 'stopped';
   const p = s.pairing;
   if (pairingCode(p)) return 'pair';
+  if (!s.hub.phone && recentLinkError(s)) return 'connecting';
   if (pairingFinishing(p)) return 'finishing';
   const phones = phonesOf(s);
   if (app.addPhone || p.pairing_error) return 'window';
@@ -66,7 +67,7 @@ type StepView = {title: string; st: 'done' | 'active' | 'todo' | 'fail'};
 const STEP_NAMES = ['蓝牙', 'Wi‑Fi', 'CarPlay', '画面'];
 export function steps(): StepView[] {
   const s = app.state;
-  if (!s || pairingFinishing(s.pairing)) return STEP_NAMES.map((title, i) => ({title, st: i ? 'todo' : 'active'}));
+  if (!s || (pairingFinishing(s.pairing) && !recentLinkError(s))) return STEP_NAMES.map((title, i) => ({title, st: i ? 'todo' : 'active'}));
   const l = s.link;
   const raw: ('ok' | 'active' | 'fail' | 'idle')[] = [
     s.hub.phone || l.bluetooth === 'ok' ? 'ok' : l.bluetooth,

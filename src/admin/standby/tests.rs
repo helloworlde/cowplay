@@ -304,6 +304,55 @@ async fn missing_phone_retries_with_backoff_despite_repeated_page_requests() {
 }
 
 #[tokio::test]
+async fn permanent_trust_failure_keeps_its_error_and_requires_an_explicit_new_selection() {
+    let f=Fixture::new().await;
+    let screen=f.screen().await;
+    let selected=f.admin.hub.phones.snapshot();
+    f.admin.hub.phones.block_automatic_retry(&selected);
+    diag().link_fail("carplay","合成配对验证失败","在 iPhone 中忽略此车后重新配对");
+    for i in 0..4 {
+        f.cmd("connect",None).await;
+        f.admin.standby_step(Instant::now()+IDLE*(i+1)).await;
+    }
+    assert_eq!(f.a.calls.load(Ordering::SeqCst),0);
+    assert_eq!(f.admin.hub.phones.epoch(),selected.epoch,"background requests must not reset the failed generation");
+    assert!(!f.admin.user_stopped(),"a trust failure is not a user disconnect");
+    assert!(!f.admin.hub.phones.automatic_retry_allowed());
+    drop(screen);
+    wait(||!f.admin.hub.viewer_active()).await;
+    f.admin.standby_step(f.admin.hub.viewer_offline_since()+IDLE).await;
+    assert!(f.admin.hub.phones.epoch()>selected.epoch,"standby must still release the old admission");
+    assert!(!f.admin.hub.phones.automatic_retry_allowed(),"automatic standby must preserve the trust failure");
+    let _returned=f.screen().await;
+    f.admin.standby_step(Instant::now()+IDLE*5).await;
+    assert_eq!(f.a.calls.load(Ordering::SeqCst),0,"returning viewer cannot restart a permanently failed phone");
+    let next=f.admin.hub.pause_phone().unwrap();
+    assert!(next>selected.epoch);
+    assert!(f.admin.hub.phones.automatic_retry_allowed(),"a new user choice can try again");
+}
+
+#[tokio::test]
+async fn corrupt_unverified_control_packet_cannot_disable_automatic_recovery() {
+    let f=Fixture::new().await;
+    let mut phone=f.phone().await;
+    let mut public=[0u8;32];public[0]=9;
+    let first=f50_core::framing::tlv8_encode(&[(6,&[1]),(3,&public)]).unwrap();
+    phone.write_all(format!("POST /pair-verify HTTP/1.1\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n",first.len()).as_bytes()).await.unwrap();
+    phone.write_all(&first).await.unwrap();
+    let mut header=Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {header.push(phone.read_u8().await.unwrap());assert!(header.len()<4096);}
+    let header=String::from_utf8(header).unwrap();
+    assert!(header.starts_with("HTTP/1.1 200")||header.starts_with("RTSP/1.0 200"));
+    let length:usize=header.lines().find_map(|l|l.split_once(':').filter(|(k,_)|k.eq_ignore_ascii_case("content-length")).map(|(_,v)|v.trim().parse().unwrap())).unwrap();
+    let mut reply=vec![0;length];phone.read_exact(&mut reply).await.unwrap();
+    let invalid=f50_core::framing::tlv8_encode(&[(6,&[3]),(5,&[0;16])]).unwrap();
+    phone.write_all(format!("POST /pair-verify HTTP/1.1\r\nCSeq: 2\r\nContent-Length: {}\r\n\r\n",invalid.len()).as_bytes()).await.unwrap();
+    phone.write_all(&invalid).await.unwrap();
+    wait(||!f.admin.hub.has_phone_session()).await;
+    assert!(f.admin.hub.phones.automatic_retry_allowed(),"failed decryption is not evidence that the selected phone lost its pairing");
+}
+
+#[tokio::test]
 async fn manual_disconnect_cancels_pending_invite_and_blocks_all_automatic_wakes() {
     let f = Fixture::new().await;
     let screen = f.screen().await;
