@@ -5,7 +5,7 @@ use crate::admin::{Admin, fail, json_ok, run_bounded};
 use axum::{
     Router,
     body::Bytes,
-    extract::{Query, State},
+    extract::{DefaultBodyLimit, Path as UrlPath, Query, State},
     http::{HeaderMap, StatusCode},
     response::Response,
     routing::{get, post},
@@ -803,6 +803,7 @@ pub fn router(admin: Arc<Admin>) -> Router {
         .route("/api/state", get(state_get))
         .route("/api/prefs", post(prefs_post))
         .route("/api/cmd", post(cmd_post))
+        .route("/api/tesla/{method}", post(tesla_post).layer(DefaultBodyLimit::max(65536)))
         .route("/api/stats", get(stats_get))
         .route("/api/diag", get(diag_get))
         .route("/api/selftest/segments", post(segments_post))
@@ -873,6 +874,25 @@ async fn cmd_post(State(a): State<Arc<Admin>>, h: HeaderMap, body: Bytes) -> Res
     }
     let Ok(c) = serde_json::from_slice::<Cmd>(&body) else { return fail(StatusCode::BAD_REQUEST, "格式无效") };
     match run_cmd(&a, c).await {
+        Ok(v) => json_ok(v),
+        Err(e) => fail(StatusCode::CONFLICT, e),
+    }
+}
+async fn tesla_post(State(a): State<Arc<Admin>>, UrlPath(method): UrlPath<String>, h: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = client(&a, &h, true) {
+        return r;
+    }
+    match method.as_str() {
+        "tesla_status" | "tesla_configure" | "tesla_connect" | "tesla_disconnect" | "tesla_pair" | "tesla_cancel" | "tesla_retry"
+        | "tesla_climate_pair" | "tesla_climate_query" | "tesla_climate_command" | "tesla_ultra_control" => {}
+        _ => return fail(StatusCode::NOT_FOUND, "未知 Tesla 操作"),
+    }
+    let Ok(args) = serde_json::from_slice::<Value>(&body) else { return fail(StatusCode::BAD_REQUEST, "格式无效") };
+    #[cfg(feature = "tesla")]
+    let result = crate::admin::tesla::dispatch(&a, &method, &args).await;
+    #[cfg(not(feature = "tesla"))]
+    let result: Result<Value, String> = { let _ = args; Err("此构建未启用 Tesla 支持".into()) };
+    match result {
         Ok(v) => json_ok(v),
         Err(e) => fail(StatusCode::CONFLICT, e),
     }
@@ -960,6 +980,71 @@ async fn summary_get(State(a): State<Arc<Admin>>, h: HeaderMap, Query(q): Query<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "tesla")]
+    #[tokio::test]
+    async fn tesla_settings_reuse_screen_authorization_without_a_management_token() {
+        let (manager, _bluez, hub, dir) = crate::bluetooth::recovery_tests::admin_fixture().await;
+        let a = Admin::new(manager, hub.clone(), "https://test.invalid".into(), dir.path().join("cowplay.uci"), dir.path().join("config"), dir.path().to_owned(), "cert".into(), "key".into(), "127.0.0.1:8080".parse().unwrap(), "127.0.0.1:7000".parse().unwrap(), None, (800, 480)).unwrap();
+        let screen = hub.clients.admit_token(&hub.clients.token(), "screen", "synthetic", "", "").unwrap();
+        let cookie = format!("{}={}", f50_server::clients::COOKIE, screen.id);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // No management router is configured: admitted screens can still use Tesla settings.
+        let server = tokio::spawn(axum::serve(listener, router(a.clone())).into_future());
+        let client = reqwest::Client::new();
+        let request = |method: &str| client.post(format!("http://{address}/api/tesla/{method}"));
+        for credential in [None, Some(format!("{}=forged", f50_server::clients::COOKIE)), Some("sysauth=synthetic-luci-session".into())] {
+            let mut r = request("tesla_status").header("Origin", "https://test.invalid");
+            if let Some(cookie) = credential { r = r.header("Cookie", cookie); }
+            assert_eq!(r.body("{}").send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(request("tesla_status").bearer_auth(hub.clients.token()).header("Origin", "https://test.invalid").body("{}").send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        for origin in [None, Some("https://other.invalid")] {
+            let mut r = request("tesla_status").header("Cookie", &cookie);
+            if let Some(origin) = origin { r = r.header("Origin", origin); }
+            assert_eq!(r.body("{}").send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        }
+        let authorized = |method: &str| request(method).header("Cookie", &cookie).header("Origin", "https://test.invalid");
+        let response = authorized("tesla_status").body("{}").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let status: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        assert_eq!(status["configured"], false);
+        for method in ["status", "token", "token_set", "token_disable", "cert", "mfi_upload", "policy_update", "logs", "tesla_unknown"] {
+            assert_eq!(authorized(method).body("{}").send().await.unwrap().status(), StatusCode::NOT_FOUND, "Tesla route cannot dispatch maintenance method {method}");
+        }
+        for field in ["private_key", "ubus_rpc_session"] {
+            let mut args = json!({"vin":null,"enabled":false});
+            args[field] = json!("synthetic-not-allowed");
+            assert_eq!(authorized("tesla_configure").body(args.to_string()).send().await.unwrap().status(), StatusCode::CONFLICT);
+        }
+        assert_eq!(authorized("tesla_status").body("invalid-json").send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(authorized("tesla_status").body(" ".repeat(65537)).send().await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(client.post(format!("http://{address}/api/manage/tesla_status")).header("Cookie", &cookie).header("Origin", "https://test.invalid").body("{}").send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert!(!dir.path().join("tesla/config.json").exists());
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(a.tesla.clone().run("unix:path=/nonexistent-cowplay-test-bus".into(), 0, stopped));
+        for vin in ["SYNTH000000000001", "SYNTH000000000002"] {
+            let response = authorized("tesla_configure").body(json!({"vin":vin,"enabled":false}).to_string()).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let saved: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            assert_eq!(saved["vin"], vin, "save response returns the persisted VIN to the authorized form");
+            let response = authorized("tesla_status").body("{}").send().await.unwrap();
+            let reloaded: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            assert_eq!(reloaded["vin"], vin, "refresh returns the complete saved VIN");
+            let summary = serde_json::to_string(&a.tesla.status()).unwrap();
+            assert!(!summary.contains(vin), "general status and diagnostics keep the VIN masked");
+            assert!(!summary.contains("\"vin\":"));
+        }
+        let response = authorized("tesla_configure").body(r#"{"enabled":false}"#).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let retained: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        assert_eq!(retained["vin"], "SYNTH000000000002");
+        stop.send(true).unwrap();
+        worker.await.unwrap();
+        assert!(hub.clients.remove(&screen.handle()).unwrap());
+        assert_eq!(authorized("tesla_status").body("{}").send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        server.abort();
+    }
     #[tokio::test]
     async fn picture_api_persists_independent_settings_and_validates_shared_limits() {
         let (manager,_server,hub,dir)=crate::bluetooth::recovery_tests::admin_fixture().await;

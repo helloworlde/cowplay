@@ -51,6 +51,9 @@ pub struct Status {
     pub phase: &'static str,
     pub pairing: &'static str,
     pub pairing_deadline_ms: Option<u64>,
+    // Only authenticated vehicle settings explicitly expose this snapshot field.
+    #[serde(skip_serializing)]
+    pub(crate) vin: Option<String>,
     pub vin_masked: Option<String>,
     pub key_ready: bool,
     pub public_key_fingerprint: Option<String>,
@@ -200,6 +203,7 @@ impl Manager {
             phase: s.phase.unwrap_or(vehicle.phase),
             pairing: s.pairing,
             pairing_deadline_ms: s.deadline,
+            vin: s.saved.as_ref().map(|c| c.vin.clone()),
             vin_masked: s
                 .saved
                 .as_ref()

@@ -22,12 +22,12 @@ const decision=async accept=>{await b.wait(()=>b.evaluate("!!document.querySelec
 const action=async(selector,accept=true)=>{await click(selector);await decision(accept);};
 const phase=async text=>b.wait(()=>b.evaluate(`document.querySelector('#tesla-phase')?.textContent.includes(${JSON.stringify(text)})`),'phase '+text);
 const writes=()=>b.evaluate("apiCalls.filter(x=>x!=='tesla_status'&&x.startsWith('tesla_')).length");
-const login=async()=>{await input('input[aria-label="管理令牌"]',token);await b.evaluate("document.querySelector('#tesla-unlock').requestSubmit()");await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-vin')&&!document.querySelector('#tesla-vin').disabled"),'real Tesla status');};
+const readyTesla=async()=>{await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-vin')&&!document.querySelector('#tesla-vin').disabled&&!document.querySelector('input[aria-label=\"管理令牌\"]')"),'existing screen authorization opens Tesla directly');};
 try{
  const version=await b.call('Browser.getVersion');assert.equal(version.product,'Chrome/136.0.7103.92');
  await b.viewport(1254,784,1.53);
  await b.call('Emulation.setUserAgentOverride',{userAgent:'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.7103.92 Safari/537.36',platform:'Linux x86_64'});
- await b.call('Page.addScriptToEvaluateOnNewDocument',{source:`window.apiCalls=[];window.helloSeen=0;window.pageInstance=Date.now()+Math.random();window.socketTrace=[];const originalFetch=window.fetch.bind(window);window.fetch=(url,...args)=>{if(typeof url==='string'&&url.startsWith('/api/manage/'))apiCalls.push(url.split('/').pop());return originalFetch(url,...args)};const OriginalSocket=window.WebSocket;window.WebSocket=class extends OriginalSocket{constructor(...args){super(...args);socketTrace.push({event:'construct',url:args[0]});this.addEventListener('open',()=>socketTrace.push({event:'open'}));this.addEventListener('close',e=>socketTrace.push({event:'close',code:e.code,reason:e.reason}));this.addEventListener('error',()=>socketTrace.push({event:'error'}));this.addEventListener('message',event=>{if(typeof event.data!=='string')return;try{const m=JSON.parse(event.data);socketTrace.push({event:'message',type:m.type,code:m.code});if(m.type==='hello')helloSeen++;}catch{}})}};`});
+ await b.call('Page.addScriptToEvaluateOnNewDocument',{source:`window.apiCalls=[];window.helloSeen=0;window.pageInstance=Date.now()+Math.random();window.socketTrace=[];const originalFetch=window.fetch.bind(window);window.fetch=(url,...args)=>{if(typeof url==='string'&&url.startsWith('/api/tesla/'))apiCalls.push(url.split('/').pop());return originalFetch(url,...args)};const OriginalSocket=window.WebSocket;window.WebSocket=class extends OriginalSocket{constructor(...args){super(...args);socketTrace.push({event:'construct',url:args[0]});this.addEventListener('open',()=>socketTrace.push({event:'open'}));this.addEventListener('close',e=>socketTrace.push({event:'close',code:e.code,reason:e.reason}));this.addEventListener('error',()=>socketTrace.push({event:'error'}));this.addEventListener('message',event=>{if(typeof event.data!=='string')return;try{const m=JSON.parse(event.data);socketTrace.push({event:'message',type:m.type,code:m.code});if(m.type==='hello')helloSeen++;}catch{}})}};`});
  await b.goto(origin+'/car');
  assert.equal(await b.evaluate('navigator.onLine'),false,'isolated container supplies a real offline hint while local HTTPS remains reachable');
  await b.wait(()=>b.evaluate("!!document.querySelector('#keys button')"),'screen admission');
@@ -58,10 +58,10 @@ try{
  shots.push(await b.shot('car-real-wss-cache-recovered-1254x784-dpr153'));
  await b.goto(origin+'/car#settings/pic');await b.wait(()=>b.evaluate("!!document.querySelector('#settings-tab-tesla')"),'native Tesla entry');
  assert.equal(await b.evaluate("document.querySelector('#settings-tab-tesla').tagName"),'BUTTON');
- await click('#settings-tab-tesla');await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-unlock')"),'screen cookie cannot bypass inline management unlock');
+ await click('#settings-tab-tesla');await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-add')&&!document.querySelector('#tesla-unlock')"),'admitted screen opens Tesla with no second password');
  assert.equal(await b.evaluate('location.pathname'),'/car');
  checks.push('real HTTP cache reset preserves authorization; Tesla is a native CarPlay settings tab beside picture and microphone');
- await login();await click('#tesla-add');await b.wait(()=>b.evaluate("document.querySelector('#tesla-settings').dataset.panel==='pair'"),'native pairing panel');
+ await readyTesla();await click('#tesla-add');await b.wait(()=>b.evaluate("document.querySelector('#tesla-settings').dataset.panel==='pair'"),'native pairing panel');
  assert.equal(await b.evaluate("document.querySelector('#settings-tab-tesla').getAttribute('aria-current')"),'page');
  assert.equal(await b.evaluate("document.querySelector('.s-pane h1').textContent"),'Tesla 车辆');
  const measuredViewport=await b.evaluate('({width:innerWidth,height:innerHeight,dpr:devicePixelRatio,secure:isSecureContext})');
@@ -74,7 +74,7 @@ try{
  assert.equal((await fixture()).starts,0,'disabled configuration does not open GATT');
  assert.match(await b.evaluate("document.querySelector('#tesla-feedback').textContent"),/未启用/);
  const fingerprint=(await request('tesla_status')).body.public_key_fingerprint;
- await b.call('Page.reload');await b.wait(()=>b.evaluate("!!document.querySelector('input[aria-label=\"管理令牌\"]')"),'login after full reload');await login();assert.match(await b.evaluate("document.querySelector('#tesla-saved-vin').textContent"),/SYN.*0001/);
+ await b.call('Page.reload');await readyTesla();assert.match(await b.evaluate("document.querySelector('#tesla-saved-vin').textContent"),/SYN.*0001/);assert.equal(await b.evaluate("document.querySelector('#tesla-vin').value"),'SYNTH000000000001');
  await click('#tesla-enabled');await action('#tesla-save');await phase('尚未授权');
  assert.equal((await request('tesla_status')).body.public_key_fingerprint,fingerprint);
  checks.push('VIN is normalized and persisted by Rust, survives browser reload, and explicit enable reuses the existing private identity');
@@ -102,8 +102,8 @@ try{
  await click('#settings-tab-audio');await b.wait(()=>b.evaluate("!document.querySelector('#tesla-management')&&document.querySelector('.s-pane h1').textContent==='声音与通话'"),'native microphone page');
  const reads=await b.evaluate("apiCalls.filter(x=>x==='tesla_status').length");await new Promise(r=>setTimeout(r,2200));assert.equal(await b.evaluate("apiCalls.filter(x=>x==='tesla_status').length"),reads,'leaving Tesla stops page polling');
  assert.equal((await fixture()).active,1,'settings navigation preserves the vehicle connection');
- await click('#settings-tab-tesla');await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-vin')&&!document.querySelector('#tesla-unlock')"),'return keeps in-memory management unlock');await click('#tesla-panel-vehicle');await action('#tesla-disconnect');await phase('已断开');assert.equal((await fixture()).active,0);
- await click('#tesla-lock');await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-unlock')"),'explicit management lock');assert.equal(await b.evaluate('localStorage.length+sessionStorage.length'),0);
+ await click('#settings-tab-tesla');await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-vin')&&!document.querySelector('#tesla-unlock')"),'return reuses screen authorization');await click('#tesla-panel-vehicle');await action('#tesla-disconnect');await phase('已断开');assert.equal((await fixture()).active,0);
+ await b.call('Page.reload');await readyTesla();assert.equal(await b.evaluate('localStorage.length+sessionStorage.length'),0);
  assert.equal(await b.evaluate('location.pathname'),'/car');
  assert.deepEqual(b.errors,[]);assert.deepEqual(b.warnings,[]);
  console.log(JSON.stringify({checks,shots,browser:version,viewport:measuredViewport,requestedDpr:1.53,transport:await fixture(),scope:'real HTTPS, Rust API/state/filesystem and fake GATT; synthetic vehicle outcomes, no physical Tesla or phone'},null,2));

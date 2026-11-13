@@ -159,6 +159,8 @@ async fn new_configuration_isolates_late_reads_and_preserves_keys_and_private_at
     assert!(!rendered.contains("private_key"));
     assert!(configured.key_ready);
     let reloaded = Manager::new(dir.path(), Feed::new()).status();
+    assert_eq!(reloaded.vin, configured.vin);
+    assert_eq!(reloaded.vin.as_deref(), Some("5YJ30123456789ABD"));
     assert_eq!(reloaded.vin_masked, configured.vin_masked);
     assert!(!reloaded.enabled);
     manager

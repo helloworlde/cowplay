@@ -11,13 +11,13 @@ try {
  await b.wait(()=>b.evaluate("!!document.querySelector('#settings-tab-tesla')"),'native Tesla setting');
  assert.equal(await b.evaluate("document.querySelector('#settings-tab-tesla').tagName"),'BUTTON');
  await b.evaluate("document.querySelector('#settings-tab-tesla').click()");
- await b.wait(()=>b.evaluate("location.hash==='#settings/tesla'&&!!document.querySelector('#tesla-unlock')"),'Tesla opens in the same settings pane');
+ await b.wait(()=>b.evaluate("location.hash==='#settings/tesla'&&!!document.querySelector('#tesla-management')&&!document.querySelector('#tesla-unlock')"),'Tesla opens in the same settings pane');
  assert.equal(await b.evaluate('location.pathname'),'/car');
  assert.equal(await b.evaluate("document.querySelector('#settings-tab-tesla').getAttribute('aria-current')"),'page');
  shots.push(await b.shot('tesla-settings-native-1280'));
  await b.viewport(800,480);assert.ok(await b.evaluate('document.documentElement.scrollWidth<=innerWidth'));shots.push(await b.shot('tesla-settings-native-800'));
  await b.evaluate("document.querySelector('#settings-tab-audio').click()");await b.wait(()=>b.evaluate("!document.querySelector('#tesla-management')&&document.querySelector('.s-pane h1').textContent==='声音与通话'"),'native microphone settings beside Tesla');
- checks.push('Tesla is a native settings tab beside picture and microphone, with inline management unlock and no external navigation');
+ checks.push('Tesla is a native settings tab beside picture and microphone, reusing screen authorization without another password or external navigation');
  if(!process.env.LUCI_RUNTIME_DIR)throw Error('Official LuCI runtime is required');
  luci=await startLuciFixture(process.env.LUCI_RUNTIME_DIR,service.origin);
  await b.viewport(1440,1000);await b.goto(luci.origin+'/luci#overview');

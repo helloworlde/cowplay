@@ -21,7 +21,9 @@ struct ClimateRequest {
 }
 
 fn status(a: &Admin, status: crate::tesla_ble::management::Status) -> Result<Value, String> {
+    let vin = status.vin.clone();
     let mut value = serde_json::to_value(status).map_err(|_| "Tesla状态编码失败".to_owned())?;
+    value["vin"] = serde_json::json!(vin);
     value["ultra"] = a.hub.observation()["ultra"].clone();
     Ok(value)
 }

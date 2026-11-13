@@ -10,7 +10,7 @@ interface Vehicle {
 }
 export interface TeslaStatus {
   configured: boolean; enabled: boolean; connected: boolean; phase: string;
-  pairing: string; pairing_deadline_ms: number | null; vin_masked: string | null;
+  pairing: string; pairing_deadline_ms: number | null; vin: string | null; vin_masked: string | null;
   key_ready: boolean; public_key_fingerprint: string | null; read_only: boolean;
   permission?: string; climate_authorized?: boolean; vehicle: Vehicle;
   ultra?: {enabled: boolean; session: number; channels: boolean[]; climate_control: {context: number; available: boolean; allowed: boolean}};
@@ -83,7 +83,7 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
   const ultra = h('p', {id: 'tesla-ultra-state', class: 'lead'}, '启用状态：未知 · 车辆通道：未知');
   const readings = ['电量', '续航', '左前胎压', '右前胎压', '左后胎压', '右后胎压'].map((label, i) => h('div', {class: 'tesla-reading'}, h('dt', {}, label), h('dd', {id: `tesla-reading-${i}`}, '—')));
   const actions: {button: HTMLButtonElement; available: () => boolean}[] = [];
-  const context = () => JSON.stringify([state?.vin_masked, state?.public_key_fingerprint, state?.enabled, state?.climate?.authorized, state?.ultra?.session, state?.ultra?.climate_control?.context, state?.ultra?.climate_control?.allowed]);
+  const context = () => JSON.stringify([state?.vin ?? state?.vin_masked, state?.public_key_fingerprint, state?.enabled, state?.climate?.authorized, state?.ultra?.session, state?.ultra?.climate_control?.context, state?.ultra?.climate_control?.allowed]);
   const busy = () => state?.pairing === 'pairing' || ['pairing', 'querying', 'command_pending'].includes(state?.climate?.phase ?? '');
   const configured = () => !!state?.configured && !!state.enabled && !!state.key_ready && !busy();
   const climateFresh = () => !!state?.climate?.fresh && state.climate.received_ms != null && state.climate.state?.sampled_ms != null && Math.max(Date.now() - state.climate.received_ms, Date.now() - state.climate.state.sampled_ms) <= 30000 && state.climate.state.sampled_ms <= Date.now() + 5000;
@@ -94,7 +94,7 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
   };
   function render(): void {
     if (!state || disposed) return;
-    const vehicleContext = JSON.stringify([state.vin_masked, state.public_key_fingerprint, state.climate?.public_key_fingerprint]);
+    const vehicleContext = JSON.stringify([state.vin ?? state.vin_masked, state.public_key_fingerprint, state.climate?.public_key_fingerprint]);
     if (temperatureVehicle !== vehicleContext) {
       temperatureVehicle = vehicleContext;
       temperatureDirty = false;
@@ -106,7 +106,7 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
     fingerprint.textContent = state.public_key_fingerprint ?? '—';
     permission.textContent = 'Vehicle Monitor · 只读车辆数据';
     countdown.textContent = state.pairing === 'pairing' ? `请在车内确认本机公钥${state.pairing_deadline_ms ? `，窗口剩余 ${Math.max(0, Math.ceil((state.pairing_deadline_ms - Date.now()) / 1000))} 秒` : ''}。` : '';
-    if (!dirty) enabled.checked = state.enabled;
+    if (!dirty) { vin.value = state.vin ?? ''; enabled.checked = state.enabled; }
     const vehicle = state.vehicle;
     const values = vehicle?.values, telemetry = vehicle?.telemetry;
     const texts = [metric(values?.soc_pct, telemetry?.soc_pct, '%', !!vehicle?.connected, 30000), metric(values?.range_km, telemetry?.range_km, 'km', !!vehicle?.connected, 30000), ...[0, 1, 2, 3].map(i => metric(values?.tires_kpa?.[i], telemetry?.tires_kpa?.[i], 'kPa', !!vehicle?.connected, 120000))];
@@ -161,7 +161,7 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
         if (disposed || request !== epoch) return;
         if (typeof result.configured !== 'boolean' || !result.vehicle) throw Error('未收到完整操作状态，请刷新核对后再重试。');
         state = result as TeslaStatus; onStatus?.(state);
-        if (method === 'tesla_configure') { vin.value = ''; dirty = false; }
+        if (method === 'tesla_configure') dirty = false;
         feedback.dataset.kind = method === 'tesla_configure' ? 'saved' : method === 'tesla_climate_command' ? 'command' : 'status';
         feedback.textContent = method === 'tesla_configure' ? result.enabled ? '配置已保存。请开始车内配对；已有授权可直接连接车辆。' : 'VIN 与本机密钥已保存，连接未启用。请勾选“启用 Tesla 连接”并保存，再开始车内配对。' : method === 'tesla_climate_command' ? '已返回单次命令结果，请查看车辆确认状态；页面不会推测车辆温度。' : '请求已返回，结果以车辆实时状态为准。';
         render();
@@ -201,7 +201,7 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
   const element = h('section', {id: 'tesla-management', class: 'tesla-management', 'aria-labelledby': 'tesla-title'},
     h('div', {class: 'tesla-head'}, h('h2', {id: 'tesla-title'}, 'Tesla 车辆'), reload), h('p', {class: 'lead'}, '按步骤完成配置、车内配对和连接。离开此页后车辆连接保留。'), status, feedback,
     step(1, '车辆', row('已保存的车辆', savedVin),
-      h('form', {id: 'tesla-config-form'}, field('车辆 VIN', vin), h('p', {class: 'lead'}, '已有 VIN 不会回填。首次或更换车辆时输入完整 VIN；留空会保留已保存车辆。'), field('启用 Tesla 连接', enabled), h('p', {class: 'lead'}, '车内配对前须勾选启用并保存；未启用时只保存车辆与本机密钥。'), save)),
+      h('form', {id: 'tesla-config-form'}, field('车辆 VIN', vin), h('p', {class: 'lead'}, '已保存的 VIN 会自动填入；更换车辆时直接修改。'), field('启用 Tesla 连接', enabled), h('p', {class: 'lead'}, '车内配对前须勾选启用并保存；未启用时只保存车辆与本机密钥。'), save)),
     step(2, '车内配对', h('p', {class: 'lead'}, '车辆停稳后开始，在车内屏幕确认本机公钥。只申请读取车辆数据的权限；失败不会清除已有授权。'), countdown, h('div', {class: 'tesla-actions'}, pair, cancel)),
     step(3, '连接与读数', h('div', {class: 'tesla-actions'}, connect, disconnect), h('p', {id: 'tesla-freshness', class: 'tesla-freshness', role: 'status'}), h('dl', {class: 'tesla-readings'}, ...readings)),
     step(4, '空调控制（可选）', climateStatus, climateValues, climateAge, h('div', {class: 'tesla-actions'}, climateQuery, climatePair),

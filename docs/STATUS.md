@@ -22,7 +22,7 @@ CowPlay 当前处于开发预发布阶段。`Pre-release` 面向愿意测试和�
 | LuCI Tesla 与其他页面风格一致 | 复用共用页头、导航、主题和操作区；固定官方 LuCI 运行时 `ddccfc9`，Bootstrap 明暗／Material 主题与桌面、窄屏回归通过。 |
 | VIN 不保存、无法继续 | 已保留 409 初败：[uhttpd](https://github.com/openwrt/uhttpd/blob/master/ubus.c#L590-L611)附加 `ubus_rpc_session`，[rpcd exec](https://github.com/openwrt/rpcd/blob/master/plugin.c)转发后被严格业务参数校验拒绝。仅 root-only 本地 ctl 入口移除此元数据；远程管理仍拒绝它与未知业务字段。真实配置落盘、重载与身份复用通过。 |
 | 其他页面是否受同因影响 | 影响 LuCI 的 9 个 Tesla 写方法：configure、connect、disconnect、pair、cancel、climate_pair、climate_query、climate_command、ultra_control（均有 `tesla_` 前缀）；status 不走该校验。其他 ctl、网络、更新与 shell 管理入口未发现相同冲突，另以真实 Unix socket 覆盖 6 个管理读取。 |
-| Tesla 设置内配对管理 | CarPlay“设置 → Tesla 车辆”（`/car#settings/tesla`）与画面、麦克风共用侧栏；车辆管理、配对、空调控制为同一面板内的独立视图，LuCI 入口也指向这里。沿用独立管理令牌，面板内解锁。VIN 保存、启用、配对、确认、连接完整贯通；取消／失败／超时保留身份，可重试；离页停止轮询并取消待确认操作。启用方式见 [安装说明](INSTALL-OPENWRT.md#tesla-管理入口)。 |
+| Tesla 设置内配对管理 | CarPlay“设置 → Tesla 车辆”（`/car#settings/tesla`）与画面、麦克风共用侧栏；车辆管理、配对、空调控制为同一面板内的独立视图，LuCI 入口也指向这里。复用已有屏幕访问授权；新屏幕首次授权后，Tesla 设置、配对和空调控制不再要求额外密码。VIN 保存、启用、配对、确认、连接完整贯通；取消／失败／超时保留身份，可重试；离页停止轮询并取消待确认操作。启用方式见 [安装说明](INSTALL-OPENWRT.md#tesla-管理入口)。 |
 | 彻底删除网页版本拦截 | 旧 WSS 对 BUILD_ID／PROTOCOL 的精确相等要求会直接阻断接入，与访问码无关，不能仅凭提示断定是缓存。按要求完全删除版本字段发送、比较、阻断状态与提示、刷新分支及旧测试语义；全局搜索无对应执行路径。构建号只作诊断展示；Origin、Cookie、管理令牌、消息格式、首消息期限与单 viewer 规则保持。 |
 | 直接清理页面后访问 | 连接页及“设置 → 关于”提供“清理页面缓存并重新打开”，也可直接访问 `/car/reset`。返回 303、no-store 和 [Clear-Site-Data 的 cache 类型](https://w3c.github.io/webappsec-clear-site-data/)，跳到唯一同源页面。真实 Chrome 136 验证同一资源 URL 从缓存旧值变为重新请求，身份与本地偏好保留；不修改服务端配对、密钥或访问选择。 |
 | 离线提示与恢复 | 真正断网的容器中 `navigator.onLine=false`，本地可信 HTTPS 仍可达；旧代码却据此不发起 WSS。移除该硬拦截，健康通道不因 offline 提示断开；另修复旧心跳清理逻辑导致无 pong 时不重连的问题。黑洞初败保留，修复后 5 秒无有效 pong 启动恰好四次有界重试，显式恢复完成新握手。 |
