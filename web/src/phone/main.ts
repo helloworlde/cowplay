@@ -237,7 +237,7 @@ function renderOverlay(): void {
       stage === 'code' ? pairingConfirmation.element : null,
       (stage === 'waiting' || (stage === 'start' && p.pairing_error)) ? nearbyPhones.view(p, {header: p.discovering && name ? `正在扫描 · 在列表里点新 iPhone，或在它的蓝牙里点“${name}”` : undefined}) : null,
       stage === 'connecting' || stage === 'connected' ? null : group(...[['在新 iPhone 上打开蓝牙和 Wi‑Fi', '保持靠近接收端'], [name ? `打开 设置 › 蓝牙，点“${name}”` : '蓝牙名称暂时未知', name ? '也可以在上面的列表里点这台 iPhone' : '可在附近列表中点这台 iPhone；展开日志查看名称读取错误'], ['确认配对码并点“配对”', '再点“使用 CarPlay”即完成']].map(([title, sub], i) => h('div', {class: 'row add-step'}, h('span', {class: 'add-number'}, String(i + 1)), text(title, sub)))),
-      stage === 'failed' ? button('重新连接', async () => { await actions.cmd('connect', p.device ?? undefined); }) : null,
+      stage === 'failed' ? button('重新连接', async () => { await actions.cmd('connect', p.device ?? targetPhone(st)?.id); }) : null,
       stage === 'start' ? button('重新开始配对', () => void actions.cmd('openPairWindow')) : null,
       stage === 'connected' ? button('完成', actions.close) : null,
       foot(stage==='connecting'?'iPhone 弹出“使用 CarPlay？”时点“使用 CarPlay”。关闭面板不会停止连接。':cancellingStage?'配对窗口 3 分钟。两边数字一致再确认；取消配对不会删除已保存的手机。':'关闭面板不会删除已保存的手机或停止其连接。')],actions.close,app.pairCancelBusy?'正在取消…':cancellingStage?'取消':'关闭',app.pairCancelBusy);
@@ -289,7 +289,7 @@ function renderPair(): void {
     waiting: [wait('等待 iPhone…'), h('button', {type: 'button', class: 'secondary', disabled:app.pairCancelBusy, onclick: () => void cancelPairing(false)}, app.pairCancelBusy?'正在取消…':'取消')],
     finishing: [wait('正在保存配对…', false)],
     connecting: [wait('正在连接 CarPlay…', false), h('a', {class: 'secondary', href: '/phone'}, '打开 CowPlay 控制台')],
-    failed: [h('button', {type: 'button', class: 'primary', onclick: () => void actions.cmd('connect', p.device ?? undefined)}, '重新连接'), h('a', {class: 'secondary', href: '/phone'}, '打开 CowPlay 控制台')],
+    failed: [h('button', {type: 'button', class: 'primary', onclick: () => void actions.cmd('connect', p.device ?? targetPhone(s)?.id)}, '重新连接'), h('a', {class: 'secondary', href: '/phone'}, '打开 CowPlay 控制台')],
     connected: [h('a', {class: 'primary', href: '/phone'}, '打开 CowPlay 控制台'), h('button',{type:'button',class:'secondary',onclick:open},'再添加一台 iPhone')],
   }[stage]);
   clear($('content'), h('div', {class: 'pair-scroll', 'data-pair-request': requestKey},

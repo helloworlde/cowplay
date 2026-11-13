@@ -246,7 +246,7 @@ pub async fn sample_wifi(a: &Admin) {
     }
 }
 fn station_status(stations: &[(String,Value)], mac: Option<&str>, connected: bool, nonempty: bool) -> &'static str {
-    if !connected { return "disconnected"; }
+    if !connected { return "unidentified"; }
     if stations.is_empty() && nonempty { return "query_failed"; }
     let Some(mac) = mac else { return "unidentified"; };
     match stations.iter().find(|(m,_)| m==mac) {
@@ -668,8 +668,21 @@ async fn reconnect(a: &Arc<Admin>, device: Option<String>, automatic_epoch: Opti
     }.map_err(|e| e.to_string())
 }
 async fn forget(a: &Arc<Admin>, device: &str) -> Result<(), String> {
+    let _manual = a.automatic.manual();
+    let observed = a.hub.phones.epoch();
+    let _guard = a.hub.phones.operation.lock().await;
+    if !a.hub.phones.is_current(observed) {
+        return Err("手机选择已改变，请刷新后重试".into());
+    }
     if current_phone(a).as_deref() == Some(device) {
         return Err("正在投屏的 iPhone 不能忘记，先切到另一台".into());
+    }
+    // Close admission before RemoveDevice. Otherwise Phones::forget can reject after BlueZ
+    // has already deleted the bond, and a concurrent invitation can use half-forgotten state.
+    if a.hub.phones.snapshot().device.as_deref() == Some(device) {
+        let epoch = a.hub.pause_phone_if_current(observed).map_err(|e|e.to_string())?;
+        a.manager.supersede_new_pairing(None);
+        crate::phone_flow::stop_locked(&a.manager,&a.hub,epoch).await.map_err(|e|e.to_string())?;
     }
     a.manager.forget(device).await.map_err(|e| e.to_string())?;
     a.hub.phones.forget(device).map_err(|e| format!("蓝牙已忘记，但 CarPlay 配对记录尚未保存：{e}"))?;
@@ -980,6 +993,22 @@ async fn summary_get(State(a): State<Arc<Admin>>, h: HeaderMap, Query(q): Query<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn forgetting_a_selected_phone_without_a_session_closes_admission_before_deleting_either_pairing() {
+        let (manager,server,hub,dir)=crate::bluetooth::recovery_tests::admin_fixture().await;
+        let a=Admin::new(manager.clone(),hub.clone(),"https://test.invalid".into(),dir.path().join("cowplay.uci"),dir.path().join("config"),dir.path().to_owned(),"cert".into(),"key".into(),"127.0.0.1:8080".parse().unwrap(),"127.0.0.1:7000".parse().unwrap(),None,(800,480)).unwrap();
+        let device=manager.selected_phone().unwrap();
+        let current=hub.phones.snapshot();
+        assert!(hub.phones.handoff(current.epoch,&device));
+        assert!(!hub.has_phone_session());
+        hub.phones.save(&hub.phones.snapshot(),b"synthetic-controller",&[3;32]).unwrap();
+        forget(&a,&device).await.expect("selected but not streaming must be forgotten consistently");
+        assert!(!hub.phones.snapshot().admission);
+        assert!(hub.phones.snapshot().device.is_none());
+        assert!(manager.selected_phone().is_none());
+        assert!(hub.phones.lookup(&current,b"synthetic-controller").is_none());
+        drop(server);
+    }
     #[cfg(feature = "tesla")]
     #[tokio::test]
     async fn tesla_settings_reuse_screen_authorization_without_a_management_token() {
@@ -1102,7 +1131,13 @@ mod tests {
         assert_eq!(station_status(&stations,None,true,true),"unidentified");
         assert_eq!(station_status(&stations,Some("00:11:22:33:44:66"),true,true),"station_missing");
         assert_eq!(station_status(&[],None,true,true),"query_failed");
-        assert_eq!(station_status(&[],None,false,false),"disconnected");
+        assert_eq!(station_status(&[],None,false,false),"unidentified");
+    }
+    #[test]
+    fn stations_before_carplay_control_do_not_prove_the_phone_is_disconnected() {
+        let stations=parse_station_dump("Station 00:11:22:33:44:55 (on wlan0)\nStation 00:11:22:33:44:66 (on wlan0)\n");
+        assert_eq!(stations.len(),2);
+        assert_eq!(station_status(&stations,None,false,true),"unidentified","CarPlay has no peer yet; either associated station could be the iPhone");
     }
     #[test]
     fn wifi_sampling_cannot_fall_back_to_an_unrelated_access_point() {

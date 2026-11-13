@@ -36,6 +36,19 @@ try{
   await b.wait(()=>value("document.body.textContent.includes('蓝牙名称暂时未知')"),'missing hardware readback stays unknown');
   assert.equal(await value("document.body.textContent.includes('“cowplay”')"),false);
   checks.push('HCI name takes precedence and failed hardware readback cannot fall back to the brand or Alias');
+  for(const route of ['/pair','/car']) {
+    await fixture({mode:'connecting',auth:true,phase:'Pairing',open:true,device:NEW,newPhone:null,pairingError:null,link:{bluetooth:'ok',wifi:'idle',carplay:'fail',error:{step:'carplay',title:'合成 CarPlay 信任验证失败',hint:'在 iPhone 中忽略此车后重新配对',ts_ms:Date.now()}},clear:true});
+    await load(route,route==='/car'?1280:390,route==='/car'?720:844);
+    await b.wait(()=>value("document.body.textContent.includes('合成 CarPlay 信任验证失败')"),route+' trust failure outranks unfinished pairing');
+    assert.equal(await value("[...document.querySelectorAll('h1,h2')].some(e=>e.textContent.includes('正在保存配对'))"),false);
+    checks.push(route+' preserves a real connection failure even with an unfinished pairing snapshot');
+  }
+  await fixture({mode:'connecting',auth:true,phase:'closed',open:false,device:null,newPhone:null,currentPhone:null,pairingError:null,link:{bluetooth:'ok',wifi:'idle',carplay:'fail',error:{step:'carplay',title:'合成 CarPlay 信任验证失败',hint:'在 iPhone 中忽略此车后重新配对',ts_ms:Date.now()}},clear:true});
+  await load('/pair');
+  await b.wait(()=>value("document.body.textContent.includes('合成 CarPlay 信任验证失败')"),'failure after page reload');
+  await click('重新连接');
+  await b.wait(async()=> (await commands()).some(c=>c.cmd==='connect'&&c.id==='/org/bluez/hci0/dev_00_11_22_33_44_66'),'manual retry explicitly names the saved phone');
+  checks.push('phone retry without a pairing-window device still sends an explicit phone selection');
   await fixture({adapterName:'cowplay',adapter:null,adapterError:null,open:false});
   await fixture({mode:'connecting',auth:true,phase:'closed',clear:true});await load('/pair');
   await click('日志与调试信息');
@@ -101,6 +114,16 @@ try{
     assert.equal((await commands()).filter(c=>c.cmd==='disconnect').length,0);
     checks.push(route+' directly switches away from a connecting phone without manual disconnect');
   }
+  await fixture({mode:'handoff',auth:true,stopped:true,phase:'closed',open:false,device:null,newPhone:null,pairingError:null,clear:true});
+  const stoppedState=await (await fetch(service.origin+'/api/state')).json();
+  assert.equal(stoppedState.stopped,true);assert.equal(stoppedState.hub.phone,true,'explicitly retain the old session flag in this stopped snapshot');
+  await load('/car?stale-stopped',1280,720);
+  await b.wait(()=>value("document.body.dataset.scene==='stopped'"),'acknowledged stop');
+  await value("document.querySelector('#c-body .choice.add').click()");
+  await b.wait(async()=>(await commands()).some(c=>c.cmd==='openPairWindow'),'add despite a stale session flag');
+  assert.equal(await value("!!document.querySelector('.action-confirmation[open]')"),false);
+  assert.equal((await commands()).filter(c=>c.cmd==='openPairWindow').length,1);
+  checks.push('acknowledged stop outranks a stale live-session flag and adding opens exactly once');
   assert.deepEqual(b.errors,[]);console.log(JSON.stringify({checks,shots,errors:b.errors},null,2));
 }catch(e){console.log(JSON.stringify({error:String(e),text:await value('document.body.innerText'),shot:await b.shot('connection-diagnostics-failure')}));throw e}
 finally{await b.close();await service.close()}

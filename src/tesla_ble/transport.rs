@@ -88,6 +88,14 @@ impl Link {
             stage: "ble_scan_failed",
         };
         if let Err(error) = link.prepare(name, stop).await {
+            // Keep actionable causes, without logging VIN-derived names, addresses or payloads.
+            let reason = match error.to_string().as_str() {
+                "Tesla BLE requires powered adapter without another discovery" => "adapter_not_ready_or_busy",
+                "Tesla BLE target not found" => "target_not_found",
+                "Tesla BLE discovery cancelled" | "Tesla BLE cancelled before scan" | "Tesla BLE cancelled before connect" => "cancelled",
+                _ => if error.downcast_ref::<zbus::Error>().is_some() {"dbus_call_failed"} else {"transport_failed"},
+            };
+            f50_server::diag_log!(Warn,"tesla","Tesla BLE setup failed stage={} reason={reason}",link.stage);
             let cleanup = link.close().await;
             if cleanup.is_err() {
                 return Err(Box::new(Failure {
@@ -95,7 +103,6 @@ impl Link {
                     cleanup_uncertain: true,
                 }));
             }
-            let _ = error;
             return Err(Box::new(Failure {
                 stage: link.stage,
                 cleanup_uncertain: false,

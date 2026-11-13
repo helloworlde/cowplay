@@ -533,6 +533,13 @@ impl Hub {
         *self.pair_setup_until.lock().unwrap()=None;
         Ok(epoch)
     }
+    /// Standby must not turn a terminal trust failure into permission to retry the same phone.
+    pub fn pause_phone_automatically(&self,expected:u64)->std::io::Result<u64> {
+        let epoch=self.phones.pause_automatically(expected)?;
+        self.revoke_ultra_climate_control();
+        *self.pair_setup_until.lock().unwrap()=None;
+        Ok(epoch)
+    }
     pub fn take_planned_restart(&self) -> bool {
         self.planned_restart.swap(false, Ordering::AcqRel)
     }
