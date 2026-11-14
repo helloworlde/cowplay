@@ -5,7 +5,7 @@ import {startFixture} from './lib/ui-fixture.mjs';
 const calls=[],shots=[];
 const reading=value=>({value,received_ms:Date.now(),sample_received_ms:Date.now(),sampled_ms:Date.now(),sampled_time_trusted:true});
 const state={configured:false,enabled:false,connected:false,phase:'unconfigured',pairing:'idle',pairing_deadline_ms:null,vin:null,vin_masked:null,key_ready:false,public_key_fingerprint:null,read_only:true,vehicle:{connected:false,phase:'unconfigured',values:{soc_pct:null,range_km:null,tires_kpa:[null,null,null,null]},telemetry:{soc_pct:null,range_km:null,tires_kpa:[null,null,null,null]}},climate:{authorized:false,key_ready:false,public_key_fingerprint:null,phase:'idle',state:null,received_ms:null,fresh:false,last_command_status:'idle'},ultra:{enabled:true,channels:[true,false],session:7,climate_control:{context:3,available:false,allowed:false}}};
-let origin='',rejectAccess=false,holdStatus=false,heldStatus=null;
+let origin='',rejectAccess=false,holdStatus=false,heldStatus=null,pairCompletesImmediately=false;
 const service=await startFixture({tesla:async(method,args,headers)=>{
  calls.push({method,args});
  assert.equal(headers.authorization,undefined,'Tesla settings reuse the browser cookie without another credential');
@@ -13,7 +13,7 @@ const service=await startFixture({tesla:async(method,args,headers)=>{
  if(headers.origin!==origin)return {status:403,body:{error:'合成来源拒绝'}};
  if(method==='tesla_status'&&holdStatus){holdStatus=false;const body={...structuredClone(state),test_late_status:true};return new Promise(resolve=>heldStatus=()=>resolve({body}));}
  if(method==='tesla_configure'){state.configured=state.key_ready=true;state.enabled=args.enabled;state.vin=args.vin??state.vin;state.vin_masked=state.vin.slice(0,3)+'••••••••••'+state.vin.slice(13);state.public_key_fingerprint='SYNTHETIC-PUBLIC-FINGERPRINT';state.phase=args.enabled?'not_authorized':'disabled';}
- if(method==='tesla_pair'){state.phase=state.pairing='pairing';state.pairing_deadline_ms=Date.now()+90000;}
+ if(method==='tesla_pair'){state.phase=pairCompletesImmediately?'reading':'pairing';state.pairing=pairCompletesImmediately?'succeeded':'pairing';state.pairing_deadline_ms=pairCompletesImmediately?null:Date.now()+90000;}
  if(method==='tesla_cancel'){state.phase='pairing_cancelled';state.pairing='cancelled';}
  if(method==='tesla_connect'){
   state.connected=state.vehicle.connected=true;state.phase=state.vehicle.phase='reading';
@@ -48,8 +48,33 @@ try{
  assert.deepEqual(calls.find(x=>x.method==='tesla_configure').args,{vin:'SYNTH000000000001',enabled:true});
  assert.equal(await b.evaluate("document.querySelector('#tesla-vin').value"),'SYNTH000000000001','saved VIN must remain filled after save');
  await click('#tesla-pair');await confirm();await b.wait(()=>b.evaluate("document.querySelector('#tesla-phase').textContent.includes('等待车内')"),'vehicle confirmation pending');await shot('01-tesla-pairing-1254x784');
- await click('#tesla-cancel');await confirm();state.pairing='idle';state.phase='pairing_succeeded';await click('#tesla-refresh');
- await click('#tesla-panel-vehicle');await b.wait(()=>b.evaluate("document.querySelector('#tesla-settings').dataset.panel==='vehicle'"),'vehicle management pane');await click('#tesla-connect');await confirm();await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-0').textContent.includes('68')"),'vehicle readings rendered');await shot('02-tesla-management-1254x784');
+ await click('#tesla-cancel');await confirm();await b.wait(()=>b.evaluate("document.querySelector('#tesla-phase').textContent.includes('已取消')"),'cancelled pairing remains visible');
+ assert.equal(await b.evaluate("document.querySelector('#tesla-settings').dataset.panel"),'pair','cancellation must not finish the pairing page');
+ await click('#tesla-pair');await confirm();
+ const connectsBeforePairing=calls.filter(x=>x.method==='tesla_connect').length;
+ state.pairing='succeeded';state.pairing_deadline_ms=null;state.connected=state.vehicle.connected=true;state.phase=state.vehicle.phase='reading';
+ state.vehicle.values={soc_pct:68,range_km:320,tires_kpa:[250,251,252,253]};state.vehicle.telemetry={soc_pct:reading(68),range_km:reading(320),tires_kpa:[250,251,252,253].map(reading)};
+ await click('#tesla-refresh');
+ await b.wait(()=>b.evaluate("document.querySelector('#tesla-settings').dataset.panel==='vehicle'"),'successful pairing automatically opens vehicle management without a transient success phase');
+ await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-0').textContent.includes('68')"),'automatic vehicle readings rendered');
+ assert.equal(calls.filter(x=>x.method==='tesla_connect').length,connectsBeforePairing,'pair completion must not send another Connect');
+ await click('#tesla-panel-pair');await b.wait(()=>b.evaluate("document.querySelector('#tesla-pair-done').textContent==='完成，查看车辆'"),'durable pairing result keeps the completion action');
+ await click('#tesla-refresh');await b.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+ assert.equal(await b.evaluate("document.querySelector('#tesla-settings').dataset.panel"),'pair','returning to pairing must remain usable');
+ assert.equal(await b.evaluate("document.querySelectorAll('.tesla-chip')[1].textContent"),'已配对');
+ assert.equal(await b.evaluate("document.querySelectorAll('.tesla-chip')[2].textContent"),'已连接','completed pairing must not hide the live connection step');
+ state.phase='not_authorized';await click('#tesla-refresh');await b.wait(()=>b.evaluate("document.querySelectorAll('.tesla-chip')[1].textContent==='下一步'"),'current authorization failure outranks an earlier successful pairing');
+ assert.equal(await b.evaluate("document.querySelector('#tesla-pair-done').textContent"),'返回车辆管理');
+ state.phase='reading';await click('#tesla-refresh');
+ await click('#tesla-pair');await confirm();await input('#tesla-vin','SYNTH000000000002');
+ state.pairing='succeeded';state.phase='reading';state.pairing_deadline_ms=null;await click('#tesla-refresh');await b.wait(()=>b.evaluate("document.querySelector('#tesla-phase').textContent.includes('正在读取车辆数据')"),'pair completed while editing another vehicle');
+ assert.equal(await b.evaluate("document.querySelector('#tesla-settings').dataset.panel"),'pair');
+ assert.equal(await b.evaluate("document.querySelector('#tesla-vin').value"),'SYNTH000000000002','automatic completion must preserve a different unsaved VIN');
+ await input('#tesla-vin','SYNTH000000000001');
+ pairCompletesImmediately=true;await click('#tesla-pair');await confirm();await b.wait(()=>b.evaluate("document.querySelector('#tesla-settings').dataset.panel==='vehicle'"),'immediately completed Pair response also finishes the pairing page');pairCompletesImmediately=false;
+ assert.equal(calls.filter(x=>x.method==='tesla_connect').length,connectsBeforePairing);
+ await click('#tesla-panel-pair');
+ await click('#tesla-pair-done');await b.wait(()=>b.evaluate("document.querySelector('#tesla-settings').dataset.panel==='vehicle'"),'completion opens vehicle management');await shot('02-tesla-management-1254x784');
  holdStatus=true;await click('#tesla-refresh');await b.wait(()=>!!heldStatus,'old connected status held');await click('#tesla-disconnect');await confirm();await b.wait(()=>b.evaluate("document.querySelector('.tesla-connection').textContent==='未连接'"),'disconnect updates outer vehicle summary');heldStatus();await b.wait(()=>b.evaluate('lateTeslaStatus'),'held old status delivered');await b.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');assert.equal(await b.evaluate("document.querySelector('.tesla-connection').textContent"),'未连接','old status cannot roll back the outer connection badge');assert.match(await b.evaluate("document.querySelector('#tesla-phase').textContent"),/断开/);
  await click('#tesla-connect');await confirm();await b.wait(()=>b.evaluate("document.querySelector('.tesla-connection').textContent==='已连接'"),'reconnected');
  const beforeRoute=calls.filter(x=>x.method==='tesla_disconnect').length;await click('#tesla-disconnect');await b.wait(()=>b.evaluate("!!document.querySelector('.action-confirmation[open]')"),'confirmation before changing native settings');await b.evaluate("location.hash='settings/audio';document.querySelector('.confirmation-accept').click()");await b.wait(()=>b.evaluate("!document.querySelector('.action-confirmation')"),'route clears confirmation');assert.equal(calls.filter(x=>x.method==='tesla_disconnect').length,beforeRoute,'confirm accepted after changing route must issue zero writes');await click('#settings-tab-tesla');await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-panel-controls')"),'return after cancelled confirmation');

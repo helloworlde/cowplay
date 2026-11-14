@@ -151,35 +151,41 @@ pub async fn connect(
     device: Option<&str>,
 ) -> crate::RuntimeResult<()> {
     let entry = hub.phones.snapshot();
-    let explicit = device.is_some();
-    if !explicit && (manager.pairing_open() || !hub.phones.snapshot().admission) {
-        return Err("请先完成当前配对，或在手机连接页选择要连接的手机".into());
-    }
-    let device = device
-        .map(str::to_owned)
-        .or_else(|| manager.selected_phone())
-        .ok_or("还没有保存的手机，请先配对新 iPhone")?;
-    manager.validate_phone(&device).await?;
-    current(hub, entry.epoch)?;
-    manager.supersede_new_pairing(Some(&device));
-    let snapshot = hub.phones.snapshot();
-    if snapshot.admission
-        && manager.selected_phone().as_deref() == Some(&device)
-        && hub.phone_verified.load(Ordering::Acquire)
-        && snapshot.device.as_deref() == Some(&device)
-    {
-        return Ok(());
-    }
-    let epoch = hub.pause_phone_if_current(entry.epoch)?;
-    let _guard = hub.phones.operation.lock().await;
-    stop_locked(manager, hub, epoch).await?;
-    let candidate = hub.phones.prepare(&device)?;
-    hub.phones
-        .select(candidate, epoch, || manager.select_phone(&device, epoch))?;
-    diag().link_step("bluetooth", "active", "正在连接所选 iPhone…");
-    let result = invite_with_retry(manager, hub, epoch).await;
-    current(hub, epoch)?;
-    if let Err(e) = &result {
+    // Failures before the invitation are also asynchronous command results. Keep the
+    // epoch owned by this operation so a late cleanup/validation error cannot replace a newer one.
+    let mut epoch = entry.epoch;
+    let result = async {
+        let explicit = device.is_some();
+        if !explicit && (manager.pairing_open() || !hub.phones.snapshot().admission) {
+            return Err("请先完成当前配对，或在手机连接页选择要连接的手机".into());
+        }
+        let device = device
+            .map(str::to_owned)
+            .or_else(|| manager.selected_phone())
+            .ok_or("还没有保存的手机，请先配对新 iPhone")?;
+        manager.validate_phone(&device).await?;
+        current(hub, entry.epoch)?;
+        manager.supersede_new_pairing(Some(&device));
+        let snapshot = hub.phones.snapshot();
+        if snapshot.admission
+            && manager.selected_phone().as_deref() == Some(&device)
+            && hub.phone_verified.load(Ordering::Acquire)
+            && snapshot.device.as_deref() == Some(&device)
+        {
+            return Ok(());
+        }
+        epoch = hub.pause_phone_if_current(entry.epoch)?;
+        let _guard = hub.phones.operation.lock().await;
+        stop_locked(manager, hub, epoch).await?;
+        let candidate = hub.phones.prepare(&device)?;
+        hub.phones
+            .select(candidate, epoch, || manager.select_phone(&device, epoch))?;
+        diag().link_step("bluetooth", "active", "正在连接所选 iPhone…");
+        let result = invite_with_retry(manager, hub, epoch).await;
+        current(hub, epoch)?;
+        result
+    }.await;
+    if let Err(e) = &result && hub.phones.is_current(epoch) && !e.to_string().contains(SUPERSEDED) {
         let text = e.to_string();
         let title = if text.contains("br-connection-key-missing") {
             "蓝牙绑定密钥不一致，需要重新配对".to_owned()

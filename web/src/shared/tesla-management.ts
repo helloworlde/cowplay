@@ -42,13 +42,13 @@ function metric(value: number | null | undefined, reading: Reading | null | unde
   if (reading?.sampled_ms == null && reading) return ['—', '采样时间未知'];
   return reading ? ['—', '已过期'] : ['—', '暂无读数'];
 }
-type StepChip = '' | '下一步' | '进行中' | '已连接' | '已授权';
-/** Only claims what the status proves; finished steps stay unmarked rather than guessed. */
+type StepChip = '' | '下一步' | '进行中' | '已配对' | '已连接' | '已授权';
+/** Pairing completion remains visible when the live connection moves to its next phase. */
 export function teslaSteps(s: TeslaStatus): StepChip[] {
   const needsPairing = ['not_authorized', 'authorization_failed', 'pairing_failed', 'pairing_timeout', 'pairing_cancelled'].includes(s.phase);
   const setup: StepChip = !s.configured || !s.key_ready || !s.enabled ? '下一步' : '';
-  const pair: StepChip = setup ? '' : s.pairing === 'pairing' ? '进行中' : needsPairing ? '下一步' : '';
-  const link: StepChip = setup || pair ? '' : s.vehicle?.connected && ['reading', 'vehicle_asleep', 'charge_paused', 'tires_paused', 'reads_paused'].includes(s.phase) ? '已连接' : s.enabled ? '下一步' : '';
+  const pair: StepChip = setup ? '' : s.pairing === 'pairing' ? '进行中' : needsPairing ? '下一步' : s.pairing === 'succeeded' ? '已配对' : '';
+  const link: StepChip = setup || pair === '进行中' || pair === '下一步' ? '' : s.vehicle?.connected && ['reading', 'vehicle_asleep', 'charge_paused', 'tires_paused', 'reads_paused'].includes(s.phase) ? '已连接' : s.enabled ? '下一步' : '';
   return [setup, pair, link, s.climate?.authorized ? '已授权' : '', s.ultra?.climate_control?.allowed ? '已授权' : ''];
 }
 export function freshnessSummary(connected: boolean, reasons: string[]): string {

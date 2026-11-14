@@ -1,6 +1,6 @@
 import {h} from '../shared/dom';
 import {api} from '../shared/api';
-import {teslaManagement, type TeslaStatus} from '../shared/tesla-management';
+import {teslaManagement, teslaSteps, type TeslaStatus} from '../shared/tesla-management';
 import {svg} from './ui';
 import {app} from './app';
 import './tesla.css';
@@ -19,12 +19,24 @@ export function createTeslaSettings() {
     if(clear)owner='';
   }
   function mount() {
-    const generation=++epoch;let pairDefault=false,shown:Panel|null=null;
+    const generation=++epoch;let pairDefault=false,pairRequested=false,shown:Panel|null=null;
     const call=async(method:string,args:unknown={})=>{
       if(!current(generation))throw new Error('Tesla 管理页面已离开，请返回后重试。');
-      return api(`/api/tesla/${method}`,{body:args});
+      const result=await api<Record<string, any>>(`/api/tesla/${method}`,{body:args});
+      if(current(generation)&&method==='tesla_pair')pairRequested=result.pairing==='pairing'||result.pairing==='succeeded';
+      return result;
     };
-    widget=teslaManagement(call,value=>{if(current(generation)){snapshot=value;paint();}});widget.element.classList.add('tesla-in-car');
+    widget=teslaManagement(call,value=>{
+      if(!current(generation))return;
+      const sameVehicle=snapshot?.vin===value.vin&&snapshot?.public_key_fingerprint===value.public_key_fingerprint;
+      const completed=teslaSteps(value)[1]==='已配对'&&(pairRequested||sameVehicle&&snapshot?.pairing==='pairing');
+      pairRequested=false;snapshot=value;
+      const vin=widget?.element.querySelector<HTMLInputElement>('#tesla-vin');
+      const enabled=widget?.element.querySelector<HTMLInputElement>('#tesla-enabled');
+      // Finish only this pairing flow; an old success must not dismiss a new vehicle draft.
+      if(completed&&panel()==='pair'&&vin?.value.trim().toUpperCase()===value.vin&&enabled?.checked===value.enabled)navigate('vehicle');
+      paint();
+    });widget.element.classList.add('tesla-in-car');
     const refresh=widget.element.querySelector<HTMLButtonElement>('#tesla-refresh')!;refresh.textContent='刷新状态';
     const steps=Array.from(widget.element.querySelectorAll<HTMLElement>('.tesla-step'));
     const details=widget.element.querySelector<HTMLElement>('.tesla-details')!;
@@ -48,7 +60,7 @@ export function createTeslaSettings() {
       if(snapshot){
         vin.textContent=snapshot.vin_masked??'尚未添加车辆';badge.textContent=snapshot.vehicle?.connected?'已连接':snapshot.enabled?'未连接':'已停用';badge.classList.toggle('connected',!!snapshot.vehicle?.connected);
         if(current==='pair'&&!snapshot.configured&&!pairDefault){const enabled=widget.element.querySelector<HTMLInputElement>('#tesla-enabled')!;enabled.checked=true;enabled.dispatchEvent(new Event('change',{bubbles:true}));pairDefault=true;}
-        back.textContent=snapshot.phase==='pairing_succeeded'?'完成，查看车辆':'返回车辆管理';
+        back.textContent=teslaSteps(snapshot)[1]==='已配对'?'完成，查看车辆':'返回车辆管理';
       }
     };
     element.replaceChildren(toolbar,summary,add,widget.element,back);paint();widget.start();

@@ -1652,6 +1652,70 @@ pub(crate) mod recovery_tests {
         state.active = Some(Active { epoch, stop: watch::channel(false).0, done: watch::channel(false).0 });
         epoch
     }
+    // These assertions observe the process-wide diagnostic link; use the existing
+    // test-process isolation pattern so unrelated connection tests cannot replace it.
+    fn isolated_connection_feedback(name: &str) -> bool {
+        let test = format!("bluetooth::recovery_tests::{name}");
+        if std::env::var("COWPLAY_CONNECTION_FEEDBACK_TEST").ok().as_deref() == Some(test.as_str()) { return false; }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test.as_str(), "--nocapture"])
+            .env("COWPLAY_CONNECTION_FEEDBACK_TEST", &test).output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        true
+    }
+    #[tokio::test]
+    async fn manual_connection_cleanup_failures_are_visible_and_retryable() {
+        if isolated_connection_feedback("manual_connection_cleanup_failures_are_visible_and_retryable") { return; }
+        for command in ["connect", "reconnect", "switchPhone"] {
+            let (manager,_server,remote,_other,hub,dir)=phones_fixture().await;
+            let admin=crate::admin::Admin::new(manager.clone(),hub.clone(),"https://test.invalid".into(),dir.path().join("cowplay.uci"),dir.path().join("config"),dir.path().to_owned(),"cert".into(),"key".into(),"127.0.0.1:8080".parse().unwrap(),"127.0.0.1:7000".parse().unwrap(),None,(800,480)).unwrap();
+            f50_server::diag::diag().link_step("bluetooth","active","previous connection");
+            remote.fail_disconnect.store(true,Ordering::SeqCst);
+            let reply=crate::console::run_cmd(&admin,crate::console::Cmd{cmd:command.into(),id:Some(PHONE.into()),generation:None}).await.unwrap();
+            assert_eq!(reply["accepted"],true);
+            wait_for(||f50_server::diag::diag().link().error.is_some()).await;
+            let link=f50_server::diag::diag().link();
+            assert_eq!(link.bluetooth,"fail","{command}");
+            assert!(link.error.unwrap().title.contains("synthetic cancellation failure"),"{command}");
+            assert_eq!(remote.calls.load(Ordering::SeqCst),0,"failed cleanup must not invite a phone");
+            assert!(!hub.phones.snapshot().admission);
+            remote.fail_disconnect.store(false,Ordering::SeqCst);
+            let retry=tokio::spawn({let m=manager.clone();let h=hub.clone();async move {crate::phone_flow::connect(&m,&h,Some(PHONE)).await}});
+            wait_for(||remote.calls.load(Ordering::SeqCst)>0).await;
+            assert!(f50_server::diag::diag().link().error.is_none(),"an explicit retry clears its earlier failure");
+            hub.pause_phone().unwrap();
+            assert!(retry.await.unwrap().is_err());
+            manager.quiesce(hub.phones.epoch()).await.unwrap();
+            assert_eq!(manager.saved_phones().await.unwrap().len(),2,"failure and retry preserve both bonds");
+        }
+    }
+    #[tokio::test]
+    async fn invalid_manual_target_is_reported_without_changing_the_selected_phone() {
+        if isolated_connection_feedback("invalid_manual_target_is_reported_without_changing_the_selected_phone") { return; }
+        let (manager,_server,_a,_b,hub,_dir)=phones_fixture().await;
+        f50_server::diag::diag().link_step("bluetooth","active","previous connection");
+        let before=hub.phones.snapshot();
+        let error=crate::phone_flow::connect(&manager,&hub,Some("/org/bluez/hci0/dev_00_11_22_33_44_99")).await.unwrap_err();
+        assert!(error.to_string().contains("所选手机未配对"));
+        assert!(f50_server::diag::diag().link().error.unwrap().title.contains("所选手机未配对"));
+        assert_eq!(hub.phones.epoch(),before.epoch);
+        assert_eq!(manager.selected_phone(),before.device);
+    }
+    #[tokio::test]
+    async fn superseded_cleanup_failure_cannot_overwrite_a_newer_connection_status() {
+        if isolated_connection_feedback("superseded_cleanup_failure_cannot_overwrite_a_newer_connection_status") { return; }
+        let (manager,_server,remote,_b,hub,_dir)=phones_fixture().await;
+        remote.fail_disconnect.store(true,Ordering::SeqCst);
+        remote.disconnect_delay_ms.store(100,Ordering::SeqCst);
+        let old=tokio::spawn({let m=manager.clone();let h=hub.clone();async move {crate::phone_flow::connect(&m,&h,Some(PHONE)).await}});
+        wait_for(||remote.disconnects.load(Ordering::SeqCst)>0).await;
+        hub.pause_phone().unwrap();
+        f50_server::diag::diag().link_step("bluetooth","active","newer connection");
+        assert!(old.await.unwrap().is_err());
+        let link=f50_server::diag::diag().link();
+        assert!(link.error.is_none());
+        assert_eq!(link.bluetooth_detail,"newer connection");
+    }
     #[tokio::test]
     async fn new_pairing_scans_classic_bluetooth_and_exposes_cowplay_name() {
         let (manager,server,_remote)=fixture().await;

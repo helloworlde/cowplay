@@ -87,8 +87,12 @@ try{
  const pending=(await request('tesla_status')).body;assert.ok(pending.pairing_deadline_ms>Date.now()&&pending.pairing_deadline_ms-Date.now()<=90000);
  await b.wait(()=>b.evaluate("document.querySelector('#tesla-phase')?.textContent.includes('配对超时')"),'real 90-second pairing deadline',95000);
  assert.equal((await fixture()).active,0);assert.equal((await request('tesla_status')).body.public_key_fingerprint,fingerprint);
- await action('#tesla-pair');await b.wait(async()=>(await fixture()).enrollments>=4,'success pairing started');await fixture({outcome:1});await phase('车辆已确认配对');
- await click('#tesla-panel-vehicle');await action('#tesla-connect');await phase('正在读取车辆数据');await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-0').textContent==='68 %'"),'real feed reading rendered');
+ const connectsBeforePairing=await b.evaluate("apiCalls.filter(x=>x==='tesla_connect').length");
+ await action('#tesla-pair');await b.wait(async()=>(await fixture()).enrollments>=4,'success pairing started');await fixture({outcome:1});
+ await b.wait(async()=>(await request('tesla_status')).body.pairing==='succeeded','durable vehicle pairing result');
+ await b.wait(()=>b.evaluate("document.querySelector('#tesla-settings').dataset.panel==='vehicle'"),'pairing automatically opens vehicle management');
+ await phase('正在读取车辆数据');await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-0').textContent==='68 %'"),'real feed reading rendered without another Connect');
+ assert.equal(await b.evaluate("apiCalls.filter(x=>x==='tesla_connect').length"),connectsBeforePairing,'automatic monitoring does not need a second Connect');
  assert.equal((await fixture()).active,1,'only one live GATT owner');
  checks.push('real manager handles zero-write cancellation, GATT cancellation/cleanup, failed authorization, real 90-second timeout, retry, success and connection');
  await click('#tesla-panel-controls');await action('#tesla-climate-pair');await b.wait(async()=>(await fixture()).enrollments>=5,'separate Driver enrollment bytes');await fixture({outcome:1});
