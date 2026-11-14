@@ -21,6 +21,18 @@ fn opened(bytes: &[u8]) -> Value {
 }
 fn iid(values: &Value, id: i64) -> Option<&Value> { values.as_dict()?.iter().find(|(key,_)| key.as_int()==Some(id)).map(|(_,v)|v) }
 
+#[test]
+fn unavailable_declared_measurements_are_invalid_not_unknown_characteristics() {
+    let probe=Probe::new();
+    for command in ["readRequest","registerRequest"] {
+        let response=probe.state.lock().unwrap().handle(Lane::High,&request(command,Value::Array([2306,4117,262,99999].map(Value::Int).to_vec())));
+        let response=opened(&response[0].1);
+        for id in [2306,4117] {assert_eq!(response.get("values").and_then(|v|iid(v,id)),Some(&Value::Null),"known unavailable measurement {id} must match updateNotify invalidation");}
+        assert_eq!(iid(response.get("errors").unwrap(),99999),Some(&Value::Int(-6727)),"a genuinely unknown characteristic stays an error");
+        assert_eq!(iid(response.get("errors").unwrap(),262),Some(&Value::Int(-6727)),"phone-owned navigation semantics are unchanged");
+    }
+}
+
 #[tokio::test]
 async fn core_monitor_readings_reach_native_read_only_gauges_and_expire_without_granting_control() {
     use f50_core::vehicle::{ClimateState, Gear, Reading, Update};
@@ -30,7 +42,7 @@ async fn core_monitor_readings_reach_native_read_only_gauges_and_expire_without_
     let ids=[1798,1799,2818,521];
     let read=||request("readRequest",Value::Array(ids.map(Value::Int).to_vec()));
     let missing=opened(&probe.state.lock().unwrap().handle(Lane::High,&read())[0].1);
-    for id in ids {assert_eq!(iid(missing.get("errors").unwrap(),id),Some(&Value::Int(-6727)),"no template measurement for {id}");}
+    for id in ids {assert_eq!(iid(missing.get("values").unwrap(),id),Some(&Value::Null),"no template measurement for {id}");}
     feed.apply(Update::Drive{speed_kph:Some(reading(0.0)),power_kw:Some(reading(-23.0)),odometer_km:Some(reading(160.9344)),gear:Some(reading(Gear::P))});
     feed.apply(Update::Climate(reading(ClimateState{inside_temp_celsius:Some(24.5),outside_temp_celsius:Some(-3.5),sampled_ms:Some(feed::now_ms()),..Default::default()})));
     probe.refresh().unwrap();
@@ -305,7 +317,7 @@ fn native_climate_rejects_unknown_stale_missing_and_mixed_controls() {
     let probe=Probe::with_feed(feed); let mut state=probe.state.lock().unwrap();
     let response=opened(&state.handle(Lane::High,&request("readRequest",Value::Array(vec![Value::Int(514),Value::Int(520),Value::Int(525)])))[0].1);
     assert_eq!(iid(response.get("values").unwrap(),520),Some(&Value::Real(21.0)));
-    assert!(response.get("errors").is_some(),"unsupported fan has no fabricated value");
+    assert_eq!(iid(response.get("values").unwrap(),525),Some(&Value::Null),"unsupported fan has no fabricated value");
 }
 
 #[tokio::test]
@@ -552,7 +564,7 @@ async fn encrypted_phone_reads_read_only_state_and_receives_live_cross_lane_upda
     assert!(opened(&invalidated[32..]).get("values").unwrap().as_dict().unwrap().contains(&(Value::Int(1538),Value::Null)),"loss of source invalidates the subscribed value");
     high.write_all(&high_cipher.encrypt(&package(ASYNC, COMMAND, 0, &request("readRequest",Value::Array(vec![Value::Int(1538)]))).unwrap()).unwrap()).await.unwrap();
     let missing=receive(&mut high,&mut high_cipher).await;
-    assert!(opened(&missing[32..]).get("errors").unwrap().as_dict().unwrap().contains(&(Value::Int(1538),Value::Int(-6727))));
+    assert!(opened(&missing[32..]).get("values").unwrap().as_dict().unwrap().contains(&(Value::Int(1538),Value::Null)));
     // Opening and revisiting climate without a vehicle must preserve both encrypted
     // channels, reject writes, and recover from an unavailable -> fresh -> lost feed.
     let climate_ids = [514, 519, 520, 533, 534];

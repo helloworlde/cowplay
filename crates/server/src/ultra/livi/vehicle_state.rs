@@ -1023,13 +1023,21 @@ impl VehicleState {
         update_notify(changed).into_iter().collect()
     }
 
+    fn readable_value(&self, iid: i64) -> Option<Value> {
+        self.values.get(&iid).cloned().or_else(|| {
+            // Match the existing updateNotify invalidation without claiming an
+            // undeclared field or changing phone-owned navigation semantics.
+            self.characteristic(iid).filter(|c|c.owner==Owner::Car && c.invalidable).map(|_|Value::Null)
+        })
+    }
+
     fn follow(&mut self, iids: &[Value], transaction: Value) -> Value {
         let mut held = Vec::new();
         let mut missing = Vec::new();
         for iid in iids.iter().filter_map(Value::as_int) {
             self.followed.insert(iid);
-            match self.values.get(&iid) {
-                Some(v) => held.push((Value::Int(iid), v.clone())),
+            match self.readable_value(iid) {
+                Some(v) => held.push((Value::Int(iid), v)),
                 None => missing.push((Value::Int(iid), Value::Int(NO_VALUE))),
             }
         }
@@ -1070,8 +1078,8 @@ impl VehicleState {
         let mut names = Vec::new();
         for iid in iids.iter().filter_map(Value::as_int) {
             names.extend(self.characteristic(iid).map(|c| c.name));
-            match self.values.get(&iid) {
-                Some(v) => held.push((Value::Int(iid), v.clone())),
+            match self.readable_value(iid) {
+                Some(v) => held.push((Value::Int(iid), v)),
                 None => missing.push((Value::Int(iid), Value::Int(NO_VALUE))),
             }
         }
