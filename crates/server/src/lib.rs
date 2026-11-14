@@ -1993,6 +1993,14 @@ mod wire_tests {
             "https://test.invalid".into(),
         );
         h.simulated.store(true, Ordering::Relaxed);
+        // A vehicle readback is deliberately left unanswered throughout video,
+        // heartbeat and touch delivery. The UI path must never await that I/O.
+        let now=vehicle::now_ms();
+        h.vehicle.publish_climate(true,Some(f50_core::vehicle::ClimateState{sampled_ms:Some(now),..Default::default()}),Some(now));
+        let mut vehicle_requests=h.vehicle.take_climate_requests().unwrap();
+        let (vehicle_grant,_)=tokio::sync::watch::channel(Some(h.vehicle.climate().context));
+        let _readback=h.vehicle.request_climate(h.vehicle.climate().context,Some(f50_core::vehicle::ClimateCommand::Power{on:true}),vehicle_grant.subscribe()).unwrap();
+        let delayed_vehicle=vehicle_requests.recv().await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = router(h.clone());
@@ -2049,7 +2057,7 @@ mod wire_tests {
             pts_us: 123456,
             key: true
         }));
-        let f = ws.next().await.unwrap().unwrap().into_data();
+        let f = tokio::time::timeout(Duration::from_secs(2),ws.next()).await.expect("video cannot wait for vehicle readback").unwrap().unwrap().into_data();
         assert_eq!(u64::from_le_bytes(f[3..11].try_into().unwrap()), 123456);
         // A closed browser decoder needs its configuration again, even if its bytes
         // are unchanged. A keyframe alone cannot reconstruct that decoder.
@@ -2075,7 +2083,8 @@ mod wire_tests {
         ))
         .await
         .unwrap();
-        match control.recv().await.unwrap() {
+        assert!(!delayed_vehicle.reply.is_closed(),"vehicle readback is still pending");
+        match tokio::time::timeout(Duration::from_secs(2),control.recv()).await.expect("touch cannot wait for vehicle readback").unwrap() {
             Control::Touch(b) => {
                 assert_eq!(u16::from_le_bytes([b[2], b[3]]), 799);
                 assert_eq!(u16::from_le_bytes([b[4], b[5]]), 479)

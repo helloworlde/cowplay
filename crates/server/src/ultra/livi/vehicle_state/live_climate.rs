@@ -3,43 +3,24 @@ use f50_core::vehicle::{ClimateCommand, ClimateState};
 
 impl VehicleState {
     pub(super) fn with_live_climate(mut self) -> Self {
-        let mut accessory = climate();
-        accessory
-            .services
-            .retain(|s| [513, 518, 532, 523, 529, 540, 544].contains(&s.iid));
-        for service in &mut accessory.services {
-            service
-                .characteristics
-                .retain(|c| [HVAC_ON, MAX_DEFROST, 519, 520, 521, 522, 533, 534, 536, 524, 525, 531, AUTO_CLIMATE, 541, 542, 545, 546].contains(&c.iid));
-            for c in &mut service.characteristics {
-                if [521,524,525,AUTO_CLIMATE,541,545].contains(&c.iid) {
-                    // Tesla supplies one common cabin sensor. Do not advertise a
-                    // second, independently measured passenger cabin temperature.
-                    c.initial = None;
-                    c.invalidable = true;
-                    c.owner = Owner::Car;
-                }
-                if c.iid == MAX_DEFROST { c.initial = Some(Value::Bool(false)); }
-                if [HVAC_ON, 519, 520, 533, 534].contains(&c.iid) {
-                    // Native controls need usable selections even before a vehicle
-                    // connects. These are UI presets, never published to the Feed.
-                    c.initial = Some(match c.iid {
-                        HVAC_ON => Value::Bool(false),
-                        519 | 533 => Value::Bool(true),
-                        _ => Value::Real(21.0),
-                    });
-                }
-                if [519, 533].contains(&c.iid) {
-                    // Zone availability describes the UI, not Tesla HVAC power.
-                    // Turning HVAC off or disconnecting must not disable the panel.
-                    c.owner = Owner::Car;
-                    c.mutable = false;
-                }
+        // Native Climate builds its view from the complete service graph. Keep
+        // the pinned upstream shape, including unavailable capabilities; only
+        // the controls backed by Tesla commands are writable.
+        let mut accessories=vec![climate(),seats()];
+        for c in accessories.iter_mut().flat_map(|a|&mut a.services).flat_map(|s|&mut s.characteristics) {
+            if [HVAC_ON,MAX_DEFROST,520,534].contains(&c.iid) {
+                c.initial=Some(match c.iid {HVAC_ON|MAX_DEFROST=>Value::Bool(false),_=>Value::Real(21.0)});
+            } else if [519,533].contains(&c.iid) {
+                c.owner=Owner::Car;c.mutable=false;c.initial=Some(Value::Bool(true));
+            } else if [521,524,525,AUTO_CLIMATE,541,545].contains(&c.iid) {
+                c.owner=Owner::Car;c.initial=None;c.invalidable=true;
+            } else if c.owner!=Owner::Car || c.iid==535 {
+                c.owner=Owner::Car;c.initial=None;c.invalidable=true;c.disabled=true;
             }
         }
-        self.values
-            .extend(initial_values(std::slice::from_ref(&accessory)));
-        self.accessories.push(accessory);
+        self.values.extend(initial_values(&accessories));
+        let before=self.accessories.iter().position(|a|a.iid==VEHICLE_RESOURCES).unwrap_or(self.accessories.len());
+        self.accessories.splice(before..before,accessories);
         self
     }
     pub fn set_live_climate(&mut self, state: Option<&ClimateState>) -> Vec<(Lane, Vec<u8>)> {

@@ -14,7 +14,7 @@ const phaseTable=file=>{const m=/phases(?::[^=]+)? = (\{[\s\S]*?\});/.exec(fs.re
 assert.deepEqual(phaseTable(path.join(resources,'view/cowplay/tesla.js')),phaseTable(path.join(root,'web/src/shared/tesla-management.ts')),'LuCI and web Tesla phase wording are identical');
 const rpcSchema=JSON.parse(fs.readFileSync(path.join(root,'luci-app-cowplay/root/usr/libexec/rpcd/cowplay'),'utf8').split('\n').find(line=>line.startsWith('{"status"')));
 assert.deepEqual(rpcSchema.tesla_ultra_control,{enabled:false,session:0,context:0,max_defrost:false},'rpcd accepts the explicit scope carried by the real LuCI form');
-checks.push('LuCI and web Tesla phase dictionaries are identical');let stage='';let fail='',failMessage='合成请求失败',holdStatus=false,held=[],holdCommand=false,heldCommands=[],readonly=false;
+checks.push('LuCI and web Tesla phase dictionaries are identical');let stage='';let holdHostStatus=false,heldHost=[];let fail='',failMessage='合成请求失败',holdStatus=false,held=[],holdCommand=false,heldCommands=[],readonly=false;
 const reading=value=>({value,received_ms:Date.now(),sample_received_ms:Date.now(),sampled_ms:Date.now(),sampled_time_trusted:true});
 const state={configured:true,enabled:true,connected:true,phase:'reading',pairing:'idle',pairing_deadline_ms:null,vin:'SYNTH000000000001',vin_masked:'SYNTH••••••••0001',key_ready:true,public_key_fingerprint:'SYNTHETIC-PUBLIC-FINGERPRINT',read_only:true,climate_authorized:false,vehicle:{enabled:true,connected:true,phase:'reading',values:{soc_pct:68,range_km:320,tires_kpa:[250,251,252,253]},telemetry:{soc_pct:reading(68),range_km:reading(320),tires_kpa:[250,251,252,253].map(reading)}},climate:{authorized:false,key_ready:true,public_key_fingerprint:'SYNTHETIC-DRIVER-PUBLIC-FINGERPRINT',phase:'idle',state:null,received_ms:null,fresh:false,last_command_status:'idle'}};
 state.ultra={enabled:true,channels:[true,false],session:7,climate_control:{context:3,available:false,allowed:false}};
@@ -25,7 +25,7 @@ function climateReading(){state.ultra.climate_control.available=true;Object.assi
 async function invoke(method,args,transport){
  calls.push({method,args:copy(args),transport});
  if(fail===method)throw Error(failMessage);
- if(method==='status')return copy(host);
+ if(method==='status'){const snapshot=copy(host);if(holdHostStatus)return new Promise(resolve=>heldHost.push(()=>resolve(snapshot)));return snapshot;}
  if(method==='tesla_status'){const snapshot=copy(state);if(holdStatus)return new Promise(resolve=>held.push(()=>resolve(snapshot)));return snapshot;}
  if(method==='tesla_configure'){if(args.vin&&!/^[A-HJ-NPR-Z0-9]{17}$/.test(args.vin)||!args.vin&&!state.configured)throw Error('合成后端拒绝无效 VIN');state.enabled=args.enabled;state.configured=true;state.key_ready=true;if(args.vin){state.vin=args.vin;state.vin_masked=args.vin.slice(0,3)+'••••••••••'+args.vin.slice(13);}state.phase=state.enabled?'not_authorized':'disabled';}
  if(method==='tesla_pair'){state.pairing='pairing';state.phase='pairing';state.pairing_deadline_ms=Date.now()+90000;}
@@ -67,13 +67,16 @@ try{
  for(const surface of runtime?['manage','luci']:['manage']){
   stage=surface+' first configuration';
   Object.assign(state,{configured:false,enabled:false,key_ready:false,connected:false,phase:'unconfigured',vin:null,vin_masked:null,pairing:'idle'});state.vehicle.connected=false;
+  if(surface==='luci')holdHostStatus=true;
   await open(surface);
   if(surface==='manage'){await input('input[aria-label="管理令牌"]','ab'.repeat(32));await b.evaluate("document.querySelector('form').requestSubmit()");}
   await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-vin')&&!document.querySelector('#tesla-save').disabled"),'unconfigured form');
+  if(surface==='luci'){await b.wait(()=>heldHost.length>0,'noncritical initial host fetch starts');assert.ok(await b.evaluate("!!document.querySelector('#tesla-vin')"),'initial Tesla UI is visible while host request is pending');checks.push('LuCI: initial Tesla form renders before unrelated host I/O');}
   const initialWrites=writes();await input('#tesla-vin','INVALID');await click('#tesla-save');await b.wait(()=>b.evaluate("document.querySelector('#tesla-feedback').textContent.includes('17 位 VIN')"),'invalid VIN stays editable');assert.equal(writes(),initialWrites);
   await input('#tesla-vin','synth000000000001');await click('#tesla-save');await decision(surface,false);assert.equal(writes(),initialWrites);assert.equal(await b.evaluate("document.querySelector('#tesla-vin').value"),'synth000000000001');
   await click('#tesla-save');await decision(surface,true);await b.wait(()=>state.configured,'VIN actually saved');await b.wait(()=>b.evaluate("document.querySelector('#tesla-vin').value==='SYNTH000000000001'"),'saved VIN remains filled');
   assert.deepEqual(calls.filter(c=>c.method==='tesla_configure').at(-1).args,{vin:'SYNTH000000000001',enabled:false});assert.match(await text('#tesla-saved-vin'),/SYN.*0001/);assert.match(await text('#tesla-feedback'),/未启用/);assert.equal(await b.evaluate("document.querySelector('#tesla-pair').disabled"),true);
+  if(surface==='luci'){holdHostStatus=false;for(const release of heldHost.splice(0))release();await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-independent-management')&&!document.querySelector('#tesla-independent-management').closest('p').hidden"),'host metadata recovers after a mutation retires its initial request');}
   await open(surface);if(surface==='manage'){await input('input[aria-label="管理令牌"]','ab'.repeat(32));await b.evaluate("document.querySelector('form').requestSubmit()");}await b.wait(()=>b.evaluate("document.querySelector('#tesla-saved-vin')?.textContent.includes('0001')"),'saved VIN survives page reload');assert.equal(await b.evaluate("document.querySelector('#tesla-vin').value"),'SYNTH000000000001');
   await click('#tesla-enabled');await click('#tesla-save');await decision(surface,true);await b.wait(()=>b.evaluate("!document.querySelector('#tesla-pair').disabled"),'explicit enable unlocks next step');assert.equal(calls.filter(c=>c.method==='tesla_configure').at(-1).args.enabled,true);
   await click('#tesla-pair');await decision(surface,true);await b.wait(()=>state.pairing==='pairing','first pairing starts');await click('#tesla-cancel');await decision(surface,true);await b.wait(()=>b.evaluate("!document.querySelector('#tesla-pair').disabled"),'cancel allows retry');
@@ -90,6 +93,12 @@ try{
   assert.doesNotMatch(await text('#tesla-reading-8'),/-23/);assert.equal(writes(),writesBeforeCore,'showing core data sends no commands');
   monitorReadings();await refresh();checks.push(surface+': core mileage, speed, gear, regenerative power and temperatures render read-only; stale/unknown samples are hidden');
   assert.match(await b.evaluate('document.title'),/CowPlay/);assert.equal(await b.evaluate("!!document.querySelector('vite-error-overlay')"),false);assert.match(await text('#tesla-ultra-state'),/已启用.*高优先级已建立.*标准未建立/);
+  stage=surface+' cached Tesla refresh with a stalled host request';holdHostStatus=true;state.vehicle.values.soc_pct=69;state.vehicle.telemetry.soc_pct=reading(69);
+  await refresh();await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-0').textContent.includes('69')"),'Tesla readings render before unrelated host I/O finishes');
+  holdHostStatus=false;for(const release of heldHost.splice(0))release();state.vehicle.values.soc_pct=68;state.vehicle.telemetry.soc_pct=reading(68);await refresh();
+  checks.push(surface+': unrelated stalled host/Bluetooth status cannot delay cached Tesla rendering');
+  if(surface==='luci'){fail='status';await refresh();await b.wait(()=>b.evaluate("document.querySelector('#tesla-management .cw-pill').textContent.includes('未知')"),'host failure is visibly unknown');fail='';await refresh();}
+
   await input('#tesla-vin','SYNTH000000000001');const focus=await b.evaluate('document.activeElement.id');await refresh();
   await b.wait(()=>b.evaluate("document.querySelector('#tesla-vin').value==='SYNTH000000000001'&&document.activeElement.id==='tesla-vin'"),'draft/focus after polling');assert.equal(focus,'tesla-vin');
   for(const selector of ['#tesla-save','#tesla-pair','#tesla-connect','#tesla-disconnect','#tesla-climate-pair']){stage=surface+selector;const before=writes();await click(selector);await decision(surface,false);assert.equal(writes(),before,selector+' cancellation has zero requests');}
@@ -124,4 +133,4 @@ try{
  fail='tesla_status';failMessage='此构建未启用Tesla支持';await open('manage');await input('input[aria-label="管理令牌"]','ab'.repeat(32));await b.evaluate("document.querySelector('form').requestSubmit()");await b.wait(()=>b.evaluate("document.querySelector('#tesla-feedback')?.textContent==='此构建未启用Tesla支持'"),'noTesla error');assert.equal(await b.evaluate("[...document.querySelectorAll('#tesla-management button:not(#tesla-refresh),#tesla-management input')].every(control=>control.disabled)"),true);checks.push('noTesla 409 displays the backend error and disables every management/climate write control before any valid status');
  assert.deepEqual(b.errors,[]);console.log(JSON.stringify({checks,skipped,shots,errors:b.errors,warnings:b.warnings},null,2));
 }catch(error){console.log(JSON.stringify({error:String(error),stage,dom:await b.evaluate("({feedback:document.querySelector('#tesla-feedback')?.textContent,modal:document.body.className,buttons:[...document.querySelectorAll('#tesla-management button')].map(e=>[e.id,e.disabled])})"),shot:await b.shot('tesla-failure'),errors:b.errors}));throw error;}
-finally{for(const release of held.splice(0))release();for(const release of heldCommands.splice(0))release();await b.close();for(const peer of peers)peer.destroy();await new Promise(resolve=>server.close(resolve));}
+finally{for(const release of heldHost.splice(0))release();for(const release of held.splice(0))release();for(const release of heldCommands.splice(0))release();await b.close();for(const peer of peers)peer.destroy();await new Promise(resolve=>server.close(resolve));}

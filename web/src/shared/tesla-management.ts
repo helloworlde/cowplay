@@ -143,7 +143,7 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
     if (mutating) return;
     const current = epoch, read = ++readEpoch;
     try {
-      const [result] = await Promise.all([call('tesla_status'), call('status').catch((): Record<string, any> => ({}))]);
+      const result = await call('tesla_status');
       if (disposed || current !== epoch || read !== readEpoch) return;
       if (typeof result.configured !== 'boolean' || !result.vehicle) throw Error('Tesla 状态不完整，请核对核心版本。');
       state = result as TeslaStatus; onStatus?.(state); render();

@@ -93,6 +93,7 @@ struct Characteristic {
     range: Option<(f64, f64, f64)>,
     units: Option<i64>,
     enabled: bool,
+    disabled: bool,
     large: bool,
     notifier: Option<i64>,
     invalidable: bool,
@@ -119,6 +120,7 @@ fn characteristic(
         range,
         units: None,
         enabled: false,
+        disabled: false,
         large: false,
         notifier: None,
         invalidable: owner == Owner::Phone && format != Format::Uint8,
@@ -243,8 +245,8 @@ impl Characteristic {
         if let Some(notifier) = self.notifier {
             d.push(("iidNotifier", Value::Int(notifier)));
         }
-        if self.enabled {
-            d.push(("disabled", Value::Bool(false)));
+        if self.disabled || self.enabled {
+            d.push(("disabled", Value::Bool(self.disabled)));
         }
         if let Some(units) = self.units {
             d.push(("units", Value::Int(units)));
@@ -380,6 +382,7 @@ pub struct VehicleState {
     before_max_ac: Option<Vec<(i64, Value)>>,
     controls: Vec<(i64, Control)>,
     radio_commands: Vec<RadioCommand>,
+    radio_control: bool,
     image_archive: Option<Vec<u8>>,
     images: BTreeSet<String>,
     history: Vec<HistoryEntry>,
@@ -393,10 +396,22 @@ impl VehicleState {
     /// Real Tesla surface: publish only measured values; never expose template gauges.
     pub fn live_profile(mut self)->Self {
         self = self.with_engines(Engines { electric: true, ..Default::default() });
-        self.accessories.retain(|a|matches!(a.name,"navigation"|"automaker settings"|"vehicle resources"|"fuel"|"trip computer"|"tires"|"electric engine"|"notification history"));
+        self.accessories.retain(|a|matches!(a.name,"navigation"|"automaker settings"|"vehicle resources"|"fuel"|"trip computer"|"tires"|"electric engine"|"notification history"|"audio"|"media"|"nowPlaying"));
         for accessory in &mut self.accessories {
             if accessory.name=="fuel" {accessory.services.retain(|s|s.iid!=1544);}
             for service in &mut accessory.services {service.characteristics.retain(|c|c.iid!=1539);}
+        }
+        // Keep native Radio's provider model even when no tuner is connected.
+        // Its upstream sources start disabled with empty station/current-item lists.
+        // Unsupported audio measurements must not inherit the 50% template.
+        self.radio_control=false;
+        for accessory in &mut self.accessories {
+            for c in accessory.services.iter_mut().flat_map(|s|&mut s.characteristics) {
+                if (accessory.name=="audio" && c.owner!=Owner::Car) || c.iid==FM_FREQUENCY {
+                    c.owner=Owner::Car;c.initial=None;c.invalidable=true;c.disabled=true;
+                    self.values.remove(&c.iid);
+                }
+            }
         }
         let present:BTreeSet<i64>=self.accessories.iter().flat_map(|a|&a.services).flat_map(|s|&s.characteristics).map(|c|c.iid).collect();
         self.values.retain(|iid,_|present.contains(iid));
@@ -461,6 +476,7 @@ impl VehicleState {
             before_max_ac: None,
             controls: radio_controls(),
             radio_commands: Vec::new(),
+            radio_control: true,
             image_archive: None,
             images: BTreeSet::new(),
             history: Vec::new(),
@@ -902,6 +918,10 @@ impl VehicleState {
                     zip.len()
                 );
                 answered.push((key.clone(), dict([("imageArchive", Value::Data(zip))])));
+                continue;
+            }
+            if !self.radio_control {
+                refused.push((key.clone(),Value::Int(NO_SUCH_COMMAND)));
                 continue;
             }
             println!("[cpVehicle] phone pressed {name}");

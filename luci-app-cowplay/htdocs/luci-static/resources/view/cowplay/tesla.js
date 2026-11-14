@@ -49,7 +49,7 @@ function freshnessSummary(connected, reasons) {
     return '车速、挡位与功率为 10 秒内采样，电量、续航、里程与温度为 30 秒内采样，胎压为 2 分钟内采样。';
 }
 return view.extend({
-    load: function() { return Promise.all([cp.call('tesla_status').catch(function(e) { return {error:e.message}; }),cp.call('status').catch(function(e) { return {error:e.message}; })]); },
+    load: function() { return cp.call('tesla_status').catch(function(e) { return {error:e.message}; }).then(function(data){return [data,{loading:true}];}); },
     context: function() { var s=this.data||{};return JSON.stringify([s.vin||s.vin_masked,s.public_key_fingerprint,s.enabled,(s.climate||{}).authorized,(s.ultra||{}).session,((s.ultra||{}).climate_control||{}).context,((s.ultra||{}).climate_control||{}).allowed]); },
     busy: function() { return this.data.pairing==='pairing'||['pairing','querying','command_pending'].indexOf((this.data.climate||{}).phase)>=0; },
     climateFresh: function() { var climate=this.data.climate||{},data=climate.state;return !!climate.fresh&&climate.received_ms!=null&&data&&data.sampled_ms!=null&&Math.max(Date.now()-climate.received_ms,Date.now()-data.sampled_ms)<=30000&&data.sampled_ms<=Date.now()+5000; },
@@ -63,7 +63,8 @@ return view.extend({
     update: function() {
         var s=this.data, v=s.vehicle||{}, values=v.values||{}, telemetry=v.telemetry||{}, self=this;
         this.version.textContent='无线 CarPlay 接收端 · '+(this.host.version||'—');
-        this.pill.textContent=this.host.error?'服务状态未知':'运行中 · '+Math.floor((this.host.uptime_s||0)/60)+' 分钟';
+        this.pill.textContent=this.host.error?'服务状态未知':this.host.loading?'主机状态读取中':'运行中 · '+Math.floor((this.host.uptime_s||0)/60)+' 分钟';
+        var origin=(this.host.network||{}).origin;this.managementEntry.hidden=!origin;if(origin)this.managementLink.href=origin+'/car#settings/tesla';
         if (!s.vehicle) { this.phase.textContent='无法读取 Tesla 当前状态';this.feedback.textContent=s.error||'Tesla 状态不完整，请核对核心版本。';this.sync();return; }
         var vehicleContext=JSON.stringify([s.vin||s.vin_masked,s.public_key_fingerprint,(s.climate||{}).public_key_fingerprint]);
         if(this.temperatureVehicle!==vehicleContext){this.temperatureVehicle=vehicleContext;this.temperatureDirty=false;this.driver.value=this.passenger.value='';}
@@ -92,8 +93,12 @@ return view.extend({
     refresh: async function() {
         if (this.disposed) return;
         this.update();if(this.mutating)return;var epoch=this.epoch,read=++this.readEpoch;
-        try { var result=await Promise.all([cp.call('tesla_status'),cp.call('status').catch(function(e) { return {error:e.message}; })]);if(this.disposed||epoch!==this.epoch||read!==this.readEpoch)return;if(typeof result[0].configured!=='boolean'||!result[0].vehicle)throw Error('Tesla 状态不完整，请核对核心版本。');this.data=result[0];this.host=result[1];this.update(); }
+        try { var result=await cp.call('tesla_status');if(this.disposed||epoch!==this.epoch||read!==this.readEpoch)return;if(typeof result.configured!=='boolean'||!result.vehicle)throw Error('Tesla 状态不完整，请核对核心版本。');this.data=result;this.update();this.refreshHost(epoch,read); }
         catch(e) { if(!this.disposed&&epoch===this.epoch&&read===this.readEpoch){this.phase.textContent='无法读取 Tesla 当前状态';this.feedback.textContent=e.message;} }
+    },
+    refreshHost: function(epoch,read) {
+        var key=epoch+':'+read;if(this.hostRequest===key)return;this.hostRequest=key;
+        var self=this;cp.call('status').then(function(host){if(!self.disposed&&epoch===self.epoch&&read===self.readEpoch){self.host=host;self.update();}}).catch(function(e){if(!self.disposed&&epoch===self.epoch&&read===self.readEpoch){self.host=Object.assign({},self.host,{error:e.message});self.update();}});
     },
     action: function(id,label,method,prompt,available,args) {
         var self=this,button=E('button',{id:id,type:'button',class:'btn cbi-button cw-btn',click:async function() {
@@ -112,11 +117,11 @@ return view.extend({
                 if(method==='tesla_configure')self.dirty=false;
                 self.feedback.textContent=method==='tesla_configure'?(result.enabled?'配置已保存。请在第 2 步开始车内配对；已有授权可在第 3 步连接。':'VIN 与本机密钥已保存，连接未启用。请勾选“启用 Tesla 连接”并保存，再开始车内配对。'):method==='tesla_climate_command'?'已返回单次命令结果，请查看车辆确认状态；页面不会推测车辆温度。':'请求已返回，结果以车辆实时状态为准。';self.update();
             } catch(e) { if(!self.disposed)self.feedback.textContent='操作结果未确认：'+e.message+'。请核对实时状态后重试。'; }
-            finally { self.mutating=false;if(!self.disposed){self.pending=false;self.sync();} }
+            finally { self.mutating=false;if(!self.disposed){self.pending=false;self.sync();if(self.host.loading)self.refreshHost(self.epoch,self.readEpoch);} }
         }},label);this.buttons.push({button:button,available:available});return button;
     },
     render: function(result) {
-        var self=this;this.data=result[0];this.host=result[1];this.epoch=0;this.readEpoch=0;this.pending=false;this.mutating=false;this.disposed=false;this.buttons=[];this.dirty=false;this.temperatureDirty=false;
+        var self=this;this.data=result[0];this.host=result[1];this.epoch=0;this.readEpoch=0;this.hostRequest=null;this.pending=false;this.mutating=false;this.disposed=false;this.buttons=[];this.dirty=false;this.temperatureDirty=false;
         this.vin=E('input',{id:'tesla-vin',type:'text',autocomplete:'off',autocapitalize:'characters',spellcheck:'false',maxlength:17,placeholder:'输入完整的 17 位 VIN','aria-label':'Tesla VIN'});
         this.enabled=E('input',{id:'tesla-enabled',type:'checkbox','aria-label':'启用 Tesla 连接'});
         this.vin.addEventListener('input',function(){self.dirty=true;});this.enabled.addEventListener('change',function(){self.dirty=true;});
@@ -147,14 +152,16 @@ return view.extend({
         var step=function(n,title,children){return E('section',{class:'cbi-section cw-section cw-tesla-step'},[E('h3',{},[E('span',{class:'cw-tesla-no','aria-hidden':'true'},String(n)),E('span',{class:'cw-grow'},title),self.chips[n-1]]),E('div',{class:'cbi-section-node'},children)]);};
         this.freshness=E('p',{id:'tesla-freshness',class:'cw-foot',role:'status'});
         this.version=E('small');this.pill=E('span',{class:'cw-pill'});
-        this.root=E('div',{class:'cw cw-tesla',id:'tesla-management'},shell.styles(this.host,true).concat([shell.header(this.version,E('div',{class:'cw-actions'},[this.pill,E('button',{id:'tesla-refresh',type:'button',class:'btn cbi-button cbi-button-neutral cw-btn',click:function(){self.refresh();}},'刷新状态')])),shell.navigation('tesla'),E('p',{class:'cw-intro'},'按步骤完成配置、车内配对和连接。离开此页后车辆连接保留。'),(this.host.network||{}).origin?E('p',{class:'cw-intro'},[E('a',{id:'tesla-independent-management',href:this.host.network.origin+'/car#settings/tesla',class:'btn cbi-button cbi-button-action cw-btn'},'在车机设置中管理 Tesla'),E('span',{},' 与画面、声音等设置位于同一界面，已授权屏幕可直接管理。')]):null,this.phase,this.feedback,!L.hasViewPermission()?note('当前 LuCI 会话只有读取权限，车辆管理与空调命令不可用。'):null,
+        this.managementLink=E('a',{id:'tesla-independent-management',class:'btn cbi-button cbi-button-action cw-btn'},'在车机设置中管理 Tesla');
+        this.managementEntry=E('p',{class:'cw-intro',hidden:true},[this.managementLink,E('span',{},' 与画面、声音等设置位于同一界面，已授权屏幕可直接管理。')]);
+        this.root=E('div',{class:'cw cw-tesla',id:'tesla-management'},shell.styles(this.host,true).concat([shell.header(this.version,E('div',{class:'cw-actions'},[this.pill,E('button',{id:'tesla-refresh',type:'button',class:'btn cbi-button cbi-button-neutral cw-btn',click:function(){self.refresh();}},'刷新状态')])),shell.navigation('tesla'),E('p',{class:'cw-intro'},'按步骤完成配置、车内配对和连接。离开此页后车辆连接保留。'),this.managementEntry,this.phase,this.feedback,!L.hasViewPermission()?note('当前 LuCI 会话只有读取权限，车辆管理与空调命令不可用。'):null,
             step(1,'车辆',[E('div',{class:'cw-card'},[row('已保存的车辆',this.savedVin)]),form]),
             step(2,'车内配对',[note('车辆停稳后开始，在车内屏幕确认本机公钥。只申请读取车辆数据的权限；失败不会清除已有授权。'),this.deadline,E('div',{class:'cw-actions'},[pair,cancel])]),
             step(3,'连接与读数',[E('div',{class:'cw-actions'},[connect,disconnect]),this.freshness,readings]),
             step(4,'空调控制（可选）',[this.climateStatus,this.climateValues,this.climateAge,E('div',{class:'cw-actions'},[query,upgrade]),note('升级授权需在车内确认，车辆授予的权限范围大于空调；页面只发送空调开关与双区温度，每条命令只发一次。'),E('div',{class:'cw-actions'},[on,off]),this.climateRange,field('驾驶位目标温度（°C）',this.driver),field('副驾目标温度（°C）',this.passenger),E('div',{class:'cw-actions'},[temperature])]),
             step(5,'CarPlay 原生空调（实验）',[this.ultra,E('div',{class:'cw-actions'},[nativeGrant,nativeRevoke]),note('需先完成第 4 步并读取空调状态，再允许当前 CarPlay 会话控制。换手机、重连或停服后需重新允许；真实车辆效果需现场验收。')]),
             E('details',{class:'cw-tesla-details'},[E('summary',{},'技术详情'),row('只读身份密钥',this.key),row('只读公钥指纹',this.fingerprint),row('只读车辆授权',this.permission),row('独立控制身份',this.driverKey),row('控制公钥指纹',this.driverFingerprint)])].filter(Boolean)));
-        this.update();window.addEventListener('pagehide',function(){self.dispose();},{once:true});return this.root;
+        this.update();this.refreshHost(this.epoch,this.readEpoch);window.addEventListener('pagehide',function(){self.dispose();},{once:true});return this.root;
     },
     handleSaveApply:null,handleSave:null,handleReset:null
 });

@@ -322,6 +322,13 @@ async fn duplex(socket: TcpStream, mut cipher: ControlCipher, probe: Arc<Probe>,
                     let size = u32::from_be_bytes(plain[..4].try_into().unwrap()) as usize;
                     if !(32..=MAX_PACKAGE).contains(&size) { return Err(failure("Ultra package size")); }
                     if plain.len() < size { break; }
+                    // A TCP read may contain many legal requests. Drain queued
+                    // output between packages instead of filling our own bounded
+                    // reply channel before returning to select!.
+                    while let Ok(message)=outgoing.try_recv() {
+                        let bytes=cipher.encrypt(&package(ASYNC,COMMAND,0,&message)?).map_err(failure)?;
+                        tokio::time::timeout(Duration::from_secs(3),wr.write_all(&bytes)).await??;
+                    }
                     let kind = u32::from_be_bytes(plain[4..8].try_into().unwrap());
                     if kind == SYNC {
                         let token = u64::from_be_bytes(plain[20..28].try_into().unwrap());
@@ -336,6 +343,13 @@ async fn duplex(socket: TcpStream, mut cipher: ControlCipher, probe: Arc<Probe>,
                         }
                     }
                     plain.drain(..size);
+                    // A TCP read may contain many legal requests. Drain queued
+                    // output between packages instead of filling our own bounded
+                    // reply channel before returning to select!.
+                    while let Ok(message)=outgoing.try_recv() {
+                        let bytes=cipher.encrypt(&package(ASYNC,COMMAND,0,&message)?).map_err(failure)?;
+                        tokio::time::timeout(Duration::from_secs(3),wr.write_all(&bytes)).await??;
+                    }
                 }
             }
             message = outgoing.recv() => {

@@ -8,6 +8,7 @@
   "modifications": [
     "Namespace imports; Rust 2021 compatible conditionals; fake-data wrapper and CowPlay encrypted transport",
     "Redact request payloads and notification text from logs; add isolated output regression; normalize trailing blank lines",
-    "Read-only live odometer, signed electric power and one shared cabin sensor; preserve measured-value expiry and separate Monitor data from Driver/native control authorization"
+    "Read-only live odometer, signed electric power and one shared cabin sensor; preserve measured-value expiry and separate Monitor data from Driver/native control authorization",
+    "Preserve complete native climate/media schemas with explicitly unavailable unsupported fields; reject unimplemented radio commands; drain same-lane replies between coalesced requests"
   ]
 }

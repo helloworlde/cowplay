@@ -39,7 +39,8 @@ async fn core_monitor_readings_reach_native_read_only_gauges_and_expire_without_
     for (id,value) in [(1798,Value::Int(161)),(1799,Value::Int(100)),(2818,Value::Real(-23.0)),(521,Value::Real(24.5))] {assert_eq!(iid(s.get("values").unwrap(),id),Some(&value));}
     let description=climate_description(&probe);
     assert_eq!(climate_characteristic(&description,521).get("writable"),Some(&Value::Bool(false)));
-    assert!(!description.get("services").unwrap().as_array().unwrap().iter().flat_map(|s|s.get("characteristics").unwrap().as_array().unwrap()).any(|c|c.get("iid").and_then(Value::as_int)==Some(535)),"do not invent a second cabin sensor");
+    assert_eq!(climate_characteristic(&description,535).get("disabled"),Some(&Value::Bool(true)),"the complete zone schema keeps an unavailable second sensor, never another measurement");
+    assert!(climate_characteristic(&description,535).get("initialValue").is_none());
     for id in ids {
         let written=opened(&probe.state.lock().unwrap().handle(Lane::High,&request("writeRequest",Value::Dict(vec![(Value::Int(id),Value::Int(1))])))[0].1);
         assert_eq!(iid(written.get("errors").unwrap(),id),Some(&Value::Int(-6727)));
@@ -168,6 +169,34 @@ async fn maximum_defrost_requires_explicit_scope_and_reauthorization_retires_que
     assert_eq!(iid(opened(&replies.recv().await.unwrap()).get("errors").unwrap(),517),Some(&Value::Int(-6727)));
     let power=probe.native_write(0,&write(514,43)).unwrap().unwrap().unwrap();
     assert_eq!(requests.recv().await.unwrap().command,Some(ClimateCommand::Power{on:true}),"legacy power control remains operable");drop(power);
+}
+
+#[test]
+fn native_application_contract_keeps_core_climate_and_empty_media_models() {
+    let probe=Probe::new();let description=climate_description(&probe);
+    for id in [514,515,516,517,519,520,521,522,524,525,526,528,530,533,534,535,536,538,541,545,549,554,559] {
+        assert!(description.get("services").unwrap().as_array().unwrap().iter().flat_map(|s|s.get("characteristics").unwrap().as_array().unwrap()).any(|c|c.get("iid").and_then(Value::as_int)==Some(id)),"native climate schema missing {id}");
+    }
+    for id in [515,516,526,528,535,538,549,554,559] {
+        let c=climate_characteristic(&description,id);
+        assert_eq!(c.get("writable"),Some(&Value::Bool(false)));assert_eq!(c.get("disabled"),Some(&Value::Bool(true)));
+        assert_eq!(c.get("supportsInvalid"),Some(&Value::Bool(true)));assert!(c.get("initialValue").is_none(),"no invented measurement for {id}");
+    }
+    let answers=probe.state.lock().unwrap().handle(Lane::High,&request("configRequest",Value::Null));
+    let config=opened(&answers[0].1);let accessories=config.get("values").unwrap().get("accessories").unwrap().as_array().unwrap();
+    for id in [2304,4096,4352] {assert!(accessories.iter().any(|a|a.get("iid").and_then(Value::as_int)==Some(id)),"native media schema missing {id}");}
+    let now=accessories.iter().find(|a|a.get("iid").and_then(Value::as_int)==Some(4352)).unwrap();
+    assert_eq!(now.get("services").unwrap().as_array().unwrap()[0].get("controls").unwrap().as_array().unwrap().len(),7,"native Radio retains its complete command contract");
+    let response=probe.state.lock().unwrap().handle(Lane::High,&request("controlRequest",Value::Dict(vec![(Value::Int(4360),dict([]))])));
+    assert_eq!(iid(opened(&response[0].1).get("errors").unwrap(),4360),Some(&Value::Int(-6735)));
+    assert!(probe.state.lock().unwrap().take_radio_commands().is_empty(),"no unconnected radio operation can be queued");
+    let position=|id|accessories.iter().position(|a|a.get("iid").and_then(Value::as_int)==Some(id)).unwrap();
+    assert!(position(512)<position(768));assert!(position(1024)<position(768),"keep native climate/seats order before resources");
+    let audio=accessories.iter().find(|a|a.get("iid").and_then(Value::as_int)==Some(2304)).unwrap();
+    for c in audio.get("services").unwrap().as_array().unwrap().iter().flat_map(|s|s.get("characteristics").unwrap().as_array().unwrap()) {
+        assert_ne!(c.get("writable"),Some(&Value::Bool(true)),"no unconnected audio control");
+    }
+
 }
 
 #[test]
@@ -428,10 +457,44 @@ fn live_profile_separates_control_presets_from_vehicle_readings() {
     assert!(probe.feed.climate().current().is_none());
     let services = description.get("services").unwrap().as_array().unwrap();
     let service_ids:std::collections::BTreeSet<_>=services.iter().map(|s|s.get("iid").and_then(Value::as_int).unwrap()).collect();
-    assert_eq!(service_ids,[513,518,523,529,532,540,544].into_iter().collect(),"only implemented climate services are advertised");
+    assert_eq!(service_ids,[513,518,523,527,529,532,537,540,544,548,553,558].into_iter().collect(),"native Climate receives the complete pinned service graph");
     let writable:std::collections::BTreeSet<_>=services.iter().flat_map(|s|s.get("characteristics").unwrap().as_array().unwrap()).filter(|c|c.get("writable")==Some(&Value::Bool(true))).map(|c|c.get("iid").and_then(Value::as_int).unwrap()).collect();
     assert_eq!(writable,[514,517,520,534].into_iter().collect(),"only power, maximum defrost and dual temperatures can request commands");
     assert!(bplist::decode(&bytes).unwrap().as_dictionary().unwrap().get("vehicleStateProtocolInfo").is_none());
+}
+
+#[tokio::test]
+async fn coalesced_native_reads_cannot_overflow_their_own_reply_queue() {
+    let probe=Probe::new();let shared=[29u8;32];let seed=73u64;
+    let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
+    let task=tokio::spawn(stream(listener,address.ip(),shared,seed,probe,0));
+    let mut socket=TcpStream::connect(address).await.unwrap();
+    let salt=format!("DataStream-Salt{seed}");
+    let mut cipher=ControlCipher::new(derive(&shared,salt.as_bytes(),b"DataStream-Input-Encryption-Key").unwrap(),derive(&shared,salt.as_bytes(),b"DataStream-Output-Encryption-Key").unwrap());
+    let mut batch=Vec::new();
+    for id in 0..17 {batch.extend(package(ASYNC,COMMAND,0,&request_id("readRequest",Value::Array(vec![Value::Int(1292)]),id)).unwrap());}
+    socket.write_all(&cipher.encrypt(&batch).unwrap()).await.unwrap();
+    let mut sealed=Vec::new();let mut plain=Vec::new();let mut ids=Vec::new();let mut buffer=[0;16384];
+    while ids.len()<17 {
+        let n=tokio::time::timeout(Duration::from_secs(2),socket.read(&mut buffer)).await.expect("each native response must remain bounded").unwrap();
+        assert!(n>0,"VSP closed while {} of 17 replies were received",ids.len());sealed.extend_from_slice(&buffer[..n]);
+        let (part,used)=cipher.decrypt(&sealed).unwrap();sealed.drain(..used);plain.extend(part);
+        while plain.len()>=32 {
+            let size=u32::from_be_bytes(plain[..4].try_into().unwrap()) as usize;if plain.len()<size{break}
+            let response=opened(&plain[32..size]);
+            assert_eq!(response.get("command").and_then(Value::as_str),Some("readResponse"));
+            ids.push(response.get("transactionID").and_then(Value::as_int).unwrap());plain.drain(..size);
+        }
+    }
+    assert_eq!(ids,(0..17).collect::<Vec<_>>());
+    let followup=package(ASYNC,COMMAND,0,&request_id("readRequest",Value::Array(vec![Value::Int(1292)]),17)).unwrap();
+    socket.write_all(&cipher.encrypt(&followup).unwrap()).await.unwrap();
+    while plain.len()<32 || plain.len()<(u32::from_be_bytes(plain[..4].try_into().unwrap()) as usize) {
+        let n=tokio::time::timeout(Duration::from_secs(2),socket.read(&mut buffer)).await.unwrap().unwrap();assert!(n>0);sealed.extend_from_slice(&buffer[..n]);let (part,used)=cipher.decrypt(&sealed).unwrap();sealed.drain(..used);plain.extend(part);
+    }
+    let size=u32::from_be_bytes(plain[..4].try_into().unwrap()) as usize;
+    assert_eq!(opened(&plain[32..size]).get("transactionID").and_then(Value::as_int),Some(17),"channel survives the burst");
+    drop(socket);assert!(task.await.unwrap().is_ok());
 }
 
 #[tokio::test]

@@ -1,2 +1,2 @@
-pub const BUILD_ID: &str = "cowplay-0.0.2-r25-ultra-native-20261114";
+pub const BUILD_ID: &str = "cowplay-0.0.2-r28-ultra-ui-20261114";
 pub const PROTOCOL: u32 = 10;
