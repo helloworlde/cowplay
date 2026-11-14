@@ -190,9 +190,9 @@ mod tests {
     #[tokio::test]
     async fn handoff_keeps_one_gatt_owner_and_preserves_category_backoff() {
         let (_server, store, config, stop, mut session, remote) = fixture().await;
-        session.health.failures = [3, 1];
+        session.health.failures = [3, 1, 2, 1];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        session.health.retry_at = [Some(deadline), None];
+        session.health.retry_at = [Some(deadline), None, Some(deadline), None];
         for marker in [1u8, 2, 3] {
             session
                 .link
@@ -206,7 +206,7 @@ mod tests {
                 .take(&config, "unused", 0, &mut stop.subscribe())
                 .await
                 .unwrap();
-            assert_eq!(session.health.failures, [3, 1]);
+            assert_eq!(session.health.failures, [3, 1, 2, 1]);
             assert_eq!(session.health.retry_at[0], Some(deadline));
         }
         assert_eq!(remote.subscribes.load(Ordering::SeqCst), 1);

@@ -305,7 +305,7 @@ impl ReadSource for AuthenticatedReads<'_> {
     }
 }
 #[derive(Default)]
-pub(super) struct ReadHealth { pub(super) failures: [u8; 2], pub(super) retry_at: [Option<tokio::time::Instant>; 2] }
+pub(super) struct ReadHealth { pub(super) failures: [u8; 4], pub(super) retry_at: [Option<tokio::time::Instant>; 4] }
 fn reconnect_delay(failures: u32) -> Duration { Duration::from_secs((2u64 << failures.saturating_sub(1).min(9)).min(900)) }
 fn category_delay(failures: u8) -> Duration { Duration::from_secs((5u64 << failures.saturating_sub(3).min(6)).min(300)) }
 pub(super) fn temporary_read_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
@@ -317,13 +317,15 @@ async fn poll_round(source: &mut impl ReadSource, feed: &Feed, stop: &mut watch:
     poll_round_at(source, feed, stop, phase, health, tokio::time::Instant::now()).await
 }
 async fn poll_round_at(source: &mut impl ReadSource, feed: &Feed, stop: &mut watch::Receiver<bool>, phase: &mut &'static str, health: &mut ReadHealth, now: tokio::time::Instant) -> Result<()> {
-    for (index, category) in [Category::Charge, Category::Tires].into_iter().enumerate() {
+    for (index, category) in Category::ALL.into_iter().enumerate() {
         if *stop.borrow() { return Ok(()); }
         if health.retry_at[index].is_some_and(|at| at > now) { continue; }
-        *phase = match category { Category::Charge => "charge_read_failed", Category::Tires => "tire_read_failed" };
+        *phase = match category { Category::Charge => "charge_read_failed", Category::Tires => "tire_read_failed", Category::Drive => "drive_read_failed", Category::Climate => "climate_read_failed" };
         match source.query(category, stop).await {
             Ok(update) => { health.failures[index] = 0; health.retry_at[index] = None; feed.apply(update); }
-            Err(error) if temporary_read_error(error.as_ref()) => {
+            // An unsupported/new read category or its access restriction must not
+            // tear down otherwise useful Monitor telemetry on older firmware.
+            Err(error) if temporary_read_error(error.as_ref()) || matches!(category, Category::Drive | Category::Climate) && matches!(error.downcast_ref::<ProtocolError>(), Some(ProtocolError::Rejected | ProtocolError::VehicleFault(7 | 8 | 9))) => {
                 health.failures[index] = health.failures[index].saturating_add(1);
                 let paused = health.failures[index] >= 3;
                 feed.read_failed(category, paused);
@@ -414,7 +416,7 @@ mod tests {
         async fn query(&mut self, category: Category, _: &mut watch::Receiver<bool>) -> Result<Update> {
             self.calls.push(category);
             if category == Category::Charge && self.charge_busy { return Err(ProtocolError::VehicleFault(1).into()); }
-            Ok(match category { Category::Charge => Update::Charge { soc_pct: None, range_km: None }, Category::Tires => Update::Tires([None;4]) })
+            Ok(update(category))
         }
     }
     #[tokio::test] async fn charge_busy_does_not_block_tire_reads() {
@@ -422,32 +424,39 @@ mod tests {
         let feed=Feed::new(); feed.status(true,true,"reading");
         let (_cancel,mut stop)=watch::channel(false); let mut phase="reading";
         poll_round(&mut source,&feed,&mut stop,&mut phase,&mut ReadHealth::default()).await.unwrap();
-        assert_eq!(source.calls, vec![Category::Charge,Category::Tires]);
+        assert_eq!(source.calls, Category::ALL);
     }
 
-    #[derive(Default)] struct Replies { replies: [VecDeque<Result<Update>>;2], calls: Vec<Category> }
+    #[derive(Default)] struct Replies { replies: [VecDeque<Result<Update>>;4], calls: Vec<Category> }
     fn value(n: f64) -> Reading { let now=now_ms(); Reading { value:n,received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true } }
-    fn update(category: Category) -> Update { match category { Category::Charge=>Update::Charge { soc_pct:Some(value(0.0)),range_km:Some(value(300.0)) },Category::Tires=>Update::Tires([Some(value(250.0));4]) } }
+    fn update(category: Category) -> Update { match category {
+        Category::Charge=>Update::Charge { soc_pct:Some(value(0.0)),range_km:Some(value(300.0)) },
+        Category::Tires=>Update::Tires([Some(value(250.0));4]),
+        Category::Drive=>Update::Drive { speed_kph:Some(value(0.0)),power_kw:Some(value(-10.0)),odometer_km:Some(value(12345.0)),gear:None },
+        Category::Climate=> { let now=now_ms(); Update::Climate(Reading { value:f50_core::vehicle::ClimateState { sampled_ms:Some(now),inside_temp_celsius:Some(24.0),..Default::default() },received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true }) },
+    } }
     impl ReadSource for Replies {
         async fn query(&mut self, category: Category, _: &mut watch::Receiver<bool>) -> Result<Update> {
             self.calls.push(category);
-            self.replies[usize::from(category==Category::Tires)].pop_front().unwrap_or_else(||Ok(update(category)))
+            self.replies[category.index()].pop_front().unwrap_or_else(||Ok(update(category)))
         }
     }
     #[tokio::test] async fn each_category_has_its_own_bounded_budget_and_pause_remains_visible() {
-        for failed in [Category::Charge,Category::Tires] {
-            let index=usize::from(failed==Category::Tires); let mut source=Replies::default();
+        for failed in Category::ALL {
+            let index=failed.index(); let mut source=Replies::default();
             source.replies[index]=(0..3).map(|_|Err(ProtocolError::VehicleFault(1).into())).collect();
             let feed=Feed::new(); feed.status(true,true,"reading");
             feed.apply(update(Category::Charge));feed.apply(update(Category::Tires));
             let (_cancel,mut stop)=watch::channel(false);let mut phase="reading";let mut health=ReadHealth::default();
             for _ in 0..4 { poll_round(&mut source,&feed,&mut stop,&mut phase,&mut health).await.unwrap(); }
             assert_eq!(source.calls.iter().filter(|c|**c==failed).count(),3);
-            assert_eq!(source.calls.iter().filter(|c|**c!=failed).count(),4);
+            for other in Category::ALL.into_iter().filter(|c| *c != failed) { assert_eq!(source.calls.iter().filter(|c|**c==other).count(),4); }
             let snapshot=feed.snapshot();
-            assert_eq!(snapshot.phase,if failed==Category::Charge {"charge_paused"}else{"tires_paused"});
+            assert_eq!(snapshot.phase,["charge_paused","tires_paused","drive_paused","climate_read_paused"][index]);
             assert_eq!(snapshot.values.soc_pct,if failed==Category::Charge {None}else{Some(0.0)});
             assert_eq!(snapshot.values.tires_kpa,if failed==Category::Tires {[None;4]}else{[Some(250.0);4]});
+            assert_eq!(snapshot.values.power_kw,if failed==Category::Drive {None}else{Some(-10.0)});
+            assert_eq!(snapshot.values.climate.is_none(),failed==Category::Climate);
         }
     }
     #[tokio::test] async fn category_success_resets_only_its_own_consecutive_failures() {
@@ -455,7 +464,7 @@ mod tests {
         source.replies[0]=VecDeque::from([Err(ProtocolError::VehicleFault(2).into()),Ok(update(Category::Charge)),Err(ProtocolError::VehicleFault(11).into())]);
         let feed=Feed::new();feed.status(true,true,"reading");let (_cancel,mut stop)=watch::channel(false);
         let mut health=ReadHealth::default();let mut phase="reading";
-        for expected in [1,0,1] { poll_round(&mut source,&feed,&mut stop,&mut phase,&mut health).await.unwrap();assert_eq!(health.failures,[expected,0]); }
+        for expected in [1,0,1] { poll_round(&mut source,&feed,&mut stop,&mut phase,&mut health).await.unwrap();assert_eq!(health.failures,[expected,0,0,0]); }
         poll_round(&mut source,&feed,&mut stop,&mut phase,&mut health).await.unwrap();
         assert_eq!(feed.snapshot().values.soc_pct,Some(0.0));
     }
@@ -469,8 +478,8 @@ mod tests {
         poll_round_at(&mut source,&feed,&mut stop,&mut phase,&mut health,now+Duration::from_secs(4)).await.unwrap();
         assert_eq!(source.calls.len(),count,"no busy retry before backoff");
         poll_round_at(&mut source,&feed,&mut stop,&mut phase,&mut health,now+Duration::from_secs(5)).await.unwrap();
-        assert_eq!(source.calls.len(),count+2,"each category automatically probes at its deadline");
-        assert_eq!(health.failures,[0,0]);assert_eq!(feed.snapshot().phase,"reading");
+        assert_eq!(source.calls.len(),count+4,"each category automatically probes at its deadline");
+        assert_eq!(health.failures,[0,0,0,0]);assert_eq!(feed.snapshot().phase,"reading");
         assert_eq!(feed.snapshot().values.soc_pct,Some(0.0));assert_eq!(feed.snapshot().values.tires_kpa,[Some(250.0);4]);
     }
     #[tokio::test] async fn authentication_and_transport_errors_still_end_the_current_connection() {
@@ -485,12 +494,33 @@ mod tests {
         let feed=Feed::new();feed.status(true,true,"reading");let (_cancel,mut stop)=watch::channel(false);
         let mut health=ReadHealth::default();
         poll_round(&mut source,&feed,&mut stop,&mut "reading",&mut health).await.unwrap();
-        assert_eq!(source.calls,[Category::Charge,Category::Tires]);assert_eq!(health.failures,[1,0]);
+        assert_eq!(source.calls,Category::ALL);assert_eq!(health.failures,[1,0,0,0]);
         assert_eq!(feed.snapshot().values.soc_pct,None);assert_eq!(feed.snapshot().values.tires_kpa,[Some(250.0);4]);
     }
     #[test] fn reconnect_delays_remain_bounded_beyond_three_failures() {
         assert_eq!((1..=5).map(reconnect_delay).collect::<Vec<_>>(), [2,4,8,16,32].map(Duration::from_secs));
         assert_eq!(reconnect_delay(u32::MAX),Duration::from_secs(900));
+    }
+    #[tokio::test] async fn optional_read_rejection_does_not_interrupt_existing_monitor_data_or_authorize_control() {
+        let mut source=Replies::default();
+        for c in [Category::Drive,Category::Climate] {
+            source.replies[c.index()]=(0..3).map(|_|Err(if c==Category::Drive {ProtocolError::Rejected}else{ProtocolError::VehicleFault(7)}.into())).collect();
+        }
+        let feed=Feed::new();feed.status(true,true,"reading");let (_cancel,mut stop)=watch::channel(false);
+        let mut health=ReadHealth::default();
+        for _ in 0..3 {poll_round(&mut source,&feed,&mut stop,&mut "reading",&mut health).await.unwrap();}
+        let s=feed.snapshot();assert_eq!(s.phase,"reads_degraded");assert_eq!(s.values.soc_pct,Some(0.0));assert_eq!(s.values.tires_kpa,[Some(250.0);4]);assert_eq!(s.values.power_kw,None);assert_eq!(s.values.climate,None);
+        assert!(!feed.climate().authorized);assert!(feed.climate().current().is_none());
+    }
+    #[tokio::test] async fn unsupported_firmware_read_category_does_not_reconnect_or_hide_healthy_data() {
+        for category in [Category::Drive,Category::Climate] {
+            for code in [8,9] {
+                let mut source=Replies::default();source.replies[category.index()].push_back(Err(ProtocolError::VehicleFault(code).into()));
+                let feed=Feed::new();feed.status(true,true,"reading");let (_cancel,mut stop)=watch::channel(false);
+                poll_round(&mut source,&feed,&mut stop,&mut "reading",&mut ReadHealth::default()).await.unwrap();
+                assert_eq!(source.calls,Category::ALL);assert_eq!(feed.snapshot().values.soc_pct,Some(0.0));assert_eq!(feed.snapshot().values.tires_kpa,[Some(250.0);4]);
+            }
+        }
     }
     #[tokio::test] async fn cancellation_prevents_the_next_category() {
         let mut source=Replies::default();let feed=Feed::new();let (cancel,mut stop)=watch::channel(true);

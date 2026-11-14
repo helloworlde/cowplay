@@ -3,7 +3,7 @@
   "url": "https://github.com/teslamotors/vehicle-command",
   "commit": "0a582da430c4aca6d397fb6cbed5b4d6bb380125",
   "license": "Apache-2.0",
-  "scope": "Authenticated SessionInfo and AES-GCM GetState charge, TPMS and climate; whitelisted HVAC power and temperature commands; physical Vehicle Monitor enrollment by default with explicit Driver enrollment for control; no generic vehicle command API",
+  "scope": "Authenticated SessionInfo and AES-GCM GetState charge, drive, TPMS and climate; Vehicle Monitor polling for read-only telemetry; whitelisted HVAC power and temperature commands with explicit Driver enrollment for control; no generic vehicle command API",
   "files": {
     "pkg/protocol/protobuf/universal_message.proto": "110ac4372e3ebdfe94191de857832302d75717fc105820b9f391dbc68e31979f",
     "pkg/protocol/protobuf/signatures.proto": "f97c4427b954b0169f043116a21211d7b80b67caa03360d7c0deb7c31abbd73d",

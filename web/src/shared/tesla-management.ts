@@ -2,11 +2,11 @@ import {h} from './dom';
 import {confirmAction, cancelConfirmation} from './confirmation';
 import './tesla-management.css';
 
-interface Reading {value: number; received_ms: number; sample_received_ms: number; sampled_ms: number | null; sampled_time_trusted: boolean}
+interface Reading<T = number> {value: T; received_ms: number; sample_received_ms: number; sampled_ms: number | null; sampled_time_trusted: boolean}
 interface Vehicle {
   connected: boolean; phase: string;
-  values: {soc_pct: number | null; range_km: number | null; tires_kpa: (number | null)[]};
-  telemetry: {soc_pct: Reading | null; range_km: Reading | null; tires_kpa: (Reading | null)[]};
+  values: {soc_pct: number | null; range_km: number | null; tires_kpa: (number | null)[]; speed_kph?: number | null; power_kw?: number | null; odometer_km?: number | null; gear?: 'P' | 'R' | 'N' | 'D' | null; climate?: ClimateState | null};
+  telemetry: {soc_pct: Reading | null; range_km: Reading | null; tires_kpa: (Reading | null)[]; speed_kph?: Reading | null; power_kw?: Reading | null; odometer_km?: Reading | null; gear?: Reading<string> | null; climate?: Reading<ClimateState> | null};
 }
 export interface TeslaStatus {
   configured: boolean; enabled: boolean; connected: boolean; phase: string;
@@ -28,19 +28,24 @@ const phases: Record<string, string> = {
   private_bus_unavailable: '蓝牙服务不可用', ble_scan_failed: '未发现车辆或蓝牙扫描失败',
   ble_connect_failed: '车辆蓝牙连接失败', ble_gatt_failed: '车辆数据通道不可用',
   charge_read_failed: '电量与续航读取失败', tire_read_failed: '胎压读取失败',
+  drive_read_failed: '行驶数据读取失败', climate_read_failed: '温度读取失败',
   cleanup_failed: '数据通道释放未确认，已停止重试', read_attempts_exhausted: '读取次数已耗尽，请重试',
   charge_paused: '电量与续航暂时失败，退避后自动重试', tires_paused: '胎压暂时失败，退避后自动重试', reads_paused: '车辆数据暂时失败，退避后自动重试',
+  drive_paused: '行驶数据暂时失败，退避后自动重试', climate_read_paused: '温度暂时失败，退避后自动重试', reads_degraded: '部分车辆数据暂不可用，退避后自动重试',
   vehicle_asleep: '车辆休眠中，降低频率探测', ble_discovery_busy: '蓝牙扫描占用中，等待释放后重试', insufficient_privileges: '当前权限或车辆状态不允许读取，请核对车辆条件',
 };
 const field = (label: string, node: HTMLElement) => h('label', {class: 'manage-field'}, h('span', {}, label), node);
 const row = (label: string, node: HTMLElement) => h('div', {class: 'tesla-row'}, h('span', {}, label), node);
 const number = (value: number | null | undefined, unit: string, digits = 0) => value != null && Number.isFinite(value) ? `${value.toFixed(digits)} ${unit}` : '—';
 /** A reading is shown only while fresh and trusted; otherwise "—" with a short reason (never a stale value). */
-function metric(value: number | null | undefined, reading: Reading | null | undefined, unit: string, connected: boolean, ttl: number, digits = 0): [string, string] {
+function metric(value: number | string | null | undefined, reading: Reading<unknown> | null | undefined, unit: string, connected: boolean, ttl: number, digits = 0): [string, string] {
   if (!connected) return ['—', '车辆未连接'];
-  if (value != null && Number.isFinite(value) && reading?.sampled_time_trusted && reading.sampled_ms != null && reading.sampled_ms <= Date.now() + 5000 && Math.max(Date.now() - reading.received_ms, reading.sampled_ms == null ? 0 : Date.now() - reading.sampled_ms) <= ttl) return [number(value, unit, digits), ''];
-  if (reading?.sampled_ms == null && reading) return ['—', '采样时间未知'];
-  return reading ? ['—', '已过期'] : ['—', '暂无读数'];
+  if (!reading) return ['—', '暂无读数'];
+  if (reading.sampled_ms == null) return ['—', '采样时间未知'];
+  const now = Date.now();
+  if (!reading.sampled_time_trusted || reading.sampled_ms > now + 5000 || Math.max(now - reading.received_ms, now - reading.sampled_ms) > ttl) return ['—', '已过期'];
+  const valid = typeof value === 'string' ? ['P', 'R', 'N', 'D'].includes(value) : value != null && Number.isFinite(value);
+  return valid ? [typeof value === 'string' ? value : number(value as number, unit, digits), ''] : ['—', '暂无读数'];
 }
 type StepChip = '' | '下一步' | '进行中' | '已配对' | '已连接' | '已授权';
 /** Pairing completion remains visible when the live connection moves to its next phase. */
@@ -48,7 +53,7 @@ export function teslaSteps(s: TeslaStatus): StepChip[] {
   const needsPairing = ['not_authorized', 'authorization_failed', 'pairing_failed', 'pairing_timeout', 'pairing_cancelled'].includes(s.phase);
   const setup: StepChip = !s.configured || !s.key_ready || !s.enabled ? '下一步' : '';
   const pair: StepChip = setup ? '' : s.pairing === 'pairing' ? '进行中' : needsPairing ? '下一步' : s.pairing === 'succeeded' ? '已配对' : '';
-  const link: StepChip = setup || pair === '进行中' || pair === '下一步' ? '' : s.vehicle?.connected && ['reading', 'vehicle_asleep', 'charge_paused', 'tires_paused', 'reads_paused'].includes(s.phase) ? '已连接' : s.enabled ? '下一步' : '';
+  const link: StepChip = setup || pair === '进行中' || pair === '下一步' ? '' : s.vehicle?.connected && ['reading', 'vehicle_asleep', 'charge_paused', 'tires_paused', 'drive_paused', 'climate_read_paused', 'reads_degraded', 'reads_paused'].includes(s.phase) ? '已连接' : s.enabled ? '下一步' : '';
   return [setup, pair, link, s.climate?.authorized ? '已授权' : '', s.ultra?.climate_control?.allowed ? '已授权' : ''];
 }
 export function freshnessSummary(connected: boolean, reasons: string[]): string {
@@ -57,7 +62,7 @@ export function freshnessSummary(connected: boolean, reasons: string[]): string 
   if (reasons.includes('采样时间未知')) return '车辆采样时间未知，已隐藏未确认的当前值';
   if (stale) return `${stale} 项读数已过期或采样时间不可信，已隐藏旧值，等待车辆新数据。`;
   if (missing === reasons.length) return '已连接，尚未收到车辆读数。';
-  return '电量与续航为 30 秒内采样，胎压为 2 分钟内采样。';
+  return '车速、挡位与功率为 10 秒内采样，电量、续航、里程与温度为 30 秒内采样，胎压为 2 分钟内采样。';
 }
 
 export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => void): {element: HTMLElement; start: () => void; dispose: () => void} {
@@ -84,7 +89,7 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
   driver.oninput = passenger.oninput = () => { temperatureDirty = true; };
   const countdown = h('p', {id: 'tesla-pairing-deadline', class: 'lead'});
   const ultra = h('p', {id: 'tesla-ultra-state', class: 'lead'}, '启用状态：未知 · 车辆通道：未知');
-  const readings = ['电量', '续航', '左前胎压', '右前胎压', '左后胎压', '右后胎压'].map((label, i) => h('div', {class: 'tesla-reading'}, h('dt', {}, label), h('dd', {id: `tesla-reading-${i}`}, '—')));
+  const readings = ['电量', '额定续航', '左前胎压', '右前胎压', '左后胎压', '右后胎压', '总里程', '车速', '驱动功率', '挡位', '车内温度', '车外温度', '驾驶位目标温度', '副驾目标温度'].map((label, i) => h('div', {class: 'tesla-reading'}, h('dt', {}, label), h('dd', {id: `tesla-reading-${i}`}, '—')));
   const actions: {button: HTMLButtonElement; available: () => boolean}[] = [];
   const context = () => JSON.stringify([state?.vin ?? state?.vin_masked, state?.public_key_fingerprint, state?.enabled, state?.climate?.authorized, state?.ultra?.session, state?.ultra?.climate_control?.context, state?.ultra?.climate_control?.allowed]);
   const busy = () => state?.pairing === 'pairing' || ['pairing', 'querying', 'command_pending'].includes(state?.climate?.phase ?? '');
@@ -113,6 +118,8 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
     const vehicle = state.vehicle;
     const values = vehicle?.values, telemetry = vehicle?.telemetry;
     const texts = [metric(values?.soc_pct, telemetry?.soc_pct, '%', !!vehicle?.connected, 30000), metric(values?.range_km, telemetry?.range_km, 'km', !!vehicle?.connected, 30000), ...[0, 1, 2, 3].map(i => metric(values?.tires_kpa?.[i], telemetry?.tires_kpa?.[i], 'kPa', !!vehicle?.connected, 120000))];
+    texts.push(metric(values?.odometer_km, telemetry?.odometer_km, 'km', !!vehicle?.connected, 30000, 1), metric(values?.speed_kph, telemetry?.speed_kph, 'km/h', !!vehicle?.connected, 10000, 1), metric(values?.power_kw, telemetry?.power_kw, 'kW', !!vehicle?.connected, 10000, 1), metric(values?.gear, telemetry?.gear, '', !!vehicle?.connected, 10000));
+    for (const key of ['inside_temp_celsius', 'outside_temp_celsius', 'driver_temp_celsius', 'passenger_temp_celsius'] as const) texts.push(metric(values?.climate?.[key], telemetry?.climate, '°C', !!vehicle?.connected, 30000, 1));
     readings.forEach((node, i) => { const [value, reason] = texts[i]; node.querySelector('dd')!.replaceChildren(value, reason ? h('small', {}, reason) : ''); });
     freshness.textContent = freshnessSummary(!!vehicle?.connected, texts.map(([, reason]) => reason));
     teslaSteps(state).forEach((chip, i) => { chips[i].textContent = chip; chips[i].hidden = !chip; });
@@ -206,7 +213,7 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
     step(1, '车辆', row('已保存的车辆', savedVin),
       h('form', {id: 'tesla-config-form'}, field('车辆 VIN', vin), h('p', {class: 'lead'}, '已保存的 VIN 会自动填入；更换车辆时直接修改。'), field('启用 Tesla 连接', enabled), h('p', {class: 'lead'}, '车内配对前须勾选启用并保存；未启用时只保存车辆与本机密钥。'), save)),
     step(2, '车内配对', h('p', {class: 'lead'}, '车辆停稳后开始，在车内屏幕确认本机公钥。只申请读取车辆数据的权限；失败不会清除已有授权。'), countdown, h('div', {class: 'tesla-actions'}, pair, cancel)),
-    step(3, '连接与读数', h('div', {class: 'tesla-actions'}, connect, disconnect), h('p', {id: 'tesla-freshness', class: 'tesla-freshness', role: 'status'}), h('dl', {class: 'tesla-readings'}, ...readings)),
+    step(3, '连接与读数', h('div', {class: 'tesla-actions'}, connect, disconnect), h('p', {id: 'tesla-freshness', class: 'tesla-freshness', role: 'status'}), h('dl', {class: 'tesla-readings'}, ...[0,1,6,9,7,8,10,11,12,13,2,3,4,5].map(i => readings[i]))),
     step(4, '空调控制（可选）', climateStatus, climateValues, climateAge, h('div', {class: 'tesla-actions'}, climateQuery, climatePair),
       h('p', {class: 'lead'}, '升级授权需在车内确认，车辆授予的权限范围大于空调；页面只发送空调开关与双区温度，每条命令只发一次。'),
       h('div', {class: 'tesla-actions'}, climateOn, climateOff), climateRange, field('驾驶位目标温度（°C）', driver), field('副驾目标温度（°C）', passenger), setTemperature),

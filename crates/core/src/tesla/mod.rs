@@ -26,7 +26,7 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
-pub use crate::vehicle::{Category, Reading, Telemetry, Update, Values};
+pub use crate::vehicle::{Category, Gear, Reading, Telemetry, Update, Values};
 
 impl Category {
     pub fn payload(self) -> Vec<u8> {
@@ -38,6 +38,8 @@ impl Category {
                     match self {
                         Self::Charge => 2,
                         Self::Tires => 14,
+                        Self::Drive => 4,
+                        Self::Climate => 3,
                     },
                     &[],
                 ),
@@ -81,6 +83,44 @@ pub fn decode_state(category: Category, payload: &[u8], received_ms: u64) -> Res
         })
     };
     match category {
+        Category::Drive => {
+            let state = vehicle.nested(5)?.ok_or(Error::Malformed)?;
+            let at = timestamp(state.nested(4)?)?;
+            // Prefer the fractional mph field. An explicitly invalid float is not
+            // replaced by an older integer field from the same reply.
+            let mph = match state.fixed(106)? {
+                Some(bits) => Some(f64::from(f32::from_bits(bits))),
+                None => state.int(102)?.filter(|v| *v <= u32::MAX as u64).map(|v| v as f64),
+            }.filter(|v| v.is_finite() && (0.0..=400.0).contains(v));
+            // protobuf int32 uses sign-extended varints, not zigzag encoding.
+            let int32 = |field| -> Result<Option<i32>> {
+                state.int(field)?.map(|v| {
+                    let n = v as i32;
+                    if v <= u32::MAX as u64 || v == n as i64 as u64 { Ok(n) } else { Err(Error::Malformed) }
+                }).transpose()
+            };
+            let power = int32(103)?.filter(|v| (-1000..=1000).contains(v));
+            let odometer = int32(105)?.filter(|v| *v >= 0);
+            let gear = if let Some(shift) = state.nested(1)? {
+                let mut gear = None;
+                let mut count = 0;
+                for (field, value) in [(1, None), (2, Some(Gear::P)), (3, Some(Gear::R)), (4, Some(Gear::N)), (5, Some(Gear::D)), (6, None)] {
+                    if shift.nested(field)?.is_some() { count += 1; gear = value; }
+                }
+                if count > 1 { return Err(Error::Malformed); }
+                gear
+            } else { None };
+            Ok(Update::Drive {
+                speed_kph: reading(mph.map(|v| v * 1.609344), at, at.is_some()),
+                power_kw: reading(power.map(f64::from), at, at.is_some()),
+                odometer_km: reading(odometer.map(|v| f64::from(v) / 100.0 * 1.609344), at, at.is_some()),
+                gear: gear.map(|value| Reading { value, received_ms, sample_received_ms: received_ms, sampled_ms: at, sampled_time_trusted: at.is_some() }),
+            })
+        }
+        Category::Climate => {
+            let state = climate::decode_fields(vehicle.nested(4)?.ok_or(Error::Malformed)?)?;
+            Ok(Update::Climate(Reading { value: state, received_ms, sample_received_ms: received_ms, sampled_ms: state.sampled_ms, sampled_time_trusted: state.sampled_ms.is_some() }))
+        }
         Category::Charge => {
             let state = vehicle.nested(3)?.ok_or(Error::Malformed)?;
             let at = timestamp(state.nested(44)?)?;

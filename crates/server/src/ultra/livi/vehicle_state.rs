@@ -312,13 +312,14 @@ impl Control {
 }
 
 pub type Gauges = serde_json::Map<String, serde_json::Value>;
-pub const GAUGE_KEYS: [&str; 8] = [
+pub const GAUGE_KEYS: [&str; 9] = [
     "rpm",
     "fuelPct",
     "rangeKm",
     "consumptionLPer100Km",
     "consumptionAvgLPer100Km",
     "odometerKm",
+    "powerKw",
     "tirePressure",
     "volume",
 ];
@@ -389,12 +390,12 @@ pub struct VehicleState {
 }
 
 impl VehicleState {
-    /// Real Tesla read-only surface: no synthetic climate, seats, odometer or efficiency.
+    /// Real Tesla surface: publish only measured values; never expose template gauges.
     pub fn live_profile(mut self)->Self {
-        self.accessories.retain(|a|matches!(a.name,"navigation"|"automaker settings"|"vehicle resources"|"fuel"|"trip computer"|"tires"|"notification history"));
+        self = self.with_engines(Engines { electric: true, ..Default::default() });
+        self.accessories.retain(|a|matches!(a.name,"navigation"|"automaker settings"|"vehicle resources"|"fuel"|"trip computer"|"tires"|"electric engine"|"notification history"));
         for accessory in &mut self.accessories {
             if accessory.name=="fuel" {accessory.services.retain(|s|s.iid!=1544);}
-            if accessory.name=="trip computer" {accessory.services.retain(|s|s.iid!=1797);}
             for service in &mut accessory.services {service.characteristics.retain(|c|c.iid!=1539);}
         }
         let present:BTreeSet<i64>=self.accessories.iter().flat_map(|a|&a.services).flat_map(|s|&s.characteristics).map(|c|c.iid).collect();
@@ -412,11 +413,15 @@ impl VehicleState {
         let mut gauges=serde_json::Map::new();
         if let Some(pct)=values.soc_pct {gauges.insert("fuelPct".into(),pct.into());}
         if let Some(km)=values.range_km {gauges.insert("rangeKm".into(),km.into());}
+        if let Some(km)=values.odometer_km {gauges.insert("odometerKm".into(),km.into());}
+        if let Some(kw)=values.power_kw {gauges.insert("powerKw".into(),kw.into());}
         let tires:serde_json::Map<_,_>=WHEELS.iter().zip(values.tires_kpa).filter_map(|((name,_),v)|v.map(|v|(name.to_string(),v.into()))).collect();
         gauges.insert("tirePressure".into(),tires.into());
         let mut out=self.set_gauges(&gauges);let mut changed=Vec::new();let mut missing=Vec::new();
         if values.soc_pct.is_none(){missing.push(FUEL_LEVEL);}
         if values.range_km.is_none(){for d in [FUEL_RANGE,REMAINING_RANGE]{missing.extend([d.km,d.km+1]);if let Some(hidden)=d.hidden{self.car_sets(hidden,Value::Bool(true),&mut changed);}}}
+        if values.odometer_km.is_none(){missing.extend([ODOMETER.km, ODOMETER.km+1]);}
+        if values.power_kw.is_none(){missing.push(ENGINE_POWER);}
         for (wheel,value) in values.tires_kpa.iter().enumerate(){if value.is_none(){let iid=tire_pressure_iid(wheel);missing.push(iid);self.car_sets(iid+2,Value::Int(PRESSURE_UNDEFINED),&mut changed);self.car_sets(iid+3,Value::Int(SENSOR_WAITING),&mut changed);}}
         for iid in missing {
             if self.values.remove(&iid).is_some() && self.followed.contains(&iid){changed.push((Value::Int(iid),Value::Null));}
@@ -1204,6 +1209,9 @@ impl VehicleState {
         }
         if let Some(rpm) = num("rpm") {
             given.push((ENGINE_RPM, rpm.into()));
+        }
+        if let Some(kw) = num("powerKw") {
+            given.push((ENGINE_POWER, kw.into()));
         }
         let ranges: [(&str, &[Distance]); 2] = [
             ("rangeKm", &[FUEL_RANGE, REMAINING_RANGE]),

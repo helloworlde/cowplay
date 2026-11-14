@@ -37,6 +37,11 @@ impl VehicleStatus {
             return Ok(None);
         }
         let mut body = Vec::new();
+        if let Some(celsius) = self.values.climate.as_ref().and_then(|s| s.outside_temp_celsius)
+            .filter(|v| v.is_finite() && (-40.0..=85.0).contains(v))
+        {
+            body.extend(parameter(4, &(celsius.round() as i16).to_be_bytes())?);
+        }
         if let Some(range) = self
             .values
             .range_km
@@ -85,7 +90,7 @@ impl VehicleStatus {
         body.extend(parameter(20, &information)?);
         let mut status = parameter(0, &0u16.to_be_bytes())?;
         status.extend(parameter(1, name)?);
-        for capability in [3, 11, 21] {
+        for capability in [3, 4, 11, 21] {
             status.extend(parameter(capability, &[])?);
         }
         body.extend(parameter(21, &status)?);
@@ -96,6 +101,17 @@ impl VehicleStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn measured_outside_temperature_has_matching_identification_and_signed_celsius() {
+        let mut v=VehicleStatus::default();
+        v.set(Values { climate:Some(crate::vehicle::ClimateState {outside_temp_celsius:Some(-3.5),..Default::default()}),..Default::default() }).unwrap();
+        let response=v.handle(&Csm {id:0xa100,body:vec![]}).unwrap().unwrap();
+        assert_eq!(params(&response.body).unwrap(),[(4,&(-4i16).to_be_bytes()[..])]);
+        let id=VehicleStatus::identification(Csm {id:0x1d00,body:parameter(0,b"synthetic\0").unwrap()}).unwrap();
+        let p=params(&id.body).unwrap();let status=p.iter().find(|(id,_)|*id==21).unwrap().1;
+        assert!(params(status).unwrap().iter().any(|(id,_)|*id==4));
+        assert!(v.set(Values::default()).unwrap().is_none(),"absence never sends a fake zero temperature");
+    }
     #[test]
     fn subscribed_ev_status_encodes_real_soc_and_km_only() {
         let mut v = VehicleStatus::default();

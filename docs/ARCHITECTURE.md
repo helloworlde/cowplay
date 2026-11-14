@@ -16,6 +16,8 @@
 
 依赖方向是：Tesla 数据生产者 → 通用车辆模型／Feed ← iAP2 和 Ultra 消费者。通用车辆状态不再从 Tesla 模块导入类型，共享 Feed 不再归 Ultra 所有。Tesla 的查询编码仍留在 Tesla 模块。
 
+Ultra、Tesla BLE 可读数据、当前接入差异及分批实施清单见 [能力对照](ULTRA-TESLA-CAPABILITY-MATRIX.md)。原生 Ultra、共用 iAP2 和本机网页的能力分别记录，未接入或未证实的条目保留跟踪。
+
 ## 应用与平台
 
 | 位置 | 职责 |

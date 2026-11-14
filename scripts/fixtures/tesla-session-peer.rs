@@ -185,6 +185,8 @@ struct Peer {
     subscribes: AtomicUsize,
     charge: AtomicUsize,
     tires: AtomicUsize,
+    drive: AtomicUsize,
+    monitor_climate: AtomicUsize,
     climate: AtomicUsize,
     controls: AtomicUsize,
     frames: Mutex<Frames>,
@@ -316,12 +318,13 @@ impl Peer {
                     state.extend(b(6 + wheel, &stamp()));
                 }
                 join(vec![b(1, &[]), b(2, &b(19, &state))])
+            } else if get.has(4) {
+                assert_eq!(role,5,"drive reads use the Monitor identity");
+                self.drive.fetch_add(1,Ordering::SeqCst);
+                join(vec![b(1,&[]),b(2,&b(5,&join(vec![b(1,&b(5,&[])),f(106,60.5f32.to_bits()),i(103,(-23i64) as u64),i(105,1_234_500),b(4,&stamp())])))])
             } else if get.has(3) {
-                assert_eq!(
-                    role, 3,
-                    "climate task uses its explicitly enrolled Driver identity"
-                );
-                self.climate.fetch_add(1, Ordering::SeqCst);
+                assert!(role==3||role==5,"climate reads use Monitor or explicitly enrolled Driver");
+                if role==5 {self.monitor_climate.fetch_add(1,Ordering::SeqCst);} else {self.climate.fetch_add(1,Ordering::SeqCst);}
                 join(vec![
                     b(1, &[]),
                     b(
@@ -618,8 +621,13 @@ async fn main() {
     wait("monitor data", || {
         feed.snapshot().values.soc_pct == Some(68.0)
             && feed.snapshot().values.tires_kpa == [Some(250.0); 4]
+            && feed.snapshot().values.power_kw == Some(-23.0)
+            && feed.snapshot().values.gear == Some(f50_core::vehicle::Gear::D)
+            && feed.snapshot().values.climate.is_some_and(|s|s.inside_temp_celsius==Some(24.0))
     })
     .await;
+    assert!(peer.drive.load(Ordering::SeqCst)>0&&peer.monitor_climate.load(Ordering::SeqCst)>0);
+    assert!(!manager.status().climate.authorized,"Monitor readings do not grant Driver control");
     manager.command(Command::ClimatePair).await.unwrap();
     wait("Driver enrollment", || manager.status().climate.authorized).await;
     wait("monitor after enrollment", || {

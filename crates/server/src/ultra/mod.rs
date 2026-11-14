@@ -74,7 +74,9 @@ impl Probe {
     }
     pub fn with_feed(feed:Arc<feed::Feed>)->Arc<Self>{
         let mut state=live_vehicle();state.set_live_values(&feed.snapshot().values);
-        state.set_live_climate(feed.climate().current());
+        let snapshot = feed.snapshot();
+        let controlled = feed.climate();
+        state.set_live_climate(display_climate(&snapshot, &controlled));
         let (native, _) = watch::channel(None);
         Arc::new(Self {state:Mutex::new(state),outgoing:Mutex::new(BTreeMap::new()),feed,native,native_busy:Arc::new(AtomicBool::new(false)),native_replies:Mutex::new(BTreeMap::new()),climate_feedback:Mutex::new((0,0,""))})
     }
@@ -102,10 +104,10 @@ impl Probe {
         let climate = self.feed.climate();
         let revoked = self.native.borrow().is_some_and(|context| context != climate.context);
         if revoked { self.native.send_replace(None); }
-        updates.extend(state.set_live_climate(climate.current()));
-        let valid=usize::from(snapshot.values.soc_pct.is_some())+usize::from(snapshot.values.range_km.is_some())+snapshot.values.tires_kpa.iter().filter(|v|v.is_some()).count();
+        updates.extend(state.set_live_climate(display_climate(&snapshot, &climate)));
+        let valid=usize::from(snapshot.values.soc_pct.is_some())+usize::from(snapshot.values.range_km.is_some())+snapshot.values.tires_kpa.iter().filter(|v|v.is_some()).count()+usize::from(snapshot.values.odometer_km.is_some())+usize::from(snapshot.values.power_kw.is_some());
         let phase=match snapshot.phase {"connecting"=>"寻找车辆","authorizing"=>"验证车辆授权","not_authorized"=>"车辆尚未授权本机公钥","configuration_error"=>"配置或密钥不可用","private_bus_unavailable"=>"私有蓝牙服务不可用","ble_scan_failed"=>"未发现车辆或扫描不可用","ble_connect_failed"=>"车辆蓝牙连接失败","ble_gatt_failed"=>"车辆数据通道不可用","authorization_failed"=>"车辆授权验证失败","charge_read_failed"=>"电量与续航读取失败","tire_read_failed"=>"胎压读取失败","cleanup_failed"=>"数据通道释放未确认，已停止重试","read_attempts_exhausted"=>"读取次数已耗尽，请重试","stopped"=>"读取已停止",_=>"车辆未连接"};
-        let status=if !snapshot.enabled {"未配置车辆；没有实时读数".to_owned()}else if !snapshot.connected {format!("{phase}；旧读数已失效")}else{format!("已连接车辆；有效读数 {valid}/6；{}",match snapshot.phase {"charge_paused"=>"电量与续航读取已暂停，请重试","tires_paused"=>"胎压读取已暂停，请重试","reads_paused"=>"读取已暂停，请重试",_=>"缺失、采样年龄未知或过期值不可用"})};
+        let status=if !snapshot.enabled {"未配置车辆；没有实时读数".to_owned()}else if !snapshot.connected {format!("{phase}；旧读数已失效")}else{format!("已连接车辆；有效仪表读数 {valid}/8；{}；舱温来自共用传感器",match snapshot.phase {"charge_paused"=>"电量与续航暂不可用，退避后重试","tires_paused"=>"胎压暂不可用，退避后重试","drive_paused"=>"行驶数据暂不可用，退避后重试","climate_read_paused"=>"温度暂不可用，退避后重试","reads_degraded"=>"部分读数暂不可用，退避后重试","reads_paused"=>"读取暂不可用，退避后重试",_=>"缺失、采样年龄未知或过期值不可用"})};
         updates.extend(state.set_data_status(&status));
         let outgoing=self.outgoing.lock().unwrap();
         for (lane,message) in updates {if let Some(sender)=outgoing.get(&if lane==Lane::High {0}else{1}).or_else(||outgoing.get(&1)).or_else(||outgoing.get(&0)) {sender.try_send(message).map_err(failure)?;}}
@@ -176,7 +178,12 @@ impl Probe {
     fn native_write(&self, lane: u8, body: &[u8]) -> io::Result<Option<Option<NativePending>>> {
         let grant = self.native.subscribe();
         let climate = self.feed.climate();
-        let Some((transaction, command)) = VehicleState::live_climate_write(body,climate.current()) else { return Ok(None); };
+        let snapshot = self.feed.snapshot();
+        // A Monitor measurement may be newer than the Driver readback. Use the
+        // same snapshot that is shown when preserving an unchanged zone, while
+        // still requiring fresh Driver authorization before constructing control.
+        let current = climate.current().and_then(|_| display_climate(&snapshot, &climate));
+        let Some((transaction, command)) = VehicleState::live_climate_write(body,current) else { return Ok(None); };
         if *grant.borrow() == Some(climate.context) && !grant.has_changed().unwrap_or(true) {
             if let Some(id) = transaction {
                 let cache = self.native_replies.lock().unwrap();
@@ -213,6 +220,16 @@ impl Probe {
             self.send(lane,response)?;
         } else if !confirmed || self.feed.climate().current().is_none() { self.native.send_replace(None); }
         self.refresh()
+    }
+}
+
+// Displaying read-only Monitor data never grants Driver or native command access.
+fn display_climate<'a>(snapshot: &'a feed::Snapshot, controlled: &'a feed::ClimateSnapshot) -> Option<&'a f50_core::vehicle::ClimateState> {
+    let monitor = snapshot.values.climate.as_ref();
+    let driver = controlled.current();
+    match (monitor, driver) {
+        (Some(a), Some(b)) => Some(if a.sampled_ms > b.sampled_ms { a } else { b }),
+        (a, b) => a.or(b),
     }
 }
 

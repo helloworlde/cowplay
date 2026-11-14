@@ -5,6 +5,11 @@ import {startFixture} from './lib/ui-fixture.mjs';
 const calls=[],shots=[];
 const reading=value=>({value,received_ms:Date.now(),sample_received_ms:Date.now(),sampled_ms:Date.now(),sampled_time_trusted:true});
 const state={configured:false,enabled:false,connected:false,phase:'unconfigured',pairing:'idle',pairing_deadline_ms:null,vin:null,vin_masked:null,key_ready:false,public_key_fingerprint:null,read_only:true,vehicle:{connected:false,phase:'unconfigured',values:{soc_pct:null,range_km:null,tires_kpa:[null,null,null,null]},telemetry:{soc_pct:null,range_km:null,tires_kpa:[null,null,null,null]}},climate:{authorized:false,key_ready:false,public_key_fingerprint:null,phase:'idle',state:null,received_ms:null,fresh:false,last_command_status:'idle'},ultra:{enabled:true,channels:[true,false],session:7,climate_control:{context:3,available:false,allowed:false}}};
+function monitorReadings(){
+ const climate={sampled_ms:Date.now(),hvac_on:false,inside_temp_celsius:24.5,outside_temp_celsius:-3.5,driver_temp_celsius:21,passenger_temp_celsius:22,min_temp_celsius:15,max_temp_celsius:28};
+ const data={speed_kph:97.4,power_kw:-23,odometer_km:12345.6,gear:'D',climate};
+ Object.assign(state.vehicle.values,data);for(const [key,value] of Object.entries(data))state.vehicle.telemetry[key]=reading(value);
+}
 let origin='',rejectAccess=false,holdStatus=false,heldStatus=null,pairCompletesImmediately=false;
 const service=await startFixture({tesla:async(method,args,headers)=>{
  calls.push({method,args});
@@ -18,6 +23,7 @@ const service=await startFixture({tesla:async(method,args,headers)=>{
  if(method==='tesla_connect'){
   state.connected=state.vehicle.connected=true;state.phase=state.vehicle.phase='reading';
   state.vehicle.values={soc_pct:68,range_km:320,tires_kpa:[250,251,252,253]};state.vehicle.telemetry={soc_pct:reading(68),range_km:reading(320),tires_kpa:[250,251,252,253].map(reading)};
+  monitorReadings();
  }
  if(method==='tesla_disconnect'){state.connected=state.vehicle.connected=false;state.phase='disconnected';}
  if(method==='tesla_climate_query'){Object.assign(state.climate,{key_ready:true,authorized:true,phase:'idle',fresh:true,received_ms:Date.now(),state:{sampled_ms:Date.now(),hvac_on:false,inside_temp_celsius:24,outside_temp_celsius:28,driver_temp_celsius:21,passenger_temp_celsius:22,min_temp_celsius:15,max_temp_celsius:28}});state.ultra.climate_control.available=true;}
@@ -54,9 +60,18 @@ try{
  const connectsBeforePairing=calls.filter(x=>x.method==='tesla_connect').length;
  state.pairing='succeeded';state.pairing_deadline_ms=null;state.connected=state.vehicle.connected=true;state.phase=state.vehicle.phase='reading';
  state.vehicle.values={soc_pct:68,range_km:320,tires_kpa:[250,251,252,253]};state.vehicle.telemetry={soc_pct:reading(68),range_km:reading(320),tires_kpa:[250,251,252,253].map(reading)};
+ monitorReadings();
  await click('#tesla-refresh');
  await b.wait(()=>b.evaluate("document.querySelector('#tesla-settings').dataset.panel==='vehicle'"),'successful pairing automatically opens vehicle management without a transient success phase');
  await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-0').textContent.includes('68')"),'automatic vehicle readings rendered');
+ for(const [id,value] of [[6,'12345.6'],[7,'97.4'],[8,'-23.0'],[9,'D'],[10,'24.5'],[11,'-3.5'],[12,'21.0'],[13,'22.0']])assert.ok((await b.evaluate(`document.querySelector('#tesla-reading-${id}').textContent`)).includes(value),'native core reading '+id);
+ assert.equal(await b.evaluate("document.querySelector('#tesla-climate-on').disabled&&document.querySelector('#tesla-ultra-allow').disabled"),true,'Monitor temperatures never unlock control');
+ for(const key of ['speed_kph','gear','power_kw'])state.vehicle.telemetry[key].sampled_ms=Date.now()-11000;
+ state.vehicle.telemetry.climate.sampled_ms=null;await click('#tesla-refresh');
+ await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-7').textContent.includes('过期')&&document.querySelector('#tesla-reading-10').textContent.includes('采样时间未知')"),'stale speed and unknown temperature sample hidden');
+ assert.doesNotMatch(await b.evaluate("document.querySelector('#tesla-reading-7').textContent"),/97.4/);assert.match(await b.evaluate("document.querySelector('#tesla-reading-6').textContent"),/12345.6/,'drive fields expire independently');
+ state.vehicle.values.speed_kph=0;state.vehicle.telemetry.speed_kph=reading(0);await click('#tesla-refresh');await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-7').textContent==='0.0 km/h'"),'real zero speed is displayed');
+ monitorReadings();await click('#tesla-refresh');
  assert.equal(calls.filter(x=>x.method==='tesla_connect').length,connectsBeforePairing,'pair completion must not send another Connect');
  await click('#tesla-panel-pair');await b.wait(()=>b.evaluate("document.querySelector('#tesla-pair-done').textContent==='完成，查看车辆'"),'durable pairing result keeps the completion action');
  await click('#tesla-refresh');await b.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');

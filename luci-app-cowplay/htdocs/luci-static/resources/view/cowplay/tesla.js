@@ -14,25 +14,30 @@ var phases = {
   private_bus_unavailable: '蓝牙服务不可用', ble_scan_failed: '未发现车辆或蓝牙扫描失败',
   ble_connect_failed: '车辆蓝牙连接失败', ble_gatt_failed: '车辆数据通道不可用',
   charge_read_failed: '电量与续航读取失败', tire_read_failed: '胎压读取失败',
+  drive_read_failed: '行驶数据读取失败', climate_read_failed: '温度读取失败',
   cleanup_failed: '数据通道释放未确认，已停止重试', read_attempts_exhausted: '读取次数已耗尽，请重试',
   charge_paused: '电量与续航暂时失败，退避后自动重试', tires_paused: '胎压暂时失败，退避后自动重试', reads_paused: '车辆数据暂时失败，退避后自动重试',
+  drive_paused: '行驶数据暂时失败，退避后自动重试', climate_read_paused: '温度暂时失败，退避后自动重试', reads_degraded: '部分车辆数据暂不可用，退避后自动重试',
   vehicle_asleep: '车辆休眠中，降低频率探测', ble_discovery_busy: '蓝牙扫描占用中，等待释放后重试', insufficient_privileges: '当前权限或车辆状态不允许读取，请核对车辆条件',
 };
 function note(text) { return E('p', {class:'cw-foot'}, text); }
 function row(label, value) { return E('div', {class:'cw-row'}, [E('span', {class:'cw-key'}, label), value]); }
 function field(label, input) { return E('label', {class:'cw-row cw-tesla-field'}, [E('span', {class:'cw-key'}, label), input]); }
-function numeric(value, unit) { return value != null && Number.isFinite(value) ? value.toFixed(unit === '°C' ? 1 : 0) + ' ' + unit : '—'; }
-function metric(value, reading, unit, connected, ttl) {
+function numeric(value, unit, digits) { return value != null && Number.isFinite(value) ? value.toFixed(digits == null ? unit === '°C' ? 1 : 0 : digits) + ' ' + unit : '—'; }
+function metric(value, reading, unit, connected, ttl, digits) {
     if (!connected) return ['—', '车辆未连接'];
-    if (value != null && Number.isFinite(value) && reading && reading.sampled_time_trusted && reading.sampled_ms != null && reading.sampled_ms <= Date.now() + 5000 && Math.max(Date.now()-reading.received_ms, reading.sampled_ms == null ? 0 : Date.now()-reading.sampled_ms) <= ttl) return [numeric(value,unit), ''];
-    if(reading&&reading.sampled_ms==null)return ['—','采样时间未知'];
-    return reading ? ['—', '已过期'] : ['—', '暂无读数'];
+    if (!reading) return ['—', '暂无读数'];
+    if (reading.sampled_ms == null) return ['—', '采样时间未知'];
+    var now=Date.now();
+    if (!reading.sampled_time_trusted || reading.sampled_ms > now+5000 || Math.max(now-reading.received_ms,now-reading.sampled_ms)>ttl) return ['—','已过期'];
+    var valid=typeof value==='string'?['P','R','N','D'].indexOf(value)>=0:value!=null&&Number.isFinite(value);
+    return valid?[typeof value==='string'?value:numeric(value,unit,digits),'']:['—','暂无读数'];
 }
 // Same step chips and freshness wording as web/src/shared/tesla-management.ts.
 function steps(s) {
     var needsPairing=['not_authorized','authorization_failed','pairing_failed','pairing_timeout','pairing_cancelled'].indexOf(s.phase)>=0, v=s.vehicle||{};
     var setup=!s.configured||!s.key_ready||!s.enabled?'下一步':'', pair=setup?'':s.pairing==='pairing'?'进行中':needsPairing?'下一步':'';
-    var link=setup||pair?'':v.connected&&['reading','vehicle_asleep','charge_paused','tires_paused','reads_paused'].indexOf(s.phase)>=0?'已连接':s.enabled?'下一步':'';
+    var link=setup||pair?'':v.connected&&['reading','vehicle_asleep','charge_paused','tires_paused','drive_paused','climate_read_paused','reads_degraded','reads_paused'].indexOf(s.phase)>=0?'已连接':s.enabled?'下一步':'';
     return [setup,pair,link,(s.climate||{}).authorized?'已授权':'',((s.ultra||{}).climate_control||{}).allowed?'已授权':''];
 }
 function freshnessSummary(connected, reasons) {
@@ -41,7 +46,7 @@ function freshnessSummary(connected, reasons) {
     if(reasons.indexOf('采样时间未知')>=0)return '车辆采样时间未知，已隐藏未确认的当前值';
     if (stale) return stale+' 项读数已过期或采样时间不可信，已隐藏旧值，等待车辆新数据。';
     if (missing===reasons.length) return '已连接，尚未收到车辆读数。';
-    return '电量与续航为 30 秒内采样，胎压为 2 分钟内采样。';
+    return '车速、挡位与功率为 10 秒内采样，电量、续航、里程与温度为 30 秒内采样，胎压为 2 分钟内采样。';
 }
 return view.extend({
     load: function() { return Promise.all([cp.call('tesla_status').catch(function(e) { return {error:e.message}; }),cp.call('status').catch(function(e) { return {error:e.message}; })]); },
@@ -68,6 +73,8 @@ return view.extend({
         this.deadline.textContent=s.pairing==='pairing'?'请在车内确认本机公钥'+(s.pairing_deadline_ms?'，窗口剩余 '+Math.max(0,Math.ceil((s.pairing_deadline_ms-Date.now())/1000))+' 秒':'')+'。':'';
         if (!this.dirty) { this.vin.value=s.vin||'';this.enabled.checked=s.enabled; }
         var texts=[metric(values.soc_pct,telemetry.soc_pct,'%',v.connected,30000),metric(values.range_km,telemetry.range_km,'km',v.connected,30000)].concat([0,1,2,3].map(function(i) { return metric((values.tires_kpa||[])[i],(telemetry.tires_kpa||[])[i],'kPa',v.connected,120000); }));
+        texts=texts.concat([metric(values.odometer_km,telemetry.odometer_km,'km',v.connected,30000,1),metric(values.speed_kph,telemetry.speed_kph,'km/h',v.connected,10000,1),metric(values.power_kw,telemetry.power_kw,'kW',v.connected,10000,1),metric(values.gear,telemetry.gear,'',v.connected,10000)]);
+        ['inside_temp_celsius','outside_temp_celsius','driver_temp_celsius','passenger_temp_celsius'].forEach(function(key){texts.push(metric((values.climate||{})[key],telemetry.climate,'°C',v.connected,30000));});
         this.readings.forEach(function(node,i) { node.replaceChildren(texts[i][0]); if (texts[i][1]) node.appendChild(E('small',{},texts[i][1])); });this.freshness.textContent=freshnessSummary(!!v.connected,texts.map(function(t){return t[1];}));steps(s).forEach(function(chip,i){self.chips[i].textContent=chip;self.chips[i].hidden=!chip;});
         var climate=s.climate||{}, data=climate.state, current=data&&this.climateFresh();this.driverKey.textContent=climate.key_ready?climate.authorized?'控制身份已通过车辆认证，空调权限以命令回执为准':'本机 Driver 身份已就绪，车辆授权待验证':'尚未准备独立 Driver 身份';this.driverFingerprint.textContent=climate.public_key_fingerprint||'—';
         this.climateValues.textContent=current?'空调：'+(data.hvac_on==null?'未知':data.hvac_on?'开启':'关闭')+' · 车内 '+numeric(data.inside_temp_celsius,'°C')+' · 车外 '+numeric(data.outside_temp_celsius,'°C')+' · 目标：驾驶位 '+numeric(data.driver_temp_celsius,'°C')+' / 副驾 '+numeric(data.passenger_temp_celsius,'°C'):'空调与温度：— · 尚无当前读数或读数已过期';
@@ -129,7 +136,8 @@ return view.extend({
         var temperature=this.action('tesla-climate-temperature','设置双区目标温度','tesla_climate_command',{title:'设置车辆目标温度？',description:function(){return '将发送一次目标温度命令：驾驶位 '+self.driver.value+' °C，副驾 '+self.passenger.value+' °C。车辆确认不会覆盖当前读数，结果未确认时不会自动重试。';},confirm:'设置目标温度'},function(){var data=(self.data.climate||{}).state;return control()&&self.climateFresh()&&data&&data.min_temp_celsius!=null&&data.max_temp_celsius!=null;},function(){var data=(self.data.climate||{}).state,left=Number(self.driver.value),right=Number(self.passenger.value);if(!self.driver.value||!self.passenger.value||!Number.isFinite(left)||!Number.isFinite(right)||!data||data.min_temp_celsius==null||data.max_temp_celsius==null||left<data.min_temp_celsius||left>data.max_temp_celsius||right<data.min_temp_celsius||right>data.max_temp_celsius)throw Error('请按车辆返回的温度范围填写两个目标温度');return ['temperature',undefined,left,right];});
         var nativeGrant=this.action('tesla-ultra-allow','允许本次 CarPlay 控制空调','tesla_ultra_control',{title:'允许当前 iPhone 控制车辆空调？',description:'允许当前已认证 CarPlay 会话发送空调开关和双区温度命令。不会申请新的车辆权限；换手机、重连、换车或停服后需重新允许，可随时撤销。',confirm:'允许本次会话'},function(){var u=self.data.ultra||{},c=u.climate_control||{};return configured()&&self.climateFresh()&&c.available&&Array.isArray(u.channels)&&u.channels.some(Boolean)&&!c.allowed;},function(){return [true,self.data.ultra.session,self.data.ultra.climate_control.context];});
         var nativeRevoke=this.action('tesla-ultra-revoke','撤销本次 CarPlay 空调控制','tesla_ultra_control',null,function(){return !!((self.data.ultra||{}).climate_control||{}).allowed;},function(){return [false,self.data.ultra.session,self.data.ultra.climate_control.context];});
-        this.readings=[];var readings=E('dl',{class:'cw-tesla-readings'},['电量','续航','左前胎压','右前胎压','左后胎压','右后胎压'].map(function(label,i){var dd=E('dd',{id:'tesla-reading-'+i},'—');self.readings.push(dd);return E('div',{},[E('dt',{},label),dd]);}));
+        this.readings=[];var readings=E('dl',{class:'cw-tesla-readings'},['电量','额定续航','左前胎压','右前胎压','左后胎压','右后胎压','总里程','车速','驱动功率','挡位','车内温度','车外温度','驾驶位目标温度','副驾目标温度'].map(function(label,i){var dd=E('dd',{id:'tesla-reading-'+i},'—');self.readings.push(dd);return E('div',{},[E('dt',{},label),dd]);}));
+        var readingNodes=Array.from(readings.children);[0,1,6,9,7,8,10,11,12,13,2,3,4,5].forEach(function(i){readings.appendChild(readingNodes[i]);});
         var form=E('form',{id:'tesla-config-form'},[field('车辆 VIN',this.vin),note('已保存的 VIN 会自动填入；更换车辆时直接修改。'),field('启用 Tesla 连接',this.enabled),note('车内配对前须勾选启用并保存；未启用时只保存车辆与本机密钥。'),E('div',{class:'cw-actions'},[save])]);form.addEventListener('submit',function(ev){ev.preventDefault();save.click();});
         var on=power(true),off=power(false);
         // One primary action per step; others are neutral or negative.

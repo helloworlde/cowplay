@@ -1,4 +1,60 @@
 use super::*;
+
+fn drive_reply(fields: &[u8], sampled_seconds: Option<u64>) -> Vec<u8> {
+    let mut state = fields.to_vec();
+    if let Some(seconds) = sampled_seconds { state.extend(proto::nested(4, &{ let mut v=vec![]; proto::int(1,seconds,&mut v); v })); }
+    proto::nested(2, &proto::nested(5, &state))
+}
+
+#[test]
+fn drive_queries_preserve_units_fractional_speed_signed_power_gear_and_sample_time() {
+    assert_eq!(Category::Drive.payload(), [0x12,4,0x0a,2,0x22,0]);
+    assert_eq!(Category::Climate.payload(), [0x12,4,0x0a,2,0x1a,0]);
+    let mut fields=proto::nested(1,&proto::nested(5,&[]));
+    proto::int(102,60,&mut fields);proto::fixed(106,60.5f32.to_bits(),&mut fields);
+    proto::int(103,(-23i64) as u64,&mut fields);proto::int(105,1_234_500,&mut fields);
+    let mut t=Telemetry::default();t.apply(decode_state(Category::Drive,&drive_reply(&fields,Some(100)),100_100).unwrap());
+    let values=t.fresh(100_200);
+    assert!((values.speed_kph.unwrap()-97.365312).abs()<0.00001);
+    assert_eq!(values.power_kw,Some(-23.0));assert_eq!(values.gear,Some(Gear::D));
+    assert!((values.odometer_km.unwrap()-19_867.35168).abs()<0.001);
+    let expired=t.fresh(110_001);
+    assert_eq!(expired.speed_kph,None);assert_eq!(expired.power_kw,None);assert_eq!(expired.gear,None);
+    assert_eq!(expired.odometer_km,values.odometer_km);
+    assert!(t.fresh(130_001).odometer_km.is_none());
+}
+
+#[test]
+fn drive_missing_zero_invalid_and_unknown_times_never_invent_park_or_stationary() {
+    let mut fields=vec![];proto::int(102,0,&mut fields);proto::int(103,0,&mut fields);proto::int(105,0,&mut fields);
+    let mut t=Telemetry::default();t.apply(decode_state(Category::Drive,&drive_reply(&fields,Some(1)),1000).unwrap());
+    let v=t.fresh(1000);assert_eq!(v.speed_kph,Some(0.0));assert_eq!(v.power_kw,Some(0.0));assert_eq!(v.odometer_km,Some(0.0));assert_eq!(v.gear,None);
+    t.apply(decode_state(Category::Drive,&drive_reply(&[],Some(1)),1000).unwrap());assert_eq!(t.fresh(1000),Values::default());
+    for sample in [None,Some(500)] {
+        t.apply(decode_state(Category::Drive,&drive_reply(&fields,sample),1000).unwrap());
+        assert_eq!(t.fresh(1000),Values::default());
+    }
+    for bad in [f32::NAN,f32::INFINITY,-1.0] {
+        let mut fields=vec![];proto::int(102,50,&mut fields);proto::fixed(106,bad.to_bits(),&mut fields);
+        t.apply(decode_state(Category::Drive,&drive_reply(&fields,Some(1)),1000).unwrap());assert!(t.speed_kph.is_none());
+    }
+    let mut fields=proto::nested(1,&proto::nested(2,&[]));fields.extend(proto::nested(1,&proto::nested(5,&[])));
+    assert_eq!(decode_state(Category::Drive,&drive_reply(&fields,Some(1)),1000),Err(Error::Malformed));
+    let mut fields=vec![];proto::int(103,1u64<<32,&mut fields);
+    assert_eq!(decode_state(Category::Drive,&drive_reply(&fields,Some(1)),1000),Err(Error::Malformed));
+}
+
+#[test]
+fn read_only_climate_keeps_measured_temperatures_separate_from_control_authorization() {
+    let mut fields=vec![];proto::fixed(101,24.5f32.to_bits(),&mut fields);proto::fixed(102,(-3.5f32).to_bits(),&mut fields);proto::int(110,0,&mut fields);
+    fields.extend(proto::nested(33,&{let mut v=vec![];proto::int(1,100,&mut v);proto::int(2,500_000_000,&mut v);v}));
+    let mut t=Telemetry::default();t.apply(decode_state(Category::Climate,&proto::nested(2,&proto::nested(4,&fields)),100_600).unwrap());
+    let s=t.fresh(100_700).climate.unwrap();assert_eq!(s.inside_temp_celsius,Some(24.5));assert_eq!(s.outside_temp_celsius,Some(-3.5));assert_eq!(s.hvac_on,Some(false));assert_eq!(s.sampled_ms,Some(100_500));
+    assert_eq!(s.driver_temp_celsius,None);assert_eq!(s.passenger_temp_celsius,None);
+    assert!(t.fresh(130_501).climate.is_none());
+    let mut missing=Telemetry::default();missing.apply(decode_state(Category::Climate,&proto::nested(2,&proto::nested(4,&[])),100_600).unwrap());
+    assert!(missing.fresh(100_600).climate.is_none());assert!(missing.climate.unwrap().sampled_ms.is_none());
+}
 #[test]
 fn application_rejection_is_not_protocol_busy() {
     let mut response=proto::nested(1,&[8,1]);

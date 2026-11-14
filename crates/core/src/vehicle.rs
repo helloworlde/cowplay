@@ -5,7 +5,7 @@ pub enum ClimateCommand {
     SetTemperature { driver_celsius: f32, passenger_celsius: f32 },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
 pub struct ClimateState {
     pub hvac_on: Option<bool>,
     pub inside_temp_celsius: Option<f32>,
@@ -26,16 +26,26 @@ impl ClimateState {
 pub enum Category {
     Charge,
     Tires,
+    Drive,
+    Climate,
 }
+impl Category {
+    pub const ALL: [Self; 4] = [Self::Charge, Self::Tires, Self::Drive, Self::Climate];
+    pub const fn index(self) -> usize {
+        match self { Self::Charge => 0, Self::Tires => 1, Self::Drive => 2, Self::Climate => 3 }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum Gear { P, R, N, D }
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
-pub struct Reading {
-    pub value: f64,
+pub struct Reading<T = f64> {
+    pub value: T,
     pub received_ms: u64,
     pub sample_received_ms: u64,
     pub sampled_ms: Option<u64>,
     pub sampled_time_trusted: bool,
 }
-impl Reading {
+impl<T> Reading<T> {
     pub fn age_ms(&self, now: u64) -> u64 {
         now.saturating_sub(self.received_ms)
             .max(if self.sampled_time_trusted {
@@ -58,12 +68,22 @@ pub struct Telemetry {
     pub soc_pct: Option<Reading>,
     pub range_km: Option<Reading>,
     pub tires_kpa: [Option<Reading>; 4],
+    pub speed_kph: Option<Reading>,
+    pub power_kw: Option<Reading>,
+    pub odometer_km: Option<Reading>,
+    pub gear: Option<Reading<Gear>>,
+    pub climate: Option<Reading<ClimateState>>,
 }
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Values {
     pub soc_pct: Option<f64>,
     pub range_km: Option<f64>,
     pub tires_kpa: [Option<f64>; 4],
+    pub speed_kph: Option<f64>,
+    pub power_kw: Option<f64>,
+    pub odometer_km: Option<f64>,
+    pub gear: Option<Gear>,
+    pub climate: Option<ClimateState>,
 }
 impl Telemetry {
     pub fn fresh(&self, now: u64) -> Values {
@@ -72,6 +92,11 @@ impl Telemetry {
             soc_pct: value(self.soc_pct, 30_000),
             range_km: value(self.range_km, 30_000),
             tires_kpa: self.tires_kpa.map(|r| value(r, 120_000)),
+            speed_kph: value(self.speed_kph, 10_000),
+            power_kw: value(self.power_kw, 10_000),
+            odometer_km: value(self.odometer_km, 30_000),
+            gear: self.gear.filter(|r| r.fresh(now, 10_000)).map(|r| r.value),
+            climate: self.climate.filter(|r| r.fresh(now, 30_000)).map(|r| r.value),
         }
     }
     pub fn apply(&mut self, update: Update) {
@@ -80,6 +105,13 @@ impl Telemetry {
                 self.soc_pct = soc_pct;
                 self.range_km = range_km;
             }
+            Update::Drive { speed_kph, power_kw, odometer_km, gear } => {
+                self.speed_kph = speed_kph;
+                self.power_kw = power_kw;
+                self.odometer_km = odometer_km;
+                self.gear = gear;
+            }
+            Update::Climate(climate) => self.climate = Some(climate),
             Update::Tires(mut tires) => {
                 for (new, old) in tires.iter_mut().zip(self.tires_kpa) {
                     if let (Some(new), Some(old)) = (new, old) {
@@ -100,4 +132,16 @@ pub enum Update {
         range_km: Option<Reading>,
     },
     Tires([Option<Reading>; 4]),
+    Drive {
+        speed_kph: Option<Reading>,
+        power_kw: Option<Reading>,
+        odometer_km: Option<Reading>,
+        gear: Option<Reading<Gear>>,
+    },
+    Climate(Reading<ClimateState>),
+}
+impl Update {
+    pub fn category(&self) -> Category {
+        match self { Self::Charge { .. } => Category::Charge, Self::Tires(_) => Category::Tires, Self::Drive { .. } => Category::Drive, Self::Climate(_) => Category::Climate }
+    }
 }

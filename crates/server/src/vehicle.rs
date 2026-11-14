@@ -37,9 +37,8 @@ pub struct Snapshot {
 }
 struct State {
     snapshot: Snapshot,
-    charge_current: bool,
-    tires_current: bool,
-    paused: [bool; 2],
+    current: [bool; 4],
+    paused: [bool; 4],
 }
 pub struct Feed {
     state: Mutex<State>,
@@ -71,9 +70,8 @@ impl Feed {
         Arc::new(Self {
             state: Mutex::new(State {
                 snapshot,
-                charge_current: false,
-                tires_current: false,
-                paused: [false; 2],
+                current: [false; 4],
+                paused: [false; 4],
             }),
             changed,
             retry,
@@ -102,6 +100,7 @@ impl Feed {
         Some(receiver)
     }
     pub fn snapshot(&self) -> Snapshot {
+        self.tick();
         self.state.lock().unwrap().snapshot.clone()
     }
     pub fn subscribe(&self) -> watch::Receiver<Snapshot> {
@@ -118,16 +117,14 @@ impl Feed {
     pub fn reset(&self) {
         self.modify(|s| {
             s.snapshot.telemetry = Telemetry::default();
-            s.paused = [false; 2];
-            s.charge_current = false;
-            s.tires_current = false;
+            s.paused = [false; 4];
+            s.current = [false; 4];
         });
     }
     pub fn status(&self, enabled: bool, connected: bool, phase: &'static str) {
         self.modify(|s| {
             if !connected || !enabled {
-                s.charge_current = false;
-                s.tires_current = false;
+                s.current = [false; 4];
             }
             s.snapshot.enabled = enabled;
             s.snapshot.connected = connected;
@@ -136,10 +133,9 @@ impl Feed {
     }
     pub fn apply(&self, update: Update) {
         self.modify(|s| {
-            match &update {
-                Update::Charge { .. } => { s.charge_current = s.snapshot.connected; s.paused[0] = false; },
-                Update::Tires(_) => { s.tires_current = s.snapshot.connected; s.paused[1] = false; },
-            }
+            let index = update.category().index();
+            s.current[index] = s.snapshot.connected;
+            s.paused[index] = false;
             s.snapshot.telemetry.apply(update);
             s.snapshot.phase = "reading";
         });
@@ -147,9 +143,13 @@ impl Feed {
     /// Failed categories must not retain values while another category is still healthy.
     pub fn read_failed(&self, category: Category, paused: bool) {
         self.modify(|s| {
+            s.current[category.index()] = false;
+            s.paused[category.index()] = paused;
             match category {
-                Category::Charge => { s.charge_current = false; s.snapshot.telemetry.soc_pct = None; s.snapshot.telemetry.range_km = None; s.paused[0] = paused; }
-                Category::Tires => { s.tires_current = false; s.snapshot.telemetry.tires_kpa = [None;4]; s.paused[1] = paused; }
+                Category::Charge => { s.snapshot.telemetry.soc_pct = None; s.snapshot.telemetry.range_km = None; }
+                Category::Tires => { s.snapshot.telemetry.tires_kpa = [None;4]; }
+                Category::Drive => { s.snapshot.telemetry.speed_kph = None; s.snapshot.telemetry.power_kw = None; s.snapshot.telemetry.odometer_km = None; s.snapshot.telemetry.gear = None; }
+                Category::Climate => { s.snapshot.telemetry.climate = None; }
             }
         });
     }
@@ -160,10 +160,12 @@ impl Feed {
         let mut state = self.state.lock().unwrap();
         let before = state.snapshot.clone();
         change(&mut state);
-        let reading = matches!(state.snapshot.phase, "reading" | "charge_paused" | "tires_paused" | "reads_paused");
+        let reading = matches!(state.snapshot.phase, "reading" | "charge_paused" | "tires_paused" | "drive_paused" | "climate_read_paused" | "reads_degraded" | "reads_paused");
         if reading {
-            state.snapshot.phase = match state.paused {
-                [true,true] => "reads_paused", [true,false] => "charge_paused", [false,true] => "tires_paused", _ => "reading",
+            state.snapshot.phase = match state.paused.iter().filter(|p| **p).count() {
+                0 => "reading", 4 => "reads_paused",
+                1 => ["charge_paused", "tires_paused", "drive_paused", "climate_read_paused"][state.paused.iter().position(|p| *p).unwrap()],
+                _ => "reads_degraded",
             };
         }
         let mut values = if state.snapshot.connected && reading {
@@ -171,13 +173,17 @@ impl Feed {
         } else {
             Values::default()
         };
-        if !state.charge_current {
+        if !state.current[Category::Charge.index()] {
             values.soc_pct = None;
             values.range_km = None;
         }
-        if !state.tires_current {
+        if !state.current[Category::Tires.index()] {
             values.tires_kpa = [None; 4];
         }
+        if !state.current[Category::Drive.index()] {
+            values.speed_kph = None; values.power_kw = None; values.odometer_km = None; values.gear = None;
+        }
+        if !state.current[Category::Climate.index()] { values.climate = None; }
         state.snapshot.values = values;
         if state.snapshot.enabled != before.enabled
             || state.snapshot.connected != before.connected
@@ -194,7 +200,7 @@ impl Feed {
 mod tests {
     use super::*;
     use f50_core::vehicle::Reading;
-    fn reading(value: f64) -> Reading {
+    fn reading<T>(value: T) -> Reading<T> {
         let now = now_ms();
         Reading {
             value,
@@ -213,6 +219,13 @@ mod tests {
             range_km: Some(reading(320.0)),
         });
         feed.apply(Update::Tires([Some(reading(250.0)); 4]));
+        let drive = || Update::Drive {speed_kph:Some(reading(0.0)),power_kw:Some(reading(-10.0)),odometer_km:Some(reading(12345.0)),gear:Some(reading(f50_core::vehicle::Gear::P))};
+        // A typed gear reading shares the same timestamp policy as numeric readings.
+        feed.apply(drive());
+        let now=now_ms();
+        let climate = f50_core::vehicle::ClimateState {inside_temp_celsius:Some(24.0),sampled_ms:Some(now),..Default::default()};
+        feed.apply(Update::Climate(f50_core::vehicle::Reading { value:climate,received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true }));
+        assert!(feed.snapshot().values.climate.is_some());assert!(!feed.climate().authorized);
         assert_eq!(feed.snapshot().values.soc_pct, Some(68.0));
         feed.status(true, false, "disconnected");
         feed.status(true, true, "authorizing");
@@ -224,6 +237,10 @@ mod tests {
         });
         assert_eq!(feed.snapshot().values.soc_pct, Some(69.0));
         assert_eq!(feed.snapshot().values.tires_kpa, [None; 4]);
+        assert_eq!(feed.snapshot().values.power_kw,None);assert_eq!(feed.snapshot().values.gear,None);assert_eq!(feed.snapshot().values.climate,None);
+        feed.apply(drive());assert_eq!(feed.snapshot().values.power_kw,Some(-10.0));
+        feed.read_failed(Category::Drive,true);
+        assert_eq!(feed.snapshot().values.odometer_km,None);assert_eq!(feed.snapshot().values.soc_pct,Some(69.0));
         feed.apply(Update::Tires([Some(reading(251.0)); 4]));
         assert_eq!(feed.snapshot().values.tires_kpa, [Some(251.0); 4]);
         feed.reset();

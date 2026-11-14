@@ -59,6 +59,10 @@ pub(super) fn decode(payload: &[u8]) -> Result<ClimateState> {
         .ok_or(Error::Malformed)?
         .nested(4)?
         .ok_or(Error::Malformed)?;
+    decode_fields(state)
+}
+
+pub(super) fn decode_fields(state: Message<'_>) -> Result<ClimateState> {
     let temperature = |field| -> Result<Option<f32>> {
         Ok(state
             .fixed(field)?

@@ -18,12 +18,63 @@ fn opened(bytes: &[u8]) -> Value {
 }
 fn iid(values: &Value, id: i64) -> Option<&Value> { values.as_dict()?.iter().find(|(key,_)| key.as_int()==Some(id)).map(|(_,v)|v) }
 
+#[tokio::test]
+async fn core_monitor_readings_reach_native_read_only_gauges_and_expire_without_granting_control() {
+    use f50_core::vehicle::{ClimateState, Gear, Reading, Update};
+    fn reading<T>(value:T)->Reading<T> {let now=feed::now_ms();Reading{value,received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true}}
+    let feed=feed::Feed::new();feed.status(true,true,"reading");
+    let probe=Probe::with_feed(feed.clone());
+    let ids=[1798,1799,2818,521];
+    let read=||request("readRequest",Value::Array(ids.map(Value::Int).to_vec()));
+    let missing=opened(&probe.state.lock().unwrap().handle(Lane::High,&read())[0].1);
+    for id in ids {assert_eq!(iid(missing.get("errors").unwrap(),id),Some(&Value::Int(-6727)),"no template measurement for {id}");}
+    feed.apply(Update::Drive{speed_kph:Some(reading(0.0)),power_kw:Some(reading(-23.0)),odometer_km:Some(reading(160.9344)),gear:Some(reading(Gear::P))});
+    feed.apply(Update::Climate(reading(ClimateState{inside_temp_celsius:Some(24.5),outside_temp_celsius:Some(-3.5),sampled_ms:Some(feed::now_ms()),..Default::default()})));
+    probe.refresh().unwrap();
+    let (sender,mut outgoing)=mpsc::channel(16);probe.outgoing.lock().unwrap().insert(0,sender);
+    let s=opened(&probe.state.lock().unwrap().handle(Lane::High,&read())[0].1);
+    for (id,value) in [(1798,Value::Int(161)),(1799,Value::Int(100)),(2818,Value::Real(-23.0)),(521,Value::Real(24.5))] {assert_eq!(iid(s.get("values").unwrap(),id),Some(&value));}
+    let description=climate_description(&probe);
+    assert_eq!(climate_characteristic(&description,521).get("writable"),Some(&Value::Bool(false)));
+    assert!(!description.get("services").unwrap().as_array().unwrap().iter().flat_map(|s|s.get("characteristics").unwrap().as_array().unwrap()).any(|c|c.get("iid").and_then(Value::as_int)==Some(535)),"do not invent a second cabin sensor");
+    for id in ids {
+        let written=opened(&probe.state.lock().unwrap().handle(Lane::High,&request("writeRequest",Value::Dict(vec![(Value::Int(id),Value::Int(1))])))[0].1);
+        assert_eq!(iid(written.get("errors").unwrap(),id),Some(&Value::Int(-6727)));
+    }
+    assert!(!feed.climate().authorized);assert!(probe.set_climate_control(true,feed.climate().context).is_err());
+    probe.state.lock().unwrap().handle(Lane::High,&request("registerRequest",Value::Array(ids.map(Value::Int).to_vec())));
+    feed.read_failed(f50_core::vehicle::Category::Drive,true);feed.read_failed(f50_core::vehicle::Category::Climate,true);probe.refresh().unwrap();
+    let mut invalidated=Vec::new();while let Ok(message)=outgoing.try_recv(){let value=opened(&message);if let Some(v)=value.get("values").and_then(Value::as_dict){invalidated.extend(v.iter().cloned());}}
+    for id in ids {assert!(invalidated.contains(&(Value::Int(id),Value::Null)),"subscribed measurement {id} invalidated");}
+    assert!(feed.snapshot().values.speed_kph.is_none());assert!(feed.snapshot().values.climate.is_none());
+}
+
 fn climate_reading(feed: &feed::Feed) {
     let now = feed::now_ms();
     feed.publish_climate(true, Some(f50_core::vehicle::ClimateState {
         hvac_on: Some(false), driver_temp_celsius: Some(21.0), passenger_temp_celsius: Some(22.0),
         min_temp_celsius: Some(15.0), max_temp_celsius: Some(28.0), sampled_ms: Some(now), ..Default::default()
     }), Some(now));
+}
+
+#[tokio::test]
+async fn native_single_zone_write_keeps_the_other_zone_from_the_same_fresh_measurement_shown() {
+    use f50_core::vehicle::{ClimateCommand,ClimateState,Reading,Update};
+    let feed=feed::Feed::new();feed.status(true,true,"reading");
+    let now=feed::now_ms();
+    let driver=ClimateState{driver_temp_celsius:Some(21.0),passenger_temp_celsius:Some(22.0),min_temp_celsius:Some(15.0),max_temp_celsius:Some(28.0),sampled_ms:Some(now-5000),..Default::default()};
+    feed.publish_climate(true,Some(driver),Some(now-5000));
+    let monitor=ClimateState{passenger_temp_celsius:Some(25.0),sampled_ms:Some(now),..driver};
+    feed.apply(Update::Climate(Reading{value:monitor,received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true}));
+    let mut requests=feed.take_climate_requests().unwrap();let probe=Probe::with_feed(feed.clone());
+    let (sender,_outgoing)=mpsc::channel(16);probe.outgoing.lock().unwrap().insert(0,sender);
+    probe.set_climate_control(true,feed.climate().context).unwrap();
+    let response=opened(&probe.state.lock().unwrap().handle(Lane::High,&request("readRequest",Value::Array(vec![Value::Int(534)])))[0].1);
+    assert_eq!(iid(response.get("values").unwrap(),534),Some(&Value::Real(25.0)));
+    let pending=probe.native_write(0,&request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.0))]))).unwrap().unwrap().unwrap();
+    let command=requests.try_recv().unwrap();
+    assert_eq!(command.command,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:25.0}),"an unchanged zone must not be restored to an older Driver reading");
+    drop(pending);
 }
 
 fn climate_description(probe: &Probe) -> Value {
