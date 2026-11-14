@@ -126,6 +126,8 @@ pub struct Manager {
 fn phone_path(path: &str, adapter: u16) -> bool { path.starts_with(&format!("/org/bluez/hci{adapter}/dev_")) && f50_server::phones::device_component(path).is_ok() }
 #[derive(Clone, serde::Serialize)]
 pub struct SavedPhone { pub id: String, pub name: String, pub selected: bool, pub connected: bool }
+#[derive(Debug,PartialEq,Eq)]
+pub enum PairOutcome {Paired,WaitingForPhone}
 #[derive(serde::Serialize)]
 pub struct NearbyDevice {
     pub id: String,
@@ -603,9 +605,9 @@ impl Manager {
     #[cfg(test)]
     pub(crate) fn set_fresh_for_test(&self, device: &str) { let mut s = self.state.lock().unwrap(); s.fresh = Some(device.into()); s.fresh_started = true; }
     /// The fresh phone's own invitation finished (connected, failed or superseded).
-    pub fn finish_new_pairing(&self, device: &str) {
+    pub fn finish_new_pairing(&self, device: &str, selection: u64) {
         let mut s = self.state.lock().unwrap();
-        if s.fresh.as_deref() == Some(device) { s.fresh = None; s.fresh_started = false; }
+        if s.selection == selection && s.fresh.as_deref() == Some(device) { s.fresh = None; s.fresh_started = false; }
     }
     /// A newer user choice (cancel, disconnect, another phone) consumes the hand-off; `keep` survives.
     pub fn supersede_new_pairing(&self, keep: Option<&str>) {
@@ -728,7 +730,10 @@ impl Manager {
         state.pairing_stop = Some(stop);
         Ok(stopped)
     }
-    pub async fn pair(&self, device:&str, generation:u64, mut stopped:watch::Receiver<bool>) -> crate::RuntimeResult<()> {
+    pub async fn pair(&self, device:&str, generation:u64, mut stopped:watch::Receiver<bool>) -> crate::RuntimeResult<PairOutcome> {
+        let selection = self.state.lock().unwrap().selection;
+        let mut authentication_rejected = false;
+        let mut timed_out = false;
         // BlueZ's Pair reply also waits for SDP, after the confirmed bond is already saved.
         // Observe that bond without blocking confirmation/cancellation on the operation gate.
         let request = tokio::time::timeout(Duration::from_secs(120), async {
@@ -739,11 +744,14 @@ impl Manager {
         tokio::pin!(request);
         let mut observe = tokio::time::interval(Duration::from_millis(250));
         observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let result = loop { tokio::select! {biased;
+        let mut result = loop { tokio::select! {biased;
             _ = stopped.changed() => return Err("配对已取消".into()),
-            result = &mut request => break result
-                .map_err(|_| "iPhone 配对超时，请保持设置 › 蓝牙页面打开后重试".to_owned())
-                .and_then(|r| r.map_err(|e| format!("蓝牙配对未完成：{e}"))),
+            result = &mut request => {
+                timed_out = result.is_err();
+                authentication_rejected = matches!(&result,Ok(Err(zbus::Error::MethodError(name,_,_))) if name.as_str()=="org.bluez.Error.AuthenticationRejected");
+                break result.map_err(|_| "iPhone 配对超时，请保持设置 › 蓝牙页面打开后重试".to_owned())
+                    .and_then(|r|r.map_err(|e|format!("蓝牙配对未完成：{e}")));
+            }
             _ = observe.tick() => {
                 let _guard = self.gate.lock().await;
                 let current = {let state = self.state.lock().unwrap(); !state.stopping && state.attempt.as_ref()
@@ -753,10 +761,10 @@ impl Manager {
                 }
                 match self.observe_bonded_pairing(device).await {
                     Ok(true) => {
-                        // ConnectProfile is busy while SDP is pending. Disconnect ends that browse
-                        // and preserves its bond; CancelPairing can remove the completed bond.
-                        f50_server::diag_log!(Info,"bt","蓝牙绑定已保存；结束尚未返回的服务发现后连接 CarPlay");
-                        break self.cancel_outgoing_locked().await.map_err(|e|format!("配对已保存，但服务发现清理失败：{e}"));
+                        // Publishing progress is not permission to tear down the fresh ACL.
+                        // Keep the original Pair/SDP request and its original total deadline.
+                        f50_server::diag::diag().link_step("bluetooth","active","蓝牙绑定已保存，正在等待手机服务发现完成");
+                        f50_server::diag_log!(Info,"bt","蓝牙绑定已保存；保留当前连接，等待服务发现完成");
                     }
                     Ok(false) => {}
                     Err(error) => break Err(format!("无法保存配对结果：{error}")),
@@ -764,6 +772,40 @@ impl Manager {
             }
         }};
         let _guard = self.gate.lock().await;
+        let confirmed_bond = {
+            let mut state = self.state.lock().unwrap();
+            authentication_rejected && !state.stopping && state.selection==selection
+                && state.fresh.as_deref()==Some(device)
+                && state.attempt.as_mut().is_some_and(|a|a.generation==generation && a.device.as_deref()==Some(device) && a.window.phase(Instant::now())==Phase::Paired)
+        };
+        if confirmed_bond && self.validate_phone(device).await.is_ok() {
+            // An incoming handshake may finish while the old outgoing Pair reply is in flight.
+            // Its already-confirmed, saved bond is stronger evidence than that stale rejection.
+            let mut state = self.state.lock().unwrap();
+            if !state.stopping && state.selection==selection && state.fresh.as_deref()==Some(device)
+                && state.attempt.as_mut().is_some_and(|a|a.generation==generation && a.device.as_deref()==Some(device) && a.window.phase(Instant::now())==Phase::Paired) {
+                result=Ok(());
+                f50_server::diag_log!(Info,"bt","旧主动配对请求被拒绝；同一手机的已确认绑定仍有效，继续唯一连接邀请 generation={generation}");
+            }
+        }
+        let waiting = {
+            let mut state = self.state.lock().unwrap();
+            if authentication_rejected && !state.stopping && state.selection == selection {
+                let live = state.attempt.as_mut().filter(|a|a.generation==generation && a.device.as_deref()==Some(device))
+                    .is_some_and(|a|matches!(a.window.phase(Instant::now()),Phase::Waiting|Phase::Confirm{..}|Phase::Pairing));
+                if live { state.pairing_stop.take(); }
+                live
+            } else {false}
+        };
+        if waiting {
+            // BlueZ maps both remote busy and rejection to AuthenticationRejected. Do not
+            // auto-retry or auto-confirm; retain only the original finite, targeted window.
+            let accepted=self.state.lock().unwrap().attempt_phase()==Some(Phase::Pairing);
+            let text=if accepted {"主动配对请求未完成；已保留确认，等待手机保存绑定"} else {"主动配对未完成；窗口仍开放，请从 iPhone 蓝牙页选择接收端并核对配对码"};
+            f50_server::diag::diag().link_step("bluetooth","active",text);
+            f50_server::diag_log!(Warn,"bt","主动配对被拒绝；保留原窗口等待同一手机完成配对 generation={generation} confirmed={accepted}");
+            return Ok(PairOutcome::WaitingForPhone);
+        }
         let phase = {
             let mut state = self.state.lock().unwrap();
             let stopping = state.stopping;
@@ -786,6 +828,7 @@ impl Manager {
                     Ok(_) => Err("配对尚未经过两端确认，请重新扫描后重试".to_owned()),
                 }
             }
+            Err(_) if timed_out && phase == Phase::Paired => Err("蓝牙绑定已保存，但手机服务发现超时；已保留绑定，可从已保存手机重新连接".to_owned()),
             Err(error) => Err(error),
         };
         if let Err(error) = result {
@@ -794,11 +837,15 @@ impl Manager {
                 if let Some(attempt) = state.attempt.as_mut() { attempt.window.cancel(); attempt.reply.take(); }
                 state.pairing_error = Some(error.clone());
             }
-            self.cancel_outgoing_locked().await?;
+            if let Err(cleanup) = self.cancel_outgoing_locked().await {
+                let full=format!("{error}；蓝牙清理未完成：{cleanup}");
+                self.state.lock().unwrap().pairing_error=Some(full.clone());
+                return Err(full.into());
+            }
             return Err(error.into())
         }
         self.state.lock().unwrap().pairing_stop.take();
-        Ok(())
+        Ok(PairOutcome::Paired)
     }
     pub async fn validate_phone(&self,device:&str)->crate::RuntimeResult<()> {
         if !phone_path(device, self.adapter_index) || !self.saved_phones().await?.iter().any(|p|p.id==device) {return Err("所选手机未配对，请先配对新 iPhone".into())}
@@ -813,7 +860,11 @@ impl Manager {
     }
     /// Revoke the old request before awaiting its gate; late FDs remain unauthorized.
     pub async fn quiesce(&self,selection:u64)->crate::RuntimeResult<()> {
-        let target={let mut s=self.state.lock().unwrap();s.selection=selection;
+        let target={let mut s=self.state.lock().unwrap();
+            // Revoke this selection's handoff synchronously; its late task must not
+            // clear a newly paired handoff for the same phone in a later selection.
+            if s.selection!=selection {s.fresh=None;s.fresh_started=false;}
+            s.selection=selection;
             if s.profile_request==ProfileRequest::Opening {s.profile_request=ProfileRequest::Cancelling;}
             if let Some(active)=&s.active {let _=active.stop.send(true);}
             s.profile_target.clone().or_else(||s.phone.clone())};
@@ -843,15 +894,18 @@ impl Manager {
         if cleanup {
             self.cancel_profile_request(&target).await?;
         }
-        {
+        let selection = {
             let mut state = self.state.lock().unwrap();
             if state.stopping {
                 return Err("service is stopping".into());
             }
             state.profile_target = Some(target.clone());
             state.profile_request = ProfileRequest::Opening;
-        }
+            state.selection
+        };
         let _pending = PendingProfile(&self.state);
+        let started = Instant::now();
+        f50_server::diag_log!(Info,"bt","RFCOMM profile invitation started selection={selection}");
         let result: zbus::Result<()> = async {
             self.proxy(&target, "org.bluez.Device1")
                 .await?
@@ -859,6 +913,8 @@ impl Manager {
                 .await
         }
         .await;
+        let outcome = match &result {Ok(())=>"ok",Err(zbus::Error::MethodError(name,_,_))=>name.as_str(),Err(_)=>"transport_error"};
+        f50_server::diag_log!(Info,"bt","RFCOMM profile reply selection={selection} outcome={outcome} elapsed_ms={} channel_active={}",started.elapsed().as_millis(),self.state.lock().unwrap().active.is_some());
         {
             let mut state = self.state.lock().unwrap();
             // The FD is stronger evidence than a lost/late method reply. Do not tear down a live channel.
@@ -1197,12 +1253,14 @@ impl Profile {
         let fd: std::os::fd::OwnedFd = fd.into();
         crate::rfcomm::validate(&fd).map_err(|_| rejected())?;
         let mut state = m.state.lock().unwrap();
-        if state.stopping
-            || state.active.is_some()
-            || state.profile_request != ProfileRequest::Opening
-            || state.profile_target.as_deref() != Some(device.as_str())
-            || state.phone.as_deref() != Some(device.as_str())
-        {
+        let reason = if state.stopping {Some("service_stopping")}
+            else if state.active.is_some() {Some("channel_already_active")}
+            else if state.profile_request != ProfileRequest::Opening {Some("no_current_profile_request")}
+            else if state.profile_target.as_deref() != Some(device.as_str()) {Some("profile_target_changed")}
+            else if state.phone.as_deref() != Some(device.as_str()) {Some("phone_selection_changed")}
+            else {None};
+        if let Some(reason) = reason {
+            f50_server::diag_log!(Warn,"bt","RFCOMM callback rejected reason={reason} selection={} channel_epoch={}",state.selection,state.epoch);
             return Err(rejected());
         }
         state.epoch = state.epoch.checked_add(1).ok_or_else(rejected)?;
@@ -1328,11 +1386,17 @@ pub(crate) mod recovery_tests {
         cancel_pairings: AtomicUsize,
         paired: AtomicBool,
         fail_pair: AtomicBool,
+        reject_pair_before_confirmation: AtomicBool,
+        hold_rejection: AtomicBool,
+        rejection_reply: tokio::sync::Notify,
         hold_pair_reply: AtomicBool,
         pair_browse_pending: AtomicBool,
         hold_pair_start: AtomicBool,
     }
     struct Device(Arc<Remote>, bool, &'static str, &'static str, Option<Arc<HeldObjects>>);
+    #[derive(Debug,zbus::DBusError)]
+    #[zbus(prefix="org.bluez.Error")]
+    enum PairFailure {AuthenticationRejected(String),Failed(String)}
     #[derive(Default)]
     struct Adapter {pairable:bool,discoverable:bool,discovering:bool,alias:String,transport:String,stored_alias:String,powered_off:bool,removed:Vec<String>}
     #[zbus::interface(name = "org.bluez.Adapter1")]
@@ -1365,17 +1429,21 @@ pub(crate) mod recovery_tests {
         #[zbus(property)] fn icon(&self)->&str {self.3}
         #[zbus(property)] fn connected(&self)->bool {false}
         #[zbus(property)] fn bonded(&self)->bool {self.1 || self.0.paired.load(Ordering::SeqCst)}
-        async fn pair(&self, #[zbus(connection)] connection:&Connection, #[zbus(header)] header:Header<'_>)->zbus::fdo::Result<()> {
+        async fn pair(&self, #[zbus(connection)] connection:&Connection, #[zbus(header)] header:Header<'_>)->std::result::Result<(),PairFailure> {
             self.0.pair_calls.fetch_add(1,Ordering::SeqCst);
             self.0.pairing.notify_one();
             if self.0.hold_pair_start.load(Ordering::SeqCst) {
                 self.0.release.notified().await;
-                return Err(zbus::fdo::Error::Failed("synthetic cancelled pairing".into()))
+                return Err(PairFailure::Failed("synthetic cancelled pairing".into()))
             }
-            if self.0.fail_pair.load(Ordering::SeqCst) { return Err(zbus::fdo::Error::Failed("synthetic pairing rejection".into())) }
+            if self.0.reject_pair_before_confirmation.load(Ordering::SeqCst) {
+                if self.0.hold_rejection.load(Ordering::SeqCst) {self.0.rejection_reply.notified().await;}
+                return Err(PairFailure::AuthenticationRejected("Authentication Rejected".into()));
+            }
+            if self.0.fail_pair.load(Ordering::SeqCst) { return Err(PairFailure::Failed("synthetic pairing rejection".into())) }
             let agent=Proxy::new(connection,":1.43",AGENT,"org.bluez.Agent1").await.unwrap();
             agent.call::<_,_,()>("RequestConfirmation",&(header.path().unwrap(),42u32)).await
-                .map_err(|e|zbus::fdo::Error::Failed(e.to_string()))?;
+                .map_err(|e|PairFailure::Failed(e.to_string()))?;
             self.0.paired.store(true,Ordering::SeqCst);
             if self.0.hold_pair_reply.load(Ordering::SeqCst) {
                 self.0.pair_browse_pending.store(true,Ordering::SeqCst);
@@ -1704,6 +1772,157 @@ pub(crate) mod recovery_tests {
         manager.open().await.unwrap();assert!(manager.status().pairing_error.is_none());manager.cancel().await.unwrap();
     }
     #[tokio::test]
+    async fn rejected_outbound_pair_still_accepts_later_phone_confirmation_in_the_original_window() {
+        let (manager,server,a,b,hub,_dir)=phones_fixture().await;
+        manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
+        crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
+        const TARGET:&str="/org/bluez/hci0/dev_00_11_22_33_44_88";
+        let remote=nearby(&manager,&server,TARGET,"iPhone X","phone").await;
+        remote.reject_pair_before_confirmation.store(true,Ordering::SeqCst);
+        let generation=manager.status().generation;
+        let deadline=manager.state.lock().unwrap().attempt.as_ref().unwrap().window.deadline;
+        crate::phone_flow::pair_device(&manager,&hub,TARGET,generation).await.unwrap();
+        wait_for(||manager.state.lock().unwrap().pairing_stop.is_none()).await;
+        assert_eq!(manager.status().phase,"Waiting","a rejected outbound request must not cancel a still-live inbound window");
+        assert_eq!(manager.status().generation,generation);
+        assert_eq!(manager.state.lock().unwrap().attempt.as_ref().unwrap().window.deadline,deadline);
+        assert_eq!(remote.disconnects.load(Ordering::SeqCst),0,"do not tear down a potential incoming handshake");
+        assert_eq!(remote.pair_calls.load(Ordering::SeqCst),1,"do not silently retry pairing");
+        let agent=Proxy::new(&server,":1.43",AGENT,"org.bluez.Agent1").await.unwrap();
+        assert!(agent.call::<_,_,()>("RequestConfirmation",&(OwnedObjectPath::try_from(OTHER).unwrap(),42u32)).await.is_err(),"another phone is not the selected pairing target");
+        incoming_pair(&manager,&server,TARGET,&remote).await;
+        let device=manager.take_new_pairing().expect("the newly confirmed phone must reach the service handoff");
+        assert_eq!(device,TARGET);assert_eq!(manager.take_new_pairing(),None);
+        let task=tokio::spawn({let (m,h)=(manager.clone(),hub.clone());let epoch=hub.phones.epoch();async move{crate::phone_flow::connect_new_pairing(&m,&h,&device,epoch).await}});
+        remote.connecting.notified().await;
+        assert_eq!(remote.calls.load(Ordering::SeqCst),1);
+        assert_eq!(a.calls.load(Ordering::SeqCst)+b.calls.load(Ordering::SeqCst),0);
+        assert_eq!(manager.selected_phone().as_deref(),Some(TARGET));
+        let epoch=hub.pause_phone().unwrap();manager.quiesce(epoch).await.unwrap();task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn completed_bond_keeps_its_acl_until_sdp_finishes_then_invites_once() {
+        let (manager,server,a,b,hub,_dir)=phones_fixture().await;
+        manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
+        crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
+        const TARGET:&str="/org/bluez/hci0/dev_00_11_22_33_44_88";
+        let remote=nearby(&manager,&server,TARGET,"iPhone X","phone").await;
+        remote.hold_pair_reply.store(true,Ordering::SeqCst);
+        crate::phone_flow::pair_device(&manager,&hub,TARGET,manager.status().generation).await.unwrap();
+        wait_for(||manager.status().request.is_some()).await;
+        let status=manager.status();manager.confirm(status.generation,status.request.unwrap(),true).unwrap();
+        wait_for(||manager.status().phase=="Paired").await;
+        assert!(remote.pair_browse_pending.load(Ordering::SeqCst));
+        assert_eq!(remote.disconnects.load(Ordering::SeqCst),0,"publishing a completed bond must preserve its fresh ACL");
+        assert_eq!(remote.calls.load(Ordering::SeqCst),0,"do not ConnectProfile while BlueZ is still resolving services");
+        assert_eq!(manager.take_new_pairing(),None,"only the original outbound task owns this invitation");
+        remote.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1),remote.connecting.notified()).await.unwrap();
+        assert_eq!(remote.calls.load(Ordering::SeqCst),1);
+        assert_eq!(remote.disconnects.load(Ordering::SeqCst),0);
+        assert_eq!(remote.cancel_pairings.load(Ordering::SeqCst),0);
+        assert_eq!(a.calls.load(Ordering::SeqCst)+b.calls.load(Ordering::SeqCst),0);
+        let epoch=hub.pause_phone().unwrap();manager.quiesce(epoch).await.unwrap();
+    }
+    #[tokio::test]
+    async fn incoming_confirmation_survives_a_late_outbound_rejection_and_still_requires_the_users_decision() {
+        for accept in [false,true] {
+            let (manager,server,_a,_b,hub,_dir)=phones_fixture().await;
+            manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
+            crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
+            const TARGET:&str="/org/bluez/hci0/dev_00_11_22_33_44_88";
+            let remote=nearby(&manager,&server,TARGET,"iPhone X","phone").await;
+            remote.reject_pair_before_confirmation.store(true,Ordering::SeqCst);remote.hold_rejection.store(true,Ordering::SeqCst);
+            crate::phone_flow::pair_device(&manager,&hub,TARGET,manager.status().generation).await.unwrap();
+            remote.pairing.notified().await;
+            let agent=Proxy::new_owned(server.clone(),":1.43",AGENT,"org.bluez.Agent1").await.unwrap();
+            let callback=tokio::spawn(async move{agent.call::<_,_,()>("RequestConfirmation",&(OwnedObjectPath::try_from(TARGET).unwrap(),42u32)).await});
+            wait_for(||manager.status().request.is_some()).await;
+            let pending=manager.status();remote.rejection_reply.notify_one();
+            wait_for(||manager.state.lock().unwrap().pairing_stop.is_none()).await;
+            assert_eq!(manager.status().phase,"Confirm");assert_eq!(manager.status().request,pending.request);
+            assert!(!remote.paired.load(Ordering::SeqCst));
+            manager.confirm(pending.generation,pending.request.unwrap(),accept).unwrap();
+            assert_eq!(callback.await.unwrap().is_ok(),accept);
+            if accept {
+                remote.paired.store(true,Ordering::SeqCst);
+                let guard=manager.gate.lock().await;manager.poll_pairing_locked().await.unwrap();drop(guard);
+                assert_eq!(manager.take_new_pairing().as_deref(),Some(TARGET));
+            }else{
+                assert_eq!(manager.status().phase,"Cancelled");assert_eq!(manager.take_new_pairing(),None);
+            }
+            assert_eq!(remote.disconnects.load(Ordering::SeqCst),0);
+            manager.cancel().await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn accepted_incoming_confirmation_waits_for_its_bond_after_the_outbound_rejection() {
+        let (manager,server,_a,_b,hub,_dir)=phones_fixture().await;
+        manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
+        crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
+        const TARGET:&str="/org/bluez/hci0/dev_00_11_22_33_44_88";
+        let remote=nearby(&manager,&server,TARGET,"iPhone X","phone").await;
+        remote.reject_pair_before_confirmation.store(true,Ordering::SeqCst);remote.hold_rejection.store(true,Ordering::SeqCst);
+        crate::phone_flow::pair_device(&manager,&hub,TARGET,manager.status().generation).await.unwrap();remote.pairing.notified().await;
+        let agent=Proxy::new_owned(server.clone(),":1.43",AGENT,"org.bluez.Agent1").await.unwrap();
+        let callback=tokio::spawn(async move{agent.call::<_,_,()>("RequestConfirmation",&(OwnedObjectPath::try_from(TARGET).unwrap(),42u32)).await});
+        wait_for(||manager.status().request.is_some()).await;
+        let status=manager.status();manager.confirm(status.generation,status.request.unwrap(),true).unwrap();callback.await.unwrap().unwrap();
+        assert_eq!(manager.status().phase,"Pairing");remote.rejection_reply.notify_one();
+        wait_for(||manager.state.lock().unwrap().pairing_stop.is_none()).await;
+        assert_eq!(manager.status().phase,"Pairing");assert_eq!(remote.disconnects.load(Ordering::SeqCst),0);
+        assert_eq!(manager.take_new_pairing(),None,"human confirmation alone is not a saved bond");
+        remote.paired.store(true,Ordering::SeqCst);
+        let guard=manager.gate.lock().await;manager.poll_pairing_locked().await.unwrap();drop(guard);
+        assert_eq!(manager.take_new_pairing().as_deref(),Some(TARGET));assert_eq!(manager.take_new_pairing(),None);
+        manager.cancel().await.unwrap();
+    }
+    #[tokio::test]
+    async fn saved_incoming_bond_survives_a_late_outbound_rejection_and_is_invited_once() {
+        let (manager,server,a,b,hub,_dir)=phones_fixture().await;
+        manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
+        crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
+        const TARGET:&str="/org/bluez/hci0/dev_00_11_22_33_44_88";
+        let remote=nearby(&manager,&server,TARGET,"iPhone X","phone").await;
+        remote.reject_pair_before_confirmation.store(true,Ordering::SeqCst);remote.hold_rejection.store(true,Ordering::SeqCst);
+        crate::phone_flow::pair_device(&manager,&hub,TARGET,manager.status().generation).await.unwrap();remote.pairing.notified().await;
+        let agent=Proxy::new_owned(server.clone(),":1.43",AGENT,"org.bluez.Agent1").await.unwrap();
+        let callback=tokio::spawn(async move{agent.call::<_,_,()>("RequestConfirmation",&(OwnedObjectPath::try_from(TARGET).unwrap(),42u32)).await});
+        wait_for(||manager.status().request.is_some()).await;
+        let status=manager.status();manager.confirm(status.generation,status.request.unwrap(),true).unwrap();callback.await.unwrap().unwrap();
+        remote.paired.store(true,Ordering::SeqCst);wait_for(||manager.status().phase=="Paired").await;
+        assert_eq!(manager.take_new_pairing(),None,"the outbound task still owns the invitation");
+        remote.rejection_reply.notify_one();
+        tokio::time::timeout(Duration::from_secs(1),remote.connecting.notified()).await.unwrap();
+        assert_eq!(remote.calls.load(Ordering::SeqCst),1);assert_eq!(remote.disconnects.load(Ordering::SeqCst),0);
+        assert_eq!(a.calls.load(Ordering::SeqCst)+b.calls.load(Ordering::SeqCst),0);
+        assert!(manager.status().pairing_error.is_none());
+        let epoch=hub.pause_phone().unwrap();manager.quiesce(epoch).await.unwrap();
+    }
+    #[tokio::test]
+    async fn cancel_expiry_and_new_selection_cannot_be_undone_by_a_late_pair_rejection() {
+        for action in ["cancel","expire","select"] {
+            let (manager,server,_a,_b,hub,_dir)=phones_fixture().await;
+            crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
+            const TARGET:&str="/org/bluez/hci0/dev_00_11_22_33_44_88";
+            let remote=nearby(&manager,&server,TARGET,"iPhone X","phone").await;
+            remote.reject_pair_before_confirmation.store(true,Ordering::SeqCst);remote.hold_rejection.store(true,Ordering::SeqCst);
+            crate::phone_flow::pair_device(&manager,&hub,TARGET,manager.status().generation).await.unwrap();
+            remote.pairing.notified().await;
+            match action {
+                "cancel"=>{crate::phone_flow::cancel_pairing(&manager,&hub,manager.status().generation).await.unwrap();}
+                "expire"=>{manager.state.lock().unwrap().attempt.as_mut().unwrap().window.deadline=Instant::now();let guard=manager.gate.lock().await;manager.poll_pairing_locked().await.unwrap();drop(guard);}
+                _=>{crate::phone_flow::disconnect(&manager,&hub).await.unwrap();}
+            }
+            assert!(!manager.pairing_open());
+            crate::phone_flow::pair_new(&manager,&hub).await.unwrap();let generation=manager.status().generation;
+            remote.rejection_reply.notify_one();tokio::task::yield_now().await;
+            assert_eq!(manager.status().generation,generation);assert_eq!(manager.status().phase,"Waiting");
+            assert!(manager.status().pairing_error.is_none());assert_eq!(remote.calls.load(Ordering::SeqCst),0);
+            manager.cancel().await.unwrap();
+        }
+    }
+    #[tokio::test]
     async fn expiring_a_window_cancels_the_pending_remote_pair_before_retry() {
         let (manager,server,_a,_b,hub,_dir)=phones_fixture().await;
         crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
@@ -1883,31 +2102,7 @@ pub(crate) mod recovery_tests {
         manager.cancel().await.unwrap();
     }
     #[tokio::test]
-    async fn confirmed_bond_with_pending_sdp_is_released_then_invited_without_unpairing() {
-        let (manager,server,a,b,hub,_dir)=phones_fixture().await;
-        manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
-        crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
-        const TARGET:&str="/org/bluez/hci0/dev_00_11_22_33_44_88";
-        let remote=nearby(&manager,&server,TARGET,"iPhone X","phone").await;
-        remote.hold_pair_reply.store(true,Ordering::SeqCst);
-        crate::phone_flow::pair_device(&manager,&hub,TARGET,manager.status().generation).await.unwrap();
-        wait_for(||manager.status().request.is_some()).await;
-        assert_eq!(manager.status().phase,"Confirm");
-        let status=manager.status();manager.confirm(status.generation,status.request.unwrap(),true).unwrap();
-        wait_for(||remote.pair_browse_pending.load(Ordering::SeqCst)).await;
-        tokio::time::timeout(Duration::from_secs(1),remote.connecting.notified()).await.expect("a completed bond must progress without waiting for the SDP Pair reply");
-        assert_eq!(manager.status().phase,"Paired");
-        assert_eq!(manager.selected_phone().as_deref(),Some(TARGET));
-        assert!(remote.paired.load(Ordering::SeqCst));
-        assert!(!remote.pair_browse_pending.load(Ordering::SeqCst));
-        assert_eq!(remote.disconnects.load(Ordering::SeqCst),1,"release the pending SDP before ConnectProfile");
-        assert_eq!(remote.cancel_pairings.load(Ordering::SeqCst),0,"never revoke a completed bond");
-        assert_eq!(remote.calls.load(Ordering::SeqCst),1);
-        assert_eq!(a.calls.load(Ordering::SeqCst)+b.calls.load(Ordering::SeqCst),0);
-        let epoch=hub.pause_phone().unwrap();manager.quiesce(epoch).await.unwrap();
-    }
-    #[tokio::test]
-    async fn failed_sdp_cleanup_preserves_the_bond_and_never_invites_the_phone() {
+    async fn sdp_deadline_reports_a_saved_bond_and_preserves_cleanup_failure() {
         let (manager,server,_a,_b,hub,_dir)=phones_fixture().await;
         manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
         crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
@@ -1918,8 +2113,12 @@ pub(crate) mod recovery_tests {
         crate::phone_flow::pair_device(&manager,&hub,TARGET,manager.status().generation).await.unwrap();
         wait_for(||manager.status().request.is_some()).await;
         let status=manager.status();manager.confirm(status.generation,status.request.unwrap(),true).unwrap();
-        wait_for(||manager.status().pairing_error.is_some()).await;
-        assert!(manager.status().pairing_error.unwrap().contains("服务发现清理失败"));
+        wait_for(||manager.status().phase=="Paired").await;
+        assert_eq!(remote.disconnects.load(Ordering::SeqCst),0);
+        tokio::time::pause();tokio::time::advance(Duration::from_secs(121)).await;tokio::time::resume();
+        wait_for(||manager.status().pairing_error.as_ref().is_some_and(|e|e.contains("清理未完成"))).await;
+        let error=manager.status().pairing_error.unwrap();
+        assert!(error.contains("蓝牙绑定已保存，但手机服务发现超时"),"{error}");
         assert_eq!(remote.calls.load(Ordering::SeqCst),0);
         assert!(remote.paired.load(Ordering::SeqCst));
         assert_eq!(remote.cancel_pairings.load(Ordering::SeqCst),0);
@@ -1927,7 +2126,7 @@ pub(crate) mod recovery_tests {
         manager.cancel().await.unwrap();
     }
     #[tokio::test]
-    async fn cancelling_during_sdp_cleanup_does_not_invite_the_completed_bond() {
+    async fn cancelling_pending_sdp_preserves_the_bond_and_never_invites_it() {
         let (manager,server,_a,_b,hub,_dir)=phones_fixture().await;
         manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
         crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
@@ -1938,7 +2137,8 @@ pub(crate) mod recovery_tests {
         crate::phone_flow::pair_device(&manager,&hub,TARGET,manager.status().generation).await.unwrap();
         wait_for(||manager.status().request.is_some()).await;
         let status=manager.status();manager.confirm(status.generation,status.request.unwrap(),true).unwrap();
-        wait_for(||remote.disconnects.load(Ordering::SeqCst)>0).await;
+        wait_for(||manager.status().phase=="Paired").await;
+        assert_eq!(remote.disconnects.load(Ordering::SeqCst),0);
         crate::phone_flow::cancel_pairing(&manager,&hub,status.generation).await.unwrap();
         assert_eq!(remote.calls.load(Ordering::SeqCst),0);
         assert!(remote.paired.load(Ordering::SeqCst));

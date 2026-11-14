@@ -1,5 +1,5 @@
 //! One switch operation coordinates BlueZ, CarPlay admission, and the selected pairing slot.
-use crate::bluetooth::Manager;
+use crate::bluetooth::{Manager,PairOutcome};
 use f50_server::{Hub, diag::diag};
 use std::sync::atomic::Ordering;
 use std::{sync::Arc, time::Duration};
@@ -70,15 +70,19 @@ pub async fn pair_device(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&str, gene
     tokio::spawn(async move {
         match manager.pair(&device,generation,stopped).await {
             // Keep the original epoch: a late Pair reply cannot override a newer selection.
-            Ok(()) if hub.phones.is_current(epoch) => connect_paired(&manager,&hub,&device,epoch).await,
-            Ok(()) => {}
+            Ok(PairOutcome::WaitingForPhone) => return,
+            Ok(PairOutcome::Paired) if hub.phones.is_current(epoch) => connect_paired(&manager,&hub,&device,epoch).await,
+            Ok(PairOutcome::Paired) => {}
             Err(error) if hub.phones.is_current(epoch) && manager.status().pairing_error.is_some() => {
-                diag().link_fail("bluetooth",error.to_string(),"保持 iPhone 的设置 › 蓝牙页面打开，重新扫描后重试。");
+                let hint=if manager.fresh_pairing().as_deref()==Some(device.as_str()) {
+                    "配对记录已保留；点“重新连接”，或在 iPhone 列表里选择这台手机。"
+                }else{"保持 iPhone 的设置 › 蓝牙页面打开，重新扫描后重试。"};
+                diag().link_fail("bluetooth",error.to_string(),hint);
             }
             _=>{}
         }
         // Pair may record the bond and still fail (e.g. a late agent Cancel); never leave the guard set.
-        manager.finish_new_pairing(&device);
+        manager.finish_new_pairing(&device,epoch);
     });
     Ok(())
 }
@@ -107,7 +111,7 @@ async fn connect_paired(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&str, epoch
             diag().link_fail("bluetooth",format!("配对成功，但自动连接未完成：{error}"),"点“重新连接”，或在 iPhone 列表里选择这台手机。");
         }
     }
-    manager.finish_new_pairing(device);
+    manager.finish_new_pairing(device,epoch);
 }
 pub async fn cancel_pairing(manager:&Manager,hub:&Hub,generation:u64)->crate::RuntimeResult<u64> {
     let observed_epoch=hub.phones.epoch();
