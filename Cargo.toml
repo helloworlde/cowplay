@@ -39,6 +39,7 @@ tempfile = "=3.27.0"
 rustls = {version="=0.23.46",default-features=false,features=["ring","std","tls12"]}
 rustls-pki-types = {version="=1.15.1",features=["std"]}
 [dev-dependencies]
+tokio = {version="=1.47.1",features=["test-util"]}
 rcgen = {version="=0.14.10",default-features=false,features=["pem","ring"]}
 zbus = {version="=5.19.0",default-features=false,features=["tokio","bus-impl"]}
 
