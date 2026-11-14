@@ -9,7 +9,10 @@ const NEW='/org/bluez/hci0/dev_00_11_22_33_44_99',OFFLINE='/org/bluez/hci0/dev_0
 const commands=async()=> (await fixture({})).cmds;
 async function load(route,w=390,h=844){
   await b.viewport(w,h);await b.goto(service.origin+route);
-  await b.wait(()=>value("document.documentElement.dataset.ready==='true'||!!document.querySelector('#c-title')?.textContent"),'page');
+  const ready=route.startsWith('/car#settings/phones')
+    ? "document.querySelector('#s-pane h1')?.textContent==='iPhone'"
+    : "document.documentElement.dataset.ready==='true'||!!document.querySelector('#c-title')?.textContent";
+  await b.wait(()=>value(ready),'page');
 }
 async function click(text){
   assert.ok(await value(`(()=>{const e=[...document.querySelectorAll('button,summary')].find(e=>e.offsetParent!==null&&!e.disabled&&e.textContent.trim()===${JSON.stringify(text)});if(!e)return false;e.click();return true})()`),text);
@@ -42,6 +45,10 @@ try{
     await b.wait(()=>value("document.body.textContent.includes('合成 CarPlay 信任验证失败')"),route+' trust failure outranks unfinished pairing');
     assert.equal(await value("[...document.querySelectorAll('h1,h2')].some(e=>e.textContent.includes('正在保存配对'))"),false);
     checks.push(route+' preserves a real connection failure even with an unfinished pairing snapshot');
+    await fixture({phase:'closed',open:false,pairingError:null,link:{bluetooth:'active',wifi:'idle',carplay:'idle',error:{step:'carplay',title:'合成 CarPlay 控制连接超时',hint:'正在自动重试；也可手动重新连接',ts_ms:Date.now()}}});
+    await load(route,route==='/car'?1280:390,route==='/car'?720:844);
+    await b.wait(()=>value("document.body.textContent.includes('合成 CarPlay 控制连接超时')"),route+' keeps the last failure during an active retry');
+    checks.push(route+' retains the last control timeout while Bluetooth retries');
   }
   await fixture({mode:'connecting',auth:true,phase:'closed',open:false,device:null,newPhone:null,currentPhone:null,pairingError:null,link:{bluetooth:'ok',wifi:'idle',carplay:'fail',error:{step:'carplay',title:'合成 CarPlay 信任验证失败',hint:'在 iPhone 中忽略此车后重新配对',ts_ms:Date.now()}},clear:true});
   await load('/pair');

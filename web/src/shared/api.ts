@@ -111,7 +111,7 @@ export function pairStage(s: State): PairStage {
   if (pairingFinishing(p)) return 'finishing';
   if (pairingWaiting(p)) return 'waiting';
   if (dev?.current) return 'connected';
-  // A new attempt clears the link error, so an error still present is newer than any busy step.
+  // Automatic retries retain the last failure until control progress or an explicit new choice.
   if (dev && !s.hub.phone && dev.selected && recentLinkError(s)) return 'failed';
   if (dev && !s.hub.phone && (/^paired$/i.test(p.phase) || (dev.selected && linkBusy(s)))) return 'connecting';
   return 'start';

@@ -231,6 +231,7 @@ impl Receiver {
         let mut tasks = JoinSet::new();
         let mut active: Option<mpsc::Sender<Control>> = None;
         let mut busy_observations = 0u8;
+        let mut closed_admission_observations = 0u8;
         let mut active_epoch = None;
         loop {
             tokio::select! {
@@ -255,6 +256,10 @@ impl Receiver {
                     let (socket, addr) = accepted?;
                     let selection = self.hub.phones.snapshot();
                     if !selection.admission {
+                        if closed_admission_observations < 16 {
+                            closed_admission_observations += 1;
+                            crate::diag_log!(Info, "carplay", "control_connection=ADMISSION_CLOSED; waiting for current phone iAP2 authentication");
+                        }
                         continue;
                     }
                     if active.is_some() {

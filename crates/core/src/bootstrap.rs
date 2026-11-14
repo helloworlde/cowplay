@@ -55,6 +55,9 @@ impl Bootstrap {
             .as_ref()
             .is_some_and(|w| w.stage == Stage::Ready)
     }
+    pub fn carplay_available(&self) -> Option<bool> {
+        self.wireless.as_ref().and_then(|w| w.carplay_available)
+    }
     pub fn set_vehicle(&mut self,enabled:bool,values:crate::vehicle::Values,now:u64)->Result<()> {
         if !enabled && self.vehicle.is_none() {return Ok(());}
         let values=if enabled {values}else{crate::vehicle::Values::default()};

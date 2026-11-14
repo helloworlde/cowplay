@@ -268,6 +268,48 @@ async fn short_screen_loss_preserves_phone_and_selection() {
 }
 
 #[tokio::test]
+async fn diagnostics_cannot_interrupt_a_live_handoff_before_its_deadline() {
+    if std::env::var_os("COWPLAY_HANDOFF_DEADLINE_ISOLATED").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "admin::standby::tests::diagnostics_cannot_interrupt_a_live_handoff_before_its_deadline", "--nocapture"])
+            .env("COWPLAY_HANDOFF_DEADLINE_ISOLATED", "1").output().unwrap();
+        assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let f = Fixture::new().await;
+    let _screen = f.screen().await;
+    let channel = crate::bluetooth::recovery_tests::retain_channel(&f.admin.manager);
+    let epoch = f.admin.hub.phones.epoch();
+    f.admin.automatic.request(&f.admin, A.into(), epoch);
+    diag().link_step("bluetooth", "ok", "MFi 认证完成");
+    diag().link_step("wifi", "active", "已发送 CarPlay 会话邀请");
+    let started = diag().link().updated_ms;
+
+    // Replay the real sample -> standby path, while the iPhone may still be at its prompt.
+    for elapsed in [30_001, 60_000, 119_999] {
+        f.admin.check_handoff_timeout(started + elapsed);
+        f.admin.standby_step(Instant::now() + Duration::from_millis(elapsed)).await;
+        assert_eq!(f.admin.hub.phones.epoch(), epoch, "diagnostics revoked the live invitation after {elapsed} ms");
+        assert_eq!(f.a.calls.load(Ordering::Acquire), 0);
+        assert!(diag().link().error.is_none());
+    }
+    f.admin.check_handoff_timeout(started + 120_001);
+    assert_eq!(diag().link().error.as_ref().unwrap().step, "carplay");
+    assert!(!crate::console::handoff_now(&f.admin), "an expired invitation must permit recovery");
+    f.admin.manager.complete(channel);
+    f.admin.standby_step(Instant::now() + Duration::from_secs(121)).await;
+    assert_eq!(f.a.calls.load(Ordering::Acquire), 1, "the saved phone can recover after the bounded handoff");
+    assert!(f.admin.manager.status().paired);
+
+    let selection = f.admin.hub.phones.snapshot();
+    assert!(f.admin.hub.phones.handoff(selection.epoch, A));
+    let _phone = f.phone().await;
+    diag().link_step("wifi", "active", "late iAP2 progress");
+    f.admin.check_handoff_timeout(diag().link().updated_ms + 120_001);
+    assert!(diag().link().error.is_none(), "a real control connection outranks a stale handoff timer");
+}
+
+#[tokio::test]
 async fn missing_phone_retries_with_backoff_despite_repeated_page_requests() {
     let f = Fixture::new().await;
     let phone = f.phone().await;
@@ -301,6 +343,36 @@ async fn missing_phone_retries_with_backoff_despite_repeated_page_requests() {
         "returning phone is invited without a page reload or cleared pairing"
     );
     assert!(f.admin.manager.status().paired);
+}
+
+#[tokio::test]
+async fn invalid_manual_target_cannot_abort_another_phones_live_handoff() {
+    if std::env::var_os("COWPLAY_INVALID_HANDOFF_TARGET_ISOLATED").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "admin::standby::tests::invalid_manual_target_cannot_abort_another_phones_live_handoff", "--nocapture"])
+            .env("COWPLAY_INVALID_HANDOFF_TARGET_ISOLATED", "1").output().unwrap();
+        assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let f = Fixture::new().await;
+    let _screen = f.screen().await;
+    let channel = crate::bluetooth::recovery_tests::retain_channel(&f.admin.manager);
+    let epoch = f.admin.hub.phones.epoch();
+    f.admin.automatic.request(&f.admin, A.into(), epoch);
+    diag().link_begin();
+    diag().link_step("bluetooth", "ok", "MFi complete");
+    diag().link_step("wifi", "active", "invitation sent");
+    let progress = diag().link().updated_ms;
+    assert!(crate::console::handoff_now(&f.admin));
+    let error = crate::phone_flow::connect(&f.admin.manager, &f.admin.hub, Some("/org/bluez/hci0/dev_00_11_22_33_44_99")).await.unwrap_err();
+    assert!(error.to_string().contains("所选手机未配对"));
+    assert!(diag().link().error.unwrap().title.contains("所选手机未配对"), "the rejected user action stays visible");
+    f.admin.standby_step(Instant::now() + Duration::from_secs(16)).await;
+    assert_eq!(f.admin.hub.phones.epoch(), epoch, "an invalid target must not revoke the existing invitation");
+    assert_eq!(f.a.calls.load(Ordering::Acquire), 0);
+    assert_eq!(diag().link().updated_ms, progress, "a rejected action must not extend the existing handoff deadline");
+    assert!(crate::console::handoff_now(&f.admin));
+    f.admin.manager.complete(channel);
 }
 
 #[tokio::test]

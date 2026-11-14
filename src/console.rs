@@ -632,8 +632,11 @@ pub async fn state(a: &Admin, me: &Client) -> Value {
 /// An iPhone is between Bluetooth and CarPlay: iAP2 is up, no session yet, a hand-off step is active
 /// and nothing failed (e.g. it waits at “使用 CarPlay？”). A default re-invite would tear that down.
 /// Bounded, and false once a session ended (iAP2 can stay up), so recovery is never blocked for good.
+pub(crate) const HANDOFF_TIMEOUT_MS: u64 = 120_000;
 fn handoff(rfcomm: bool, session: bool, l: &diag::Link, now_ms: u64) -> bool {
-    rfcomm && !session && l.error.is_none() && (l.bluetooth == "active" || l.wifi == "active") && now_ms.saturating_sub(l.updated_ms) < 120_000
+    rfcomm && !session && ![l.bluetooth, l.wifi, l.carplay].contains(&"fail")
+        && (l.bluetooth == "active" || l.wifi == "active")
+        && now_ms.saturating_sub(l.updated_ms) < HANDOFF_TIMEOUT_MS
 }
 pub(crate) fn handoff_now(a: &Admin) -> bool {
     handoff(a.manager.status().rfcomm, a.hub.has_phone_session(), &diag().link(), diag::now_ms())
@@ -656,6 +659,7 @@ async fn reconnect(a: &Arc<Admin>, device: Option<String>, automatic_epoch: Opti
     });
     if a.hub.has_phone_session() && current_phone(a) == device {
         a.prepare_display();
+        diag().link_begin();
         a.reinvite("用户请求重新连接 CarPlay");
         return Ok(());
     }
@@ -1291,8 +1295,10 @@ mod tests {
         assert!(!handoff(true, true, &base, 1_000_000), "a session already exists");
         let ended = diag::Link { wifi: "idle", ..base.clone() };
         assert!(!handoff(true, false, &ended, 1_000_000), "iAP2 can outlive an ended session; recovery must still run");
-        let failed = diag::Link { error: Some(diag::LinkError { step: "carplay", title: "x".into(), hint: "y".into(), ts_ms: 1 }), ..base.clone() };
+        let failed = diag::Link { carplay: "fail", error: Some(diag::LinkError { step: "carplay", title: "x".into(), hint: "y".into(), ts_ms: 1 }), ..base.clone() };
         assert!(!handoff(true, false, &failed, 1_000_000));
+        let retrying = diag::Link { carplay: "idle", ..failed };
+        assert!(handoff(true, false, &retrying, 1_060_000), "the last failure must not interrupt this attempt");
     }
     #[tokio::test]
     async fn automatic_reconnect_cannot_end_a_stop() {

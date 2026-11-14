@@ -173,6 +173,7 @@ pub struct Wireless {
     invite_window: u64,
     pub wifi_sent: bool,
     pub session_sent: bool,
+    pub carplay_available: Option<bool>,
 }
 impl Wireless {
     pub fn new(now: u64) -> Self {
@@ -188,6 +189,7 @@ impl Wireless {
             invite_window: now,
             wifi_sent: false,
             session_sent: false,
+            carplay_available: None,
         }
     }
     pub fn deadline(&self) -> Option<u64> {
@@ -277,9 +279,9 @@ impl Wireless {
                     }
                     0x4e0d => {
                         let p = params(&f.body)?;
-                        if !p.iter().any(|(id, b)| *id == 0 && (*b == [0] || *b == [1])) {
-                            return Err(Error::Malformed);
-                        }
+                        self.carplay_available = Some(p.iter()
+                            .find_map(|(id, b)| (*id == 0 && (*b == [0] || *b == [1])).then(|| *b == [1]))
+                            .ok_or(Error::Malformed)?);
                         Ok(vec![])
                     }
                     _ => Ok(vec![]),
@@ -335,6 +337,16 @@ mod tests {
         assert!(!w.wifi_sent, "session invitation and Wi-Fi configuration have distinct progress");
         w.handle(&Csm {id:0x5702,body:vec![]}, &e, &Synthetic, 60_001).unwrap();
         assert!(w.wifi_sent);
+    }
+    #[test]
+    fn authenticated_phone_availability_is_observed_without_guessing_connection_success() {
+        let mut w = Wireless::new(0); w.stage = Stage::Ready;
+        assert_eq!(w.carplay_available, None);
+        for available in [0, 1, 0] {
+            assert!(w.handle(&Csm {id: 0x4e0d, body: parameter(0, &[available]).unwrap()}, &endpoint(), &Synthetic, 1).unwrap().is_empty());
+            assert_eq!(w.carplay_available, Some(available == 1));
+            assert!(!w.session_sent, "availability is not evidence of a sent invitation or control connection");
+        }
     }
     #[test]
     fn no_wifi_secrets_before_authentication() {
