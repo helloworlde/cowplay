@@ -4,7 +4,7 @@ import './picture-editor.css';
 
 const keys = ['quality','resolution','fps','codec','ui_size','right_hand_drive'] as const;
 const aliases: Record<string,[number,number]> = {'720p':[1280,720],'1080p':[1920,1080],'1440p':[2560,1440],'2160p':[3840,2160]};
-const resolutions:[string,string][]=[['native','跟随屏幕'],['800x480','800×480'],['1280x720','1280×720'],['1920x720','1920×720 · 超宽'],['1920x1080','1920×1080'],['2560x1440','2560×1440'],['3840x2160','3840×2160'],['720x1280','720×1280 · 竖屏'],['1080x1920','1080×1920 · 竖屏'],['custom','自定义宽高…']];
+const resolutions:[string,string][]=[['native','跟随屏幕'],['1280x720','720p · 1280×720'],['1920x1080','1080p · 1920×1080'],['custom','自定义宽高…']];
 const exact=(v:string):[number,number]|null=>v!=='1.5x'&&v.split('x').length===2?v.split('x').map(Number) as [number,number]:null;
 export function wantedPicture(p:ScreenPrefs,rw:number,rh:number,dpr:number,cap:string,maxFps:number,bounds?:DisplayLimits['receiver']):Spec|null {
  const scale=p.quality==='sharp'||(p.quality==='custom'&&p.resolution==='1.5x')?1.5:1;
@@ -68,7 +68,7 @@ export class PictureEditor {
     field('codec','视频编码',p.codec,[['h264','H.264 · 兼容'],...(c.hevc===false?[]:[['hevc','H.265 优先'] as [string,string]])],v=>custom({codec:v as ScreenPrefs['codec']}),!caps),
     ...(manual&&dimensions?[h('div',{class:'picture-dimensions'},...(['宽','高'] as const).map((title,i)=>h('label',{},title+'（px）',h('input',{type:'number',id:`${prefix}-${i?'height':'width'}`,'aria-label':title+'（px）',min:i?caps?.min_height:caps?.min_width,max:i?caps?.max_height:caps?.max_width,step:caps?.dimension_step??2,value:dimensions[i],disabled:busy,onchange:(e:Event)=>{(e.target as HTMLInputElement).blur();const next=[...dimensions];next[i]=Number((e.target as HTMLInputElement).value);custom({resolution:`${next[0]}x${next[1]}`});}}))),
      h('button',{type:'button',class:'picture-text-button',disabled:busy,onclick:()=>custom({resolution:`${dimensions[1]}x${dimensions[0]}`})},'交换宽高'))]:[])):null,
-   h('div',{class:'picture-summary',role:'status'},h('span',{},dirty?'待应用画质':'请求画质'),h('strong',{},wanted?`${wanted.width}×${wanted.height} · 最高 ${wanted.fps} 帧 · ${wanted.hevc?'H.265 优先':'H.264'}`:'画面尺寸不可用，请检查宽高和设备上限')),
+   h('div',{class:'picture-summary',role:'status'},h('span',{},dirty?'待应用参数':'向 iPhone 请求'),h('strong',{},wanted?`${wanted.width}×${wanted.height} · 最高 ${wanted.fps} 帧 · ${wanted.hevc?'H.265 优先':'H.264'}`:'画面尺寸不可用，请检查宽高和设备上限')),
    dimensions&&wanted&&(wanted.width!==dimensions[0]||wanted.height!==dimensions[1])?h('p',{class:'picture-warning'},`所填 ${dimensions[0]}×${dimensions[1]} 受设备上限限制，将保持比例缩小为 ${wanted.width}×${wanted.height}。`):null,
    c.hevc===false?h('p',{class:'picture-warning'},'此浏览器未检测到 HEVC 解码支持，请使用 H.264。'):null,
    !valid?h('p',{class:'picture-error',role:'status'},'宽高必须是接收端范围内的偶数，请重新填写。'):null,

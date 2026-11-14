@@ -725,12 +725,27 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/car/reset", get(reset_car_page))
         .merge(auth::router())
-        .route(
-            "/health",
-            get(|| async { "bridge available; query authenticated websocket for session status" }),
-        )
+        .route("/health", get(health))
         .fallback(get(asset))
         .with_state(hub)
+}
+async fn health(headers: HeaderMap) -> Response {
+    let html = headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|media| {
+            let mut fields = media.split(';');
+            fields.next().unwrap_or("").trim().eq_ignore_ascii_case("text/html")
+                && fields.filter_map(|p| p.trim().split_once('='))
+                    .filter(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
+                    .all(|(_, value)| value.trim().parse::<f32>().is_ok_and(|q| q > 0.0 && q <= 1.0))
+        }));
+    let mut response = if html {
+        axum::response::Redirect::temporary("/car").into_response()
+    } else {
+        "bridge available; query authenticated websocket for session status".into_response()
+    };
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(axum::http::header::VARY, axum::http::HeaderValue::from_static("Accept"));
+    response
 }
 async fn reset_car_page() -> Response {
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
@@ -1424,6 +1439,24 @@ mod tests {
     }
     fn h_missing() -> Arc<Hub> {
         Hub::new("synthetic-token-for-tests-only".into(), "https://example.invalid".into()).0
+    }
+    #[tokio::test]
+    async fn health_navigation_opens_car_but_machine_probes_keep_their_response() {
+        let page = router(h_missing()).oneshot(axum::http::Request::builder()
+            .uri("/health").header(axum::http::header::ACCEPT, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
+            .body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(page.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(page.headers()[axum::http::header::LOCATION], "/car");
+        assert_eq!(page.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+        assert_eq!(page.headers()[axum::http::header::VARY], "Accept");
+        for accept in [None, Some("*/*"), Some("application/json"), Some("text/html;q=0,*/*")] {
+            let mut request = axum::http::Request::builder().uri("/health");
+            if let Some(accept) = accept { request = request.header(axum::http::header::ACCEPT, accept); }
+            let response = router(h_missing()).oneshot(request.body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 256).await.unwrap();
+            assert_eq!(&body[..], b"bridge available; query authenticated websocket for session status");
+        }
     }
     #[tokio::test]
     async fn page_reset_only_clears_cache_and_redirects_to_a_fresh_car_page() {

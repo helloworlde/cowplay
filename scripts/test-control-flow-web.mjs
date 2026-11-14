@@ -194,7 +194,7 @@ await scenario('switch-held-across-state-poll',async({b,fixture,frame,controls})
 });
 
 await scenario('saving-does-not-silently-drop-switch',async({b,fixture,frame,click,select,controls})=>{
-  await controls();await fixture({prefsHold:true});await select('#sheet-picture-resolution','2560x1440',false);
+  await controls();await fixture({prefsHold:true});await select('#sheet-picture-resolution','1920x1080',false);
   await b.wait(async()=>(await fixture({})).pendingPrefs===1,'save request held by the service');
   await b.wait(()=>b.evaluate("document.querySelector('#sheet-picture-resolution').disabled"),'save pending');
   const disabled=await b.evaluate("document.querySelector('#sheet-toggles button').disabled");
