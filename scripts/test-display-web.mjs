@@ -41,7 +41,7 @@ try {
   await click('#sheet-picture-group > summary');
   await b.wait(()=>b.evaluate("!document.querySelector('#sheet').hidden&&!!document.querySelector('#sheet-picture-controls')"),'independent controls are directly in the control centre');
   await custom();
-  assert.deepEqual(await b.evaluate("[...document.querySelector('#sheet-picture-resolution').options].map(e=>e.value)"),['native','800x480','1280x720','1920x720','1920x1080','2560x1440','3840x2160','720x1280','1080x1920','custom'],'resolution menu offers explicit dimensions without duplicate screen-relative aliases');
+  assert.deepEqual(await b.evaluate("[...document.querySelector('#sheet-picture-resolution').options].map(e=>e.value)"),['native','1280x720','1920x1080','custom'],'resolution menu keeps common sizes and manual dimensions');
   await change('#sheet-picture-resolution','1920x1080');
   assert.match(await b.evaluate("document.querySelector('#sheet .picture-summary').textContent"),/1920×1080/,'fixed 1080p requests the stated dimensions');
   assert.equal(await b.evaluate("!!document.querySelector('#sheet-picture-width')"),false,'fixed resolutions do not show redundant width/height inputs');
@@ -94,8 +94,10 @@ try {
   assert.equal(await b.evaluate("document.querySelector('#sheet .picture-advanced').open"),false,'native settings summary must respond to Space');
   checks.push('native Enter/Space opens and closes device limits');
   assert.ok(await b.evaluate("(()=>{const p=document.querySelector('#sheet').getBoundingClientRect(),r=document.querySelector('#region').getBoundingClientRect();return p.width<r.width*.65&&p.right<=r.right&&p.bottom<=r.bottom})()"),'controls leave the live picture visible');
-  await change('#sheet-picture-resolution','2560x1440');
-  await b.wait(async()=>(await fixture({})).prefs.resolution==='2560x1440','resolution saved');
+  await b.evaluate("document.activeElement?.blur()");
+  await fixture({prefsPatch:{quality:'custom',resolution:'2560x1440'}});
+  await b.wait(()=>b.evaluate("document.querySelector('#sheet-picture-resolution')?.value==='custom'&&document.querySelector('#sheet-picture-width')?.value==='2560'"),'an existing uncommon size remains editable as custom dimensions');
+  assert.equal(await b.evaluate("document.querySelector('#sheet-picture-height').value"),'1440');
   await change('#sheet-picture-fps','60');
   await b.wait(async()=>(await fixture({})).prefs.fps===60,'frame rate saved');
   await change('#sheet-picture-codec','hevc');

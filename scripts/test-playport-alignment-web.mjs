@@ -62,6 +62,7 @@ try{
   await b.evaluate("document.querySelector('#phone-picture-reset').click()");await confirmation(b);
   await b.wait(async()=>{const p=(await service.fixture({})).prefs;return p.codec==='h264'&&p.fps===30&&p.resolution==='720p'},'phone compatibility recovery');
   await b.wait(()=>b.evaluate("!document.querySelector('#phone-picture-fps').disabled"),'recovery response releases editor');
+  assert.deepEqual(await b.evaluate("[...document.querySelector('#phone-picture-resolution').options].filter(e=>!e.disabled).map(e=>e.value)"),['native','1280x720','1920x1080','custom'],'phone and car share the same common resolution choices');
  });
  await check('failed apply keeps the draft and retry saves it once',async()=>{
   await change('phone-picture-fps','60');await service.fixture({prefsFail:true});
