@@ -146,7 +146,7 @@ impl Feed {
             s.current[category.index()] = false;
             s.paused[category.index()] = paused;
             match category {
-                Category::Charge => { s.snapshot.telemetry.soc_pct = None; s.snapshot.telemetry.range_km = None; }
+                Category::Charge => { s.snapshot.telemetry.soc_pct = None; s.snapshot.telemetry.range_km = None; s.snapshot.telemetry.charging = None; }
                 Category::Tires => { s.snapshot.telemetry.tires_kpa = [None;4]; }
                 Category::Drive => { s.snapshot.telemetry.speed_kph = None; s.snapshot.telemetry.power_kw = None; s.snapshot.telemetry.odometer_km = None; s.snapshot.telemetry.gear = None; }
                 Category::Climate => { s.snapshot.telemetry.climate = None; }
@@ -176,6 +176,7 @@ impl Feed {
         if !state.current[Category::Charge.index()] {
             values.soc_pct = None;
             values.range_km = None;
+            values.charging = None;
         }
         if !state.current[Category::Tires.index()] {
             values.tires_kpa = [None; 4];
@@ -217,6 +218,7 @@ mod tests {
         feed.apply(Update::Charge {
             soc_pct: Some(reading(68.0)),
             range_km: Some(reading(320.0)),
+            charging: None,
         });
         feed.apply(Update::Tires([Some(reading(250.0)); 4]));
         let drive = || Update::Drive {speed_kph:Some(reading(0.0)),power_kw:Some(reading(-10.0)),odometer_km:Some(reading(12345.0)),gear:Some(reading(f50_core::vehicle::Gear::P))};
@@ -234,6 +236,7 @@ mod tests {
         feed.apply(Update::Charge {
             soc_pct: Some(reading(69.0)),
             range_km: Some(reading(321.0)),
+            charging: None,
         });
         assert_eq!(feed.snapshot().values.soc_pct, Some(69.0));
         assert_eq!(feed.snapshot().values.tires_kpa, [None; 4]);

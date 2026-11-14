@@ -1077,6 +1077,7 @@ impl VehicleState {
     ) -> Vec<(Lane, Vec<u8>)> {
         let mut results = Vec::new();
         let mut changed = Vec::new();
+        let mut accepted = Vec::new();
         for (key, v) in written {
             let Some(iid) = key.as_int() else { continue };
             let name = match self.characteristic(iid) {
@@ -1089,6 +1090,7 @@ impl VehicleState {
             };
             println!("[cpVehicle] phone wrote {name}");
             results.push((Value::Int(iid), Value::Int(WRITTEN)));
+            accepted.push((key.clone(),v.clone()));
             if *v == Value::Bool(true) {
                 if let Some(n) = (0..HISTORY_SLOTS).find(|n| history_slot(*n) + 7 == iid) {
                     if let Some(entry) = self.history.get_mut(n) {
@@ -1102,7 +1104,7 @@ impl VehicleState {
                 changed.push((Value::Int(iid), v.clone()));
             }
         }
-        self.settle(written, &mut changed);
+        self.settle(&accepted, &mut changed);
         let answer = dict([
             ("command", Value::str("writeResponse")),
             ("transactionID", transaction),

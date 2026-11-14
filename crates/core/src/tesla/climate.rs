@@ -1,6 +1,6 @@
 use super::{
     proto::{self, Message},
-    timestamp, Error, Result,
+    timestamp, oneof_tag, Error, Result,
 };
 
 pub use crate::vehicle::{ClimateCommand, ClimateState};
@@ -14,6 +14,12 @@ impl ClimateCommand {
                     proto::int(1, 1, &mut value);
                 }
                 (10, value)
+            }
+            Self::MaxDefrost { on } => {
+                let mut value=Vec::new();
+                if on { proto::int(1,1,&mut value); }
+                // Official HvacSetPreconditioningMaxAction, without manual override.
+                (12,value)
             }
             Self::SetTemperature {
                 driver_celsius,
@@ -77,6 +83,11 @@ pub(super) fn decode_fields(state: Message<'_>) -> Result<ClimateState> {
         passenger_temp_celsius: temperature(104)?,
         min_temp_celsius: temperature(111)?,
         max_temp_celsius: temperature(112)?,
+        fan_level: state.int(109)?.filter(|v| *v <= 7).map(|v|v as u8),
+        auto_on: state.int(136)?.map(|v|v!=0),
+        front_defroster_on: state.int(107)?.map(|v|v!=0),
+        rear_defroster_on: state.int(108)?.map(|v|v!=0),
+        defrost_mode: match oneof_tag(state.nested(35)?,3)? {Some(1)=>Some(crate::vehicle::DefrostMode::Off),Some(2)=>Some(crate::vehicle::DefrostMode::Normal),Some(3)=>Some(crate::vehicle::DefrostMode::Max),_=>None},
         sampled_ms: timestamp(state.nested(33)?)?,
     })
 }

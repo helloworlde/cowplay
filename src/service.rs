@@ -445,6 +445,7 @@ mod ui_policy_tests {
         feed.apply(Update::Charge {
             soc_pct: Some(Reading { value: 68.0, received_ms: received, sample_received_ms: received, sampled_ms: Some(received), sampled_time_trusted: true }),
             range_km: None,
+            charging: None,
         });
         assert_eq!(feed.snapshot().values.soc_pct, Some(68.0));
         let mut changes = feed.subscribe();

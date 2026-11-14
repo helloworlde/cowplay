@@ -193,6 +193,7 @@ struct Peer {
     roles: Mutex<HashMap<Vec<u8>, u64>>,
     sessions: Mutex<HashSet<(Vec<u8>, u8)>>,
     hvac: AtomicBool,
+    max_defrost: AtomicBool,
     hold_charge: AtomicBool,
     charge_held: AtomicBool,
     release_charge: tokio::sync::Notify,
@@ -305,7 +306,7 @@ impl Peer {
                         2,
                         &b(
                             3,
-                            &join(vec![i(114, 68), f(111, 200f32.to_bits()), b(44, &stamp())]),
+                            &join(vec![i(114, 68), f(111, 200f32.to_bits()), b(1,&b(5,&[])),b(28,&b(5,&[])),b(44, &stamp())]),
                         ),
                     ),
                 ])
@@ -340,6 +341,8 @@ impl Peer {
                                 f(111, 15f32.to_bits()),
                                 f(112, 28f32.to_bits()),
                                 b(33, &stamp()),
+                                b(35,&b(if self.max_defrost.load(Ordering::SeqCst){3}else{1},&[])),
+                                i(109,3),i(136,1),i(107,0),i(108,0),
                             ]),
                         ),
                     ),
@@ -350,6 +353,12 @@ impl Peer {
                 self.hvac
                     .store(action.nested(10).int(1) != 0, Ordering::SeqCst);
                 b(1, &[])
+            } else if action.has(12) {
+                assert_eq!(role,3,"Monitor cannot control maximum defrost");
+                assert_eq!(action.nested(12).int(2),0,"no manual override");
+                self.controls.fetch_add(1,Ordering::SeqCst);
+                self.max_defrost.store(action.nested(12).int(1)!=0,Ordering::SeqCst);
+                b(1,&[])
             } else {
                 panic!("unexpected synthetic command")
             }
@@ -688,6 +697,9 @@ async fn main() {
     })
     .await;
     assert_eq!(peer.controls.load(Ordering::SeqCst), 1);
+    manager.command(Command::ClimateCommand(f50_core::tesla::ClimateCommand::MaxDefrost{on:true})).await.unwrap();
+    wait("maximum defrost ACK and real readback",||{let s=manager.status();s.climate.last_command_status=="confirmed"&&s.climate.state.as_ref().is_some_and(|s|s.defrost_mode==Some(f50_core::vehicle::DefrostMode::Max))}).await;
+    assert_eq!(peer.controls.load(Ordering::SeqCst),2,"each requested control is sent once");
     assert!(peer.climate.load(Ordering::SeqCst) >= 2);
     let charge = peer.charge.load(Ordering::SeqCst);
     wait("monitor continues", || {
@@ -715,6 +727,6 @@ async fn main() {
     server.abort();
     let _ = server.await;
     println!(
-        "PRODUCTION_TESLA_SESSION_PASSED monitor, Driver enrollment/authentication, one control, ACK, readback, continued monitor, one shared GATT link, explicit cleanup"
+        "PRODUCTION_TESLA_SESSION_PASSED monitor, Driver enrollment/authentication, one power and one maximum-defrost control, ACK, readback, continued monitor, one shared GATT link, explicit cleanup"
     );
 }

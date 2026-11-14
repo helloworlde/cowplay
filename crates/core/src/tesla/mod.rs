@@ -1,5 +1,5 @@
 //! Tesla vehicle-command telemetry and limited HVAC. Sources pinned in research/tesla-ble-lock.json.
-//! P-256/ring perform cryptography; vehicle commands are restricted to HVAC power and temperature.
+//! P-256/ring perform cryptography; vehicle commands are restricted to HVAC power, temperature and maximum defrost.
 mod climate;
 mod proto;
 mod session;
@@ -27,6 +27,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 pub use crate::vehicle::{Category, Gear, Reading, Telemetry, Update, Values};
+use crate::vehicle::{ChargePhase, ChargingConnector, ChargingState};
 
 impl Category {
     pub fn payload(self) -> Vec<u8> {
@@ -60,6 +61,17 @@ fn timestamp(m: Option<Message<'_>>) -> Result<Option<u64>> {
             .and_then(|s| s.checked_add(nanos / 1_000_000))
             .ok_or(Error::Malformed)?,
     ))
+}
+fn oneof_tag(message: Option<Message<'_>>, maximum: u32) -> Result<Option<u32>> {
+    let Some(message) = message else { return Ok(None) };
+    let mut selected = None;
+    for tag in 1..=maximum {
+        if message.nested(tag)?.is_some() {
+            if selected.is_some() { return Err(Error::Malformed); }
+            selected = Some(tag);
+        }
+    }
+    Ok(selected)
 }
 pub fn decode_state(category: Category, payload: &[u8], received_ms: u64) -> Result<Update> {
     let response = Message::parse(payload)?;
@@ -101,15 +113,7 @@ pub fn decode_state(category: Category, payload: &[u8], received_ms: u64) -> Res
             };
             let power = int32(103)?.filter(|v| (-1000..=1000).contains(v));
             let odometer = int32(105)?.filter(|v| *v >= 0);
-            let gear = if let Some(shift) = state.nested(1)? {
-                let mut gear = None;
-                let mut count = 0;
-                for (field, value) in [(1, None), (2, Some(Gear::P)), (3, Some(Gear::R)), (4, Some(Gear::N)), (5, Some(Gear::D)), (6, None)] {
-                    if shift.nested(field)?.is_some() { count += 1; gear = value; }
-                }
-                if count > 1 { return Err(Error::Malformed); }
-                gear
-            } else { None };
+            let gear = match oneof_tag(state.nested(1)?,6)? {Some(2)=>Some(Gear::P),Some(3)=>Some(Gear::R),Some(4)=>Some(Gear::N),Some(5)=>Some(Gear::D),_=>None};
             Ok(Update::Drive {
                 speed_kph: reading(mph.map(|v| v * 1.609344), at, at.is_some()),
                 power_kw: reading(power.map(f64::from), at, at.is_some()),
@@ -131,9 +135,26 @@ pub fn decode_state(category: Category, payload: &[u8], received_ms: u64) -> Res
                 .map(f32::from_bits)
                 .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 2000.0)
                 .map(|v| f64::from(v) * 1.609344);
+            let phase = match oneof_tag(state.nested(1)?,8)? {
+                Some(2)=>Some(ChargePhase::Disconnected),Some(3)=>Some(ChargePhase::NoPower),Some(4)=>Some(ChargePhase::Starting),Some(5)=>Some(ChargePhase::Charging),Some(6)=>Some(ChargePhase::Complete),Some(7)=>Some(ChargePhase::Stopped),Some(8)=>Some(ChargePhase::Calibrating),_=>None,
+            };
+            let cable = oneof_tag(state.nested(28)?,5)?;
+            let charger = oneof_tag(state.nested(2)?,9)?;
+            let connector = match (cable,charger,state.int(110)?.map(|v|v!=0)) {
+                (Some(4),Some(3),_)|(Some(5),Some(3),_)|(Some(4),_,Some(true))=>None,
+                (Some(4),_,_)=>Some(ChargingConnector::GbtAc),
+                (Some(5),_,_)=>Some(ChargingConnector::GbtDc),
+                (_,Some(3),_)=>Some(ChargingConnector::Chademo),
+                (Some(2),_,Some(false))=>Some(ChargingConnector::Type2),
+                (Some(3),_,Some(false))=>Some(ChargingConnector::J1772),
+                // Combo/Tesla/Supercharger and an unknown fast-charge flag do not
+                // establish CCS1/CCS2 or NACS AC/DC. Never guess from region/VIN.
+                _=>None,
+            };
             Ok(Update::Charge {
                 soc_pct: reading(soc, at, at.is_some()),
                 range_km: reading(range, at, at.is_some()),
+                charging: (phase.is_some() || connector.is_some()).then_some(Reading { value:ChargingState {phase,connector},received_ms,sample_received_ms:received_ms,sampled_ms:at,sampled_time_trusted:at.is_some() }),
             })
         }
         Category::Tires => {

@@ -75,7 +75,8 @@ fn only_read_queries_units_presence_and_per_wheel_times() {
         empty,
         Update::Charge {
             soc_pct: None,
-            range_km: None
+            range_km: None,
+            charging: None,
         }
     );
     let mut fields = Vec::new();
@@ -87,7 +88,7 @@ fn only_read_queries_units_presence_and_per_wheel_times() {
         1000,
     )
     .unwrap();
-    if let Update::Charge { soc_pct, range_km } = update {
+    if let Update::Charge { soc_pct, range_km, .. } = update {
         assert_eq!(soc_pct.unwrap().value, 0.0);
         assert!((range_km.unwrap().value - 160.9344).abs() < 0.001);
     } else {
@@ -129,6 +130,7 @@ fn stale_missing_non_finite_and_future_samples_are_not_current_values() {
     t.apply(Update::Charge {
         soc_pct: None,
         range_km: None,
+        charging: None,
     });
     assert!(t.soc_pct.is_none());
     for value in [f32::NAN, f32::INFINITY, -1.0] {
@@ -254,6 +256,7 @@ fn climate_presence_zero_celsius_limits_and_source_time_are_preserved() {
             min_temp_celsius: Some(15.0),
             max_temp_celsius: Some(28.0),
             sampled_ms: Some(123_500),
+            ..Default::default()
         }
     );
     for temperature in [f32::NAN, f32::INFINITY] {
@@ -272,6 +275,43 @@ fn climate_presence_zero_celsius_limits_and_source_time_are_preserved() {
         climate::decode(&proto::nested(1, &[])),
         Err(Error::Malformed)
     );
+}
+
+#[test]
+fn charging_phases_and_verified_connector_types_keep_unknown_data_unknown() {
+    use crate::vehicle::{ChargePhase,ChargingConnector};
+    let reply=|phase:u32,cable:u32,charger:u32,fast:Option<bool>,time:bool| {
+        let mut s=proto::nested(1,&proto::nested(phase,&[]));
+        s.extend(proto::nested(28,&proto::nested(cable,&[])));s.extend(proto::nested(2,&proto::nested(charger,&[])));
+        if let Some(fast)=fast {proto::int(110,u64::from(fast),&mut s);}
+        if time {s.extend(proto::nested(44,&[8,1]));}
+        proto::nested(2,&proto::nested(3,&s))
+    };
+    for (tag,wanted) in [(1,None),(2,Some(false)),(3,Some(false)),(4,Some(false)),(5,Some(true)),(6,Some(false)),(7,Some(false)),(8,Some(false)),(9,None)] {
+        let mut t=Telemetry::default();t.apply(decode_state(Category::Charge,&reply(tag,1,1,None,true),1000).unwrap());
+        assert_eq!(t.fresh(1000).charging.as_ref().and_then(|s|s.is_charging()),wanted);
+    }
+    for (cable,charger,fast,wanted) in [(2,1,Some(false),Some(ChargingConnector::Type2)),(3,1,Some(false),Some(ChargingConnector::J1772)),(4,4,None,Some(ChargingConnector::GbtAc)),(5,4,None,Some(ChargingConnector::GbtDc)),(1,3,Some(true),Some(ChargingConnector::Chademo)),(2,6,Some(true),None),(1,9,Some(true),None),(2,1,None,None),(4,3,Some(false),None),(4,4,Some(true),None)] {
+        let mut t=Telemetry::default();t.apply(decode_state(Category::Charge,&reply(5,cable,charger,fast,true),1000).unwrap());
+        let s=t.fresh(1000).charging.unwrap();assert_eq!(s.phase,Some(ChargePhase::Charging));assert_eq!(s.connector,wanted);
+        assert!(t.fresh(31001).charging.is_none());
+        t.apply(decode_state(Category::Charge,&reply(5,cable,charger,fast,false),1000).unwrap());assert!(t.fresh(1000).charging.is_none());
+    }
+    let invalid=proto::nested(2,&proto::nested(3,&proto::nested(1,&[0x12,0,0x2a,0])));
+    assert_eq!(decode_state(Category::Charge,&invalid,1000),Err(Error::Malformed));
+}
+
+#[test]
+fn official_max_defrost_action_and_raw_climate_modes_do_not_confuse_normal_with_max() {
+    use crate::vehicle::DefrostMode;
+    assert_eq!(ClimateCommand::MaxDefrost{on:true}.payload().unwrap(),[0x12,4,0x62,2,8,1]);
+    assert_eq!(ClimateCommand::MaxDefrost{on:false}.payload().unwrap(),[0x12,2,0x62,0]);
+    for (tag,wanted) in [(1,Some(DefrostMode::Off)),(2,Some(DefrostMode::Normal)),(3,Some(DefrostMode::Max)),(4,None)] {
+        let mut s=proto::nested(35,&proto::nested(tag,&[]));proto::int(109,7,&mut s);proto::int(136,0,&mut s);proto::int(107,1,&mut s);proto::int(108,0,&mut s);
+        let s=climate::decode_fields(Message::parse(&s).unwrap()).unwrap();
+        assert_eq!(s.defrost_mode,wanted);assert_eq!(s.fan_level,Some(7));assert_eq!(s.auto_on,Some(false));assert_eq!(s.front_defroster_on,Some(true));assert_eq!(s.rear_defroster_on,Some(false));
+    }
+    for fan in [8,u64::MAX] {let mut s=vec![];proto::int(109,fan,&mut s);let s=climate::decode_fields(Message::parse(&s).unwrap()).unwrap();assert_eq!(s.fan_level,None);assert_eq!(s.defrost_mode,None);}
 }
 
 #[test]

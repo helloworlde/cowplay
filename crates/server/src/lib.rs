@@ -208,12 +208,15 @@ impl Hub {
         serde_json::json!({"enabled":ultra::enabled(),"channels":channels,"climate_control":climate_control,"session":self.media_generation()})
     }
     pub fn set_ultra_climate_control(&self, enabled: bool, session: u64, context: u64) -> Result<(), &'static str> {
+        self.set_ultra_climate_scope(enabled,session,context,false)
+    }
+    pub fn set_ultra_climate_scope(&self, enabled: bool, session: u64, context: u64, max_defrost: bool) -> Result<(), &'static str> {
         let admission = self.phones.snapshot().admission;
         let probe = self.ultra_probe.lock().unwrap();
         if session != self.media_generation() { return Err("CarPlay 会话已变化，请刷新后重新确认"); }
         let Some(probe) = probe.upgrade() else { return if enabled { Err("当前没有 Ultra 会话") } else { Ok(()) }; };
         if enabled && (!self.phone_verified.load(Ordering::Acquire) || !self.has_phone_session() || !admission || self.planned_restart.load(Ordering::Acquire)) { return Err("请先连接并认证当前 iPhone"); }
-        probe.set_climate_control(enabled, context)
+        probe.set_climate_scope(enabled, context, max_defrost)
     }
     pub(crate) fn set_ultra_probe(&self, probe: Option<&Arc<ultra::Probe>>) {
         let mut current = self.ultra_probe.lock().unwrap();

@@ -33,6 +33,7 @@ pub struct Probe {
     outgoing: Mutex<BTreeMap<u8, mpsc::Sender<Vec<u8>>>>,
     feed:Arc<feed::Feed>,
     native: watch::Sender<Option<u64>>,
+    native_defrost: Mutex<bool>,
     native_busy: Arc<AtomicBool>,
     native_replies: Mutex<BTreeMap<i64, (u64, Vec<u8>, Vec<u8>)>>,
     climate_feedback: Mutex<(u64, u64, &'static str)>,
@@ -78,32 +79,41 @@ impl Probe {
         let controlled = feed.climate();
         state.set_live_climate(display_climate(&snapshot, &controlled));
         let (native, _) = watch::channel(None);
-        Arc::new(Self {state:Mutex::new(state),outgoing:Mutex::new(BTreeMap::new()),feed,native,native_busy:Arc::new(AtomicBool::new(false)),native_replies:Mutex::new(BTreeMap::new()),climate_feedback:Mutex::new((0,0,""))})
+        Arc::new(Self {state:Mutex::new(state),outgoing:Mutex::new(BTreeMap::new()),feed,native,native_defrost:Mutex::new(false),native_busy:Arc::new(AtomicBool::new(false)),native_replies:Mutex::new(BTreeMap::new()),climate_feedback:Mutex::new((0,0,""))})
     }
     pub fn climate_control(&self) -> serde_json::Value {
         let snapshot = self.feed.climate();
         let (sequence, at_ms, message) = *self.climate_feedback.lock().unwrap();
-        serde_json::json!({"context":snapshot.context,"available":snapshot.current().is_some(),"allowed":*self.native.borrow() == Some(snapshot.context),"feedback":{"sequence":sequence,"at_ms":at_ms,"age_ms":feed::now_ms().saturating_sub(at_ms),"message":message}})
+        let allowed=*self.native.borrow()==Some(snapshot.context);
+        serde_json::json!({"context":snapshot.context,"available":snapshot.current().is_some(),"allowed":allowed,"max_defrost_allowed":allowed&&*self.native_defrost.lock().unwrap(),"feedback":{"sequence":sequence,"at_ms":at_ms,"age_ms":feed::now_ms().saturating_sub(at_ms),"message":message}})
     }
     fn climate_notice(&self, message: &'static str) {
         let mut feedback = self.climate_feedback.lock().unwrap();
         *feedback = (feedback.0.wrapping_add(1), feed::now_ms(), message);
     }
-    pub fn revoke_climate_control(&self) { self.native.send_replace(None); }
+    pub fn revoke_climate_control(&self) { let mut scope=self.native_defrost.lock().unwrap();self.native.send_replace(None);*scope=false; }
     pub fn set_climate_control(&self, enabled: bool, context: u64) -> Result<(), &'static str> {
+        self.set_climate_scope(enabled,context,false)
+    }
+    pub fn set_climate_scope(&self, enabled: bool, context: u64, max_defrost: bool) -> Result<(), &'static str> {
         let snapshot = self.feed.climate();
         if context != snapshot.context { return Err("车辆上下文已变化，请刷新后重新确认"); }
         if enabled && (snapshot.current().is_none() || self.outgoing.lock().unwrap().is_empty()) {
             return Err("请先建立 Ultra 通道，并读取新鲜的车辆空调状态");
         }
-        self.native.send_replace(enabled.then_some(snapshot.context));
+        // Reauthorization first retires every queued grant receiver, including
+        // a pending maximum-defrost request. Old clients keep their old scope.
+        let mut scope=self.native_defrost.lock().unwrap();
+        self.native.send_replace(None);
+        *scope=enabled&&max_defrost;
+        if enabled {self.native.send_replace(Some(snapshot.context));}
         Ok(())
     }
     fn refresh(&self)->io::Result<()> {
         let mut state=self.state.lock().unwrap();let snapshot=self.feed.snapshot();let mut updates=state.set_live_values(&snapshot.values);
         let climate = self.feed.climate();
         let revoked = self.native.borrow().is_some_and(|context| context != climate.context);
-        if revoked { self.native.send_replace(None); }
+        if revoked { self.revoke_climate_control(); }
         updates.extend(state.set_live_climate(display_climate(&snapshot, &climate)));
         let valid=usize::from(snapshot.values.soc_pct.is_some())+usize::from(snapshot.values.range_km.is_some())+snapshot.values.tires_kpa.iter().filter(|v|v.is_some()).count()+usize::from(snapshot.values.odometer_km.is_some())+usize::from(snapshot.values.power_kw.is_some());
         let phase=match snapshot.phase {"connecting"=>"寻找车辆","authorizing"=>"验证车辆授权","not_authorized"=>"车辆尚未授权本机公钥","configuration_error"=>"配置或密钥不可用","private_bus_unavailable"=>"私有蓝牙服务不可用","ble_scan_failed"=>"未发现车辆或扫描不可用","ble_connect_failed"=>"车辆蓝牙连接失败","ble_gatt_failed"=>"车辆数据通道不可用","authorization_failed"=>"车辆授权验证失败","charge_read_failed"=>"电量与续航读取失败","tire_read_failed"=>"胎压读取失败","cleanup_failed"=>"数据通道释放未确认，已停止重试","read_attempts_exhausted"=>"读取次数已耗尽，请重试","stopped"=>"读取已停止",_=>"车辆未连接"};
@@ -183,8 +193,9 @@ impl Probe {
         // same snapshot that is shown when preserving an unchanged zone, while
         // still requiring fresh Driver authorization before constructing control.
         let current = climate.current().and_then(|_| display_climate(&snapshot, &climate));
-        let Some((transaction, command)) = VehicleState::live_climate_write(body,current) else { return Ok(None); };
-        if *grant.borrow() == Some(climate.context) && !grant.has_changed().unwrap_or(true) {
+        let Some((transaction, command, defrost_requested)) = VehicleState::live_climate_write(body,current) else { return Ok(None); };
+        let defrost_denied=defrost_requested&&!*self.native_defrost.lock().unwrap();
+        if !defrost_denied && *grant.borrow() == Some(climate.context) && !grant.has_changed().unwrap_or(true) {
             if let Some(id) = transaction {
                 let cache = self.native_replies.lock().unwrap();
                 if let Some((context,prior,response)) = cache.get(&id) {
@@ -200,25 +211,36 @@ impl Probe {
                 }
             }
         }
-        self.climate_notice(if climate.current().is_none() {
+        self.climate_notice(if defrost_denied && *self.native.borrow()==Some(climate.context) {
+            "最大除霜未授权，请在车辆管理中重新允许本次会话"
+        } else if climate.current().is_none() {
             if self.feed.snapshot().connected { "温控状态不可用，请读取车辆状态后重试" }
             else { "车辆未连接，操作未发送；当前为温控预设" }
         } else if *self.native.borrow() != Some(climate.context) {
             "温控未授权，请在车辆管理中允许本次会话"
         } else {
-            "温控操作未执行，请检查温度范围或等待当前操作完成"
+            "温控操作未执行，请检查车辆状态或等待当前操作完成"
         });
         self.send(lane,VehicleState::live_climate_response(body,false))?;
         Ok(Some(None))
     }
     fn native_finished(&self, lane: u8, mut pending: NativePending, confirmed: bool) -> io::Result<()> {
-        let confirmed = confirmed && *pending.grant.borrow() == Some(pending.context) && !pending.grant.has_changed().unwrap_or(true) && pending.context == self.feed.climate().context;
+        let confirmed = {
+            let mut scope=self.native_defrost.lock().unwrap();
+            let current = *pending.grant.borrow() == Some(pending.context) && !pending.grant.has_changed().unwrap_or(true) && pending.context == self.feed.climate().context;
+            let confirmed = confirmed && current;
+            // An old background read must not revoke a newer authorization.
+            if pending.request.is_none() && current && (!confirmed || self.feed.climate().current().is_none()) {
+                self.native.send_replace(None);*scope=false;
+            }
+            confirmed
+        };
         if let Some((id,body)) = pending.request.take() {
             if !confirmed { self.climate_notice("车辆未确认本次温控操作，请检查连接后重试"); }
             let response = VehicleState::live_climate_response(&body,confirmed);
             self.native_replies.lock().unwrap().insert(id,(pending.context,body,response.clone()));
             self.send(lane,response)?;
-        } else if !confirmed || self.feed.climate().current().is_none() { self.native.send_replace(None); }
+        }
         self.refresh()
     }
 }

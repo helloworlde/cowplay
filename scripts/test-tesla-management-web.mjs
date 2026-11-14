@@ -12,6 +12,8 @@ const calls=[],checks=[],shots=[];
 // The LuCI view and the shared web module each embed the phase wording; they must never drift apart.
 const phaseTable=file=>{const m=/phases(?::[^=]+)? = (\{[\s\S]*?\});/.exec(fs.readFileSync(file,'utf8'));assert.ok(m,'phase table in '+file);return Function('return '+m[1])();};
 assert.deepEqual(phaseTable(path.join(resources,'view/cowplay/tesla.js')),phaseTable(path.join(root,'web/src/shared/tesla-management.ts')),'LuCI and web Tesla phase wording are identical');
+const rpcSchema=JSON.parse(fs.readFileSync(path.join(root,'luci-app-cowplay/root/usr/libexec/rpcd/cowplay'),'utf8').split('\n').find(line=>line.startsWith('{"status"')));
+assert.deepEqual(rpcSchema.tesla_ultra_control,{enabled:false,session:0,context:0,max_defrost:false},'rpcd accepts the explicit scope carried by the real LuCI form');
 checks.push('LuCI and web Tesla phase dictionaries are identical');let stage='';let fail='',failMessage='合成请求失败',holdStatus=false,held=[],holdCommand=false,heldCommands=[],readonly=false;
 const reading=value=>({value,received_ms:Date.now(),sample_received_ms:Date.now(),sampled_ms:Date.now(),sampled_time_trusted:true});
 const state={configured:true,enabled:true,connected:true,phase:'reading',pairing:'idle',pairing_deadline_ms:null,vin:'SYNTH000000000001',vin_masked:'SYNTH••••••••0001',key_ready:true,public_key_fingerprint:'SYNTHETIC-PUBLIC-FINGERPRINT',read_only:true,climate_authorized:false,vehicle:{enabled:true,connected:true,phase:'reading',values:{soc_pct:68,range_km:320,tires_kpa:[250,251,252,253]},telemetry:{soc_pct:reading(68),range_km:reading(320),tires_kpa:[250,251,252,253].map(reading)}},climate:{authorized:false,key_ready:true,public_key_fingerprint:'SYNTHETIC-DRIVER-PUBLIC-FINGERPRINT',phase:'idle',state:null,received_ms:null,fresh:false,last_command_status:'idle'}};
@@ -30,7 +32,7 @@ async function invoke(method,args,transport){
  if(method==='tesla_cancel'){state.pairing='cancelled';state.phase='pairing_cancelled';state.climate.phase='idle';state.climate.last_command_status='cancelled';}
  if(method==='tesla_connect')state.phase='connecting';
  if(method==='tesla_disconnect'){state.connected=false;state.phase='disconnected';state.vehicle.connected=false;}
- if(method==='tesla_ultra_control')state.ultra.climate_control.allowed=args.enabled;
+ if(method==='tesla_ultra_control'){state.ultra.climate_control.allowed=args.enabled;state.ultra.climate_control.max_defrost_allowed=args.enabled&&args.max_defrost===true;}
  if(method==='tesla_climate_pair')state.climate.phase='pairing';
  if(method==='tesla_climate_query')state.climate.phase='querying';
  if(method==='tesla_climate_command'){state.climate.phase='command_pending';state.climate.authorized=false;state.climate.last_command_status='pending';if(holdCommand){const snapshot=copy(state);return new Promise(resolve=>heldCommands.push(()=>resolve(snapshot)));}}
@@ -96,7 +98,7 @@ try{
   await click('#tesla-cancel');await decision(surface,true);await b.wait(()=>b.evaluate("document.querySelector('#tesla-phase').textContent.includes('取消')"),'pairing cancelled');
   await click('#tesla-climate-query');await b.wait(()=>b.evaluate("document.querySelector('#tesla-climate-status').textContent.includes('正在连接')"),'query starts even before Driver authorization is known');climateReading();await refresh();await b.wait(()=>b.evaluate("document.querySelector('#tesla-climate-values').textContent.includes('21.0')"),'query current readings');
   const nativeBefore=writes();await click('#tesla-ultra-allow');await decision(surface,false);assert.equal(writes(),nativeBefore,'native grant cancellation sends nothing');
-  await click('#tesla-ultra-allow');await decision(surface,true);await b.wait(()=>b.evaluate("!document.querySelector('#tesla-ultra-revoke').disabled"),'native grant visible');assert.equal(writes(),nativeBefore+1);assert.deepEqual(calls.filter(c=>c.method==='tesla_ultra_control').at(-1).args,{enabled:true,session:7,context:3});assert.match(await text('#tesla-ultra-state'),/已允许/);
+  await click('#tesla-ultra-allow');await decision(surface,true);await b.wait(()=>b.evaluate("!document.querySelector('#tesla-ultra-revoke').disabled"),'native grant visible');assert.equal(writes(),nativeBefore+1);assert.deepEqual(calls.filter(c=>c.method==='tesla_ultra_control').at(-1).args,{enabled:true,session:7,context:3,max_defrost:true});assert.match(await text('#tesla-ultra-state'),/已允许/);
   await click('#tesla-ultra-revoke');await b.wait(()=>!state.ultra.climate_control.allowed,'native grant revoked');assert.equal(writes(),nativeBefore+2);checks.push(surface+': explicit native grant requires confirmation, carries observed session, and can be revoked');
   await input('#tesla-climate-driver','23');await input('#tesla-climate-passenger','24');await refresh();assert.equal(await b.evaluate("document.querySelector('#tesla-climate-driver').value"),'23');
   for(const selector of ['#tesla-climate-on','#tesla-climate-off','#tesla-climate-temperature']){const before=writes();await click(selector);await decision(surface,false);assert.equal(writes(),before,'climate cancel sends zero requests');}

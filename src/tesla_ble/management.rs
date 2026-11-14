@@ -850,6 +850,9 @@ impl Manager {
             if !s.climate.authorized {
                 return Err("请先刷新空调数据验证Driver授权".into());
             }
+            if matches!(command, ClimateCommand::MaxDefrost { .. }) && (!s.climate.fresh(now_ms()) || s.climate.state.as_ref().and_then(|s|s.defrost_mode).is_none()) {
+                return Err("最大除霜状态未知或已过期；请先刷新车辆数据".into());
+            }
             if let ClimateCommand::SetTemperature {
                 driver_celsius,
                 passenger_celsius,

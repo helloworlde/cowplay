@@ -10,7 +10,7 @@ struct Configure {
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UltraControl { enabled: bool, session: u64, context: u64 }
+struct UltraControl { enabled: bool, session: u64, context: u64, #[serde(default)] max_defrost: bool }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClimateRequest {
@@ -32,8 +32,8 @@ pub(crate) async fn dispatch(a: &Admin, method: &str, args: &Value) -> Result<Va
     let command = match method {
         "tesla_status" => return status(a, a.tesla.status()),
         "tesla_ultra_control" => {
-            let request: UltraControl = serde_json::from_value(args.clone()).map_err(|_| "原生空调授权仅接受 enabled".to_owned())?;
-            a.hub.set_ultra_climate_control(request.enabled, request.session, request.context).map_err(str::to_owned)?;
+            let request: UltraControl = serde_json::from_value(args.clone()).map_err(|_| "原生空调授权需要有效的 enabled、session、context 和可选 max_defrost".to_owned())?;
+            a.hub.set_ultra_climate_scope(request.enabled, request.session, request.context, request.max_defrost).map_err(str::to_owned)?;
             return status(a, a.tesla.status());
         }
         "tesla_configure" => {
@@ -79,4 +79,19 @@ pub(crate) async fn dispatch(a: &Admin, method: &str, args: &Value) -> Result<Va
         return Err("此Tesla管理操作不接受参数".into());
     }
     status(a, a.tesla.command(command).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_native_consent_does_not_expand_to_maximum_defrost() {
+        let legacy=serde_json::json!({"enabled":true,"session":7,"context":3});
+        assert!(!serde_json::from_value::<UltraControl>(legacy.clone()).unwrap().max_defrost);
+        let mut expanded=legacy;expanded["max_defrost"]=serde_json::json!(true);
+        assert!(serde_json::from_value::<UltraControl>(expanded.clone()).unwrap().max_defrost);
+        expanded["max_defrost"]=serde_json::json!(1);
+        assert!(serde_json::from_value::<UltraControl>(expanded).is_err());
+        assert!(serde_json::from_value::<UltraControl>(serde_json::json!({"enabled":true,"session":7,"context":3,"all_controls":true})).is_err());
+    }
 }

@@ -430,7 +430,7 @@ mod tests {
     #[derive(Default)] struct Replies { replies: [VecDeque<Result<Update>>;4], calls: Vec<Category> }
     fn value(n: f64) -> Reading { let now=now_ms(); Reading { value:n,received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true } }
     fn update(category: Category) -> Update { match category {
-        Category::Charge=>Update::Charge { soc_pct:Some(value(0.0)),range_km:Some(value(300.0)) },
+        Category::Charge=>Update::Charge { soc_pct:Some(value(0.0)),range_km:Some(value(300.0)),charging:None },
         Category::Tires=>Update::Tires([Some(value(250.0));4]),
         Category::Drive=>Update::Drive { speed_kph:Some(value(0.0)),power_kw:Some(value(-10.0)),odometer_km:Some(value(12345.0)),gear:None },
         Category::Climate=> { let now=now_ms(); Update::Climate(Reading { value:f50_core::vehicle::ClimateState { sampled_ms:Some(now),inside_temp_celsius:Some(24.0),..Default::default() },received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true }) },

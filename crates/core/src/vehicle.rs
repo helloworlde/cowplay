@@ -3,7 +3,11 @@
 pub enum ClimateCommand {
     Power { on: bool },
     SetTemperature { driver_celsius: f32, passenger_celsius: f32 },
+    MaxDefrost { on: bool },
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum DefrostMode { Off, Normal, Max }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
 pub struct ClimateState {
@@ -14,7 +18,25 @@ pub struct ClimateState {
     pub passenger_temp_celsius: Option<f32>,
     pub min_temp_celsius: Option<f32>,
     pub max_temp_celsius: Option<f32>,
+    pub fan_level: Option<u8>,
+    pub auto_on: Option<bool>,
+    pub front_defroster_on: Option<bool>,
+    pub rear_defroster_on: Option<bool>,
+    pub defrost_mode: Option<DefrostMode>,
     pub sampled_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum ChargePhase { Disconnected, NoPower, Starting, Charging, Complete, Stopped, Calibrating }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum ChargingConnector { J1772, Type2, Chademo, GbtAc, GbtDc }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ChargingState {
+    pub phase: Option<ChargePhase>,
+    pub connector: Option<ChargingConnector>,
+}
+impl ChargingState {
+    pub fn is_charging(&self) -> Option<bool> { self.phase.map(|s| s == ChargePhase::Charging) }
 }
 impl ClimateState {
     pub fn fresh(&self, received_ms: u64, now: u64) -> bool {
@@ -67,6 +89,7 @@ impl<T> Reading<T> {
 pub struct Telemetry {
     pub soc_pct: Option<Reading>,
     pub range_km: Option<Reading>,
+    pub charging: Option<Reading<ChargingState>>,
     pub tires_kpa: [Option<Reading>; 4],
     pub speed_kph: Option<Reading>,
     pub power_kw: Option<Reading>,
@@ -78,6 +101,7 @@ pub struct Telemetry {
 pub struct Values {
     pub soc_pct: Option<f64>,
     pub range_km: Option<f64>,
+    pub charging: Option<ChargingState>,
     pub tires_kpa: [Option<f64>; 4],
     pub speed_kph: Option<f64>,
     pub power_kw: Option<f64>,
@@ -91,6 +115,7 @@ impl Telemetry {
         Values {
             soc_pct: value(self.soc_pct, 30_000),
             range_km: value(self.range_km, 30_000),
+            charging: self.charging.filter(|r| r.fresh(now, 30_000)).map(|r| r.value),
             tires_kpa: self.tires_kpa.map(|r| value(r, 120_000)),
             speed_kph: value(self.speed_kph, 10_000),
             power_kw: value(self.power_kw, 10_000),
@@ -101,9 +126,10 @@ impl Telemetry {
     }
     pub fn apply(&mut self, update: Update) {
         match update {
-            Update::Charge { soc_pct, range_km } => {
+            Update::Charge { soc_pct, range_km, charging } => {
                 self.soc_pct = soc_pct;
                 self.range_km = range_km;
+                self.charging = charging;
             }
             Update::Drive { speed_kph, power_kw, odometer_km, gear } => {
                 self.speed_kph = speed_kph;
@@ -130,6 +156,7 @@ pub enum Update {
     Charge {
         soc_pct: Option<Reading>,
         range_km: Option<Reading>,
+        charging: Option<Reading<ChargingState>>,
     },
     Tires([Option<Reading>; 4]),
     Drive {

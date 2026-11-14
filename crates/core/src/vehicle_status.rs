@@ -37,6 +37,18 @@ impl VehicleStatus {
             return Ok(None);
         }
         let mut body = Vec::new();
+        if let Some(state) = self.values.charging.as_ref() {
+            if let Some(charging) = state.is_charging() {
+                body.extend(parameter(25,&[u8::from(charging)])?);
+                if charging {
+                    use crate::vehicle::ChargingConnector::*;
+                    if let Some(connector) = state.connector {
+                        let id: u8 = match connector {J1772=>2,Type2=>4,Chademo=>3,GbtDc=>5,GbtAc=>6};
+                        body.extend(parameter(28,&[id])?);
+                    }
+                }
+            }
+        }
         if let Some(celsius) = self.values.climate.as_ref().and_then(|s| s.outside_temp_celsius)
             .filter(|v| v.is_finite() && (-40.0..=85.0).contains(v))
         {
@@ -101,6 +113,18 @@ impl VehicleStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn charging_uses_boolean_and_official_connector_u8_without_inventing_a_disconnected_enum() {
+        use crate::vehicle::{ChargePhase,ChargingConnector,ChargingState};
+        let mut v=VehicleStatus::default();v.handle(&Csm{id:0xa100,body:vec![]}).unwrap();
+        for (connector,id) in [(ChargingConnector::J1772,2),(ChargingConnector::Type2,4),(ChargingConnector::Chademo,3),(ChargingConnector::GbtDc,5),(ChargingConnector::GbtAc,6)] {
+            let msg=v.set(Values {charging:Some(ChargingState{phase:Some(ChargePhase::Charging),connector:Some(connector)}),..Default::default()}).unwrap().unwrap();
+            assert_eq!(params(&msg.body).unwrap(),[(25,&[1][..]),(28,&[id][..])]);
+        }
+        let msg=v.set(Values {charging:Some(ChargingState{phase:Some(ChargePhase::Disconnected),connector:Some(ChargingConnector::GbtDc)}),..Default::default()}).unwrap().unwrap();
+        assert_eq!(params(&msg.body).unwrap(),[(25,&[0][..])],"0 is CCS1, never use it to reset a missing connector");
+        assert!(v.set(Values::default()).unwrap().is_none());
+    }
     #[test]
     fn measured_outside_temperature_has_matching_identification_and_signed_celsius() {
         let mut v=VehicleStatus::default();

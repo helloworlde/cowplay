@@ -13,7 +13,7 @@ export interface TeslaStatus {
   pairing: string; pairing_deadline_ms: number | null; vin: string | null; vin_masked: string | null;
   key_ready: boolean; public_key_fingerprint: string | null; read_only: boolean;
   permission?: string; climate_authorized?: boolean; vehicle: Vehicle;
-  ultra?: {enabled: boolean; session: number; channels: boolean[]; climate_control: {context: number; available: boolean; allowed: boolean}};
+  ultra?: {enabled: boolean; session: number; channels: boolean[]; climate_control: {context: number; available: boolean; allowed: boolean; max_defrost_allowed?: boolean}};
   climate?: {authorized: boolean; key_ready: boolean; public_key_fingerprint: string | null; phase: string; state: ClimateState | null; received_ms: number | null; fresh?: boolean; last_command_status: string};
 }
 interface ClimateState {hvac_on: boolean | null; inside_temp_celsius: number | null; outside_temp_celsius: number | null; driver_temp_celsius: number | null; passenger_temp_celsius: number | null; min_temp_celsius: number | null; max_temp_celsius: number | null; sampled_ms: number | null}
@@ -124,7 +124,7 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
     freshness.textContent = freshnessSummary(!!vehicle?.connected, texts.map(([, reason]) => reason));
     teslaSteps(state).forEach((chip, i) => { chips[i].textContent = chip; chips[i].hidden = !chip; });
     const climate = state.climate, data = climate?.state;
-    ultra.textContent = `启用状态：${typeof state.ultra?.enabled === 'boolean' ? state.ultra.enabled ? '已启用' : '已停用' : '未知'} · 车辆通道：${state.ultra?.channels?.map((open, i) => `${i === 0 ? '高优先级' : '标准'}${open ? '已建立' : '未建立'}`).join(' / ') ?? '未知'} · 原生空调：${state.ultra?.climate_control?.allowed ? '已允许本次 CarPlay 控制' : '未授予本次 CarPlay 控制权限'} · ${state.ultra?.climate_control?.available ? '车辆读数有效' : '请先读取车辆空调状态'}`;
+    ultra.textContent = `启用状态：${typeof state.ultra?.enabled === 'boolean' ? state.ultra.enabled ? '已启用' : '已停用' : '未知'} · 车辆通道：${state.ultra?.channels?.map((open, i) => `${i === 0 ? '高优先级' : '标准'}${open ? '已建立' : '未建立'}`).join(' / ') ?? '未知'} · 原生空调：${state.ultra?.climate_control?.allowed ? state.ultra.climate_control.max_defrost_allowed ? '已允许开关、温度与最大除霜' : '已允许开关与温度；最大除霜未授权' : '未授予本次 CarPlay 控制权限'} · ${state.ultra?.climate_control?.available ? '车辆读数有效' : '请先读取车辆空调状态'}`;
     driverKey.textContent = climate?.key_ready ? climate.authorized ? '控制身份已通过车辆认证，空调权限以命令回执为准' : '本机 Driver 身份已就绪，车辆授权待验证' : '尚未准备独立 Driver 身份';
     driverFingerprint.textContent = climate?.public_key_fingerprint ?? '—';
     const current = data && climateFresh();
@@ -200,7 +200,7 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
     return {action: 'temperature', driver_celsius: left, passenger_celsius: right};
   });
   const reload = h('button', {type: 'button', id: 'tesla-refresh', class: 'secondary', onclick: () => { void refresh(); }}, '刷新状态');
-  const nativeGrant = action('tesla-ultra-allow', '允许本次 CarPlay 控制空调', 'tesla_ultra_control', {title: '允许当前 iPhone 控制车辆空调？', description: '允许当前已认证 CarPlay 会话发送空调开关和双区温度命令。不会申请新的车辆权限；换手机、重连、换车或停服后需重新允许，可随时撤销。', confirm: '允许本次会话'}, () => configured() && climateFresh() && !!state?.ultra?.climate_control?.available && state.ultra.channels.some(Boolean) && !state.ultra.climate_control.allowed, () => ({enabled: true, session: state!.ultra!.session, context: state!.ultra!.climate_control.context}));
+  const nativeGrant = action('tesla-ultra-allow', '允许本次 CarPlay 控制空调', 'tesla_ultra_control', {title: '允许当前 iPhone 控制车辆空调？', description: '允许当前已认证 CarPlay 会话发送空调开关、双区温度与最大除霜命令。不会申请新的车辆权限；换手机、重连、换车或停服后需重新允许，可随时撤销。', confirm: '允许本次会话'}, () => configured() && climateFresh() && !!state?.ultra?.climate_control?.available && state.ultra.channels.some(Boolean) && (!state.ultra.climate_control.allowed || !state.ultra.climate_control.max_defrost_allowed), () => ({enabled: true, session: state!.ultra!.session, context: state!.ultra!.climate_control.context, max_defrost: true}));
   const nativeRevoke = action('tesla-ultra-revoke', '撤销本次 CarPlay 空调控制', 'tesla_ultra_control', null, () => !!state?.ultra?.climate_control?.allowed, () => ({enabled: false, session: state!.ultra!.session, context: state!.ultra!.climate_control.context}));
   const climateOn = climatePower(true), climateOff = climatePower(false);
   // One primary action per step; the rest are secondary or destructive.

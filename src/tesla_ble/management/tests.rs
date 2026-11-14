@@ -38,6 +38,7 @@ fn runner(
                     sampled_time_trusted: true,
                 }),
                 range_km: None,
+                charging: None,
             });
             link.close().await?;
             assert_eq!(remote.disconnects.load(Ordering::SeqCst), 1);

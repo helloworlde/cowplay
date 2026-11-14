@@ -60,11 +60,11 @@ async fn browser_uses_real_tesla_api_persistence_and_pairing_lifecycle() {
                             if !authorized.load(Ordering::SeqCst) { feed.status(true, false, "not_authorized"); return Err("synthetic vehicle requires enrollment".into()); }
                             feed.status(true, true, "reading");
                             let now = now_ms();
-                            feed.apply(f50_core::vehicle::Update::Charge { soc_pct: Some(f50_core::vehicle::Reading { value: 68.0, received_ms: now, sample_received_ms: now, sampled_ms: Some(now), sampled_time_trusted: true }), range_km: None });
+                            feed.apply(f50_core::vehicle::Update::Charge { soc_pct: Some(f50_core::vehicle::Reading { value: 68.0, received_ms: now, sample_received_ms: now, sampled_ms: Some(now), sampled_time_trusted: true }), range_km: None, charging: None });
                             if !*cancelled.borrow() { let _ = cancelled.changed().await; }
                             Ok(Outcome::Done)
                         }
-                        Operation::ClimateQuery | Operation::ClimateCommand(_) => Ok(Outcome::Climate(Some(ClimateState { hvac_on: Some(matches!(operation, Operation::ClimateCommand(_))), inside_temp_celsius: Some(24.0), outside_temp_celsius: Some(28.0), driver_temp_celsius: Some(21.0), passenger_temp_celsius: Some(22.0), min_temp_celsius: Some(15.0), max_temp_celsius: Some(28.0), sampled_ms: Some(now_ms()) }))),
+                        Operation::ClimateQuery | Operation::ClimateCommand(_) => Ok(Outcome::Climate(Some(ClimateState { hvac_on: Some(matches!(operation, Operation::ClimateCommand(_))), inside_temp_celsius: Some(24.0), outside_temp_celsius: Some(28.0), driver_temp_celsius: Some(21.0), passenger_temp_celsius: Some(22.0), min_temp_celsius: Some(15.0), max_temp_celsius: Some(28.0), sampled_ms: Some(now_ms()), ..Default::default() }))),
                     }
                 }.await;
                 let cleanup = link.close().await;

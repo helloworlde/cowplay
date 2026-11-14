@@ -6,18 +6,20 @@ impl VehicleState {
         let mut accessory = climate();
         accessory
             .services
-            .retain(|s| [513, 518, 532].contains(&s.iid));
+            .retain(|s| [513, 518, 532, 523, 529, 540, 544].contains(&s.iid));
         for service in &mut accessory.services {
             service
                 .characteristics
-                .retain(|c| [HVAC_ON, 519, 520, 521, 522, 533, 534, 536].contains(&c.iid));
+                .retain(|c| [HVAC_ON, MAX_DEFROST, 519, 520, 521, 522, 533, 534, 536, 524, 525, 531, AUTO_CLIMATE, 541, 542, 545, 546].contains(&c.iid));
             for c in &mut service.characteristics {
-                if c.iid == 521 {
+                if [521,524,525,AUTO_CLIMATE,541,545].contains(&c.iid) {
                     // Tesla supplies one common cabin sensor. Do not advertise a
                     // second, independently measured passenger cabin temperature.
                     c.initial = None;
                     c.invalidable = true;
+                    c.owner = Owner::Car;
                 }
+                if c.iid == MAX_DEFROST { c.initial = Some(Value::Bool(false)); }
                 if [HVAC_ON, 519, 520, 533, 534].contains(&c.iid) {
                     // Native controls need usable selections even before a vehicle
                     // connects. These are UI presets, never published to the Feed.
@@ -43,6 +45,12 @@ impl VehicleState {
     pub fn set_live_climate(&mut self, state: Option<&ClimateState>) -> Vec<(Lane, Vec<u8>)> {
         let fields = [
             (521, state.and_then(|s| s.inside_temp_celsius).filter(|v| v.is_finite()).map(|v| Value::Real(f64::from(v)))),
+            (MAX_DEFROST,state.and_then(|s|s.defrost_mode).map(|m|Value::Bool(m==f50_core::vehicle::DefrostMode::Max))),
+            (AUTO_CLIMATE,state.and_then(|s|s.auto_on).map(Value::Bool)),
+            (524,state.and_then(|s|s.fan_level).map(|n|Value::Bool(n>0))),
+            (525,state.and_then(|s|s.fan_level).map(|n|Value::Int(i64::from(n)))),
+            (541,state.and_then(|s|s.front_defroster_on).map(|on|Value::Int(i64::from(on)))),
+            (545,state.and_then(|s|s.rear_defroster_on).map(|on|Value::Int(i64::from(on)))),
             (HVAC_ON, state.and_then(|s| s.hvac_on).map(Value::Bool)),
             (519, Some(Value::Bool(true))),
             (533, Some(Value::Bool(true))),
@@ -68,7 +76,7 @@ impl VehicleState {
         for (iid, value) in fields {
             // Retain the control's selection when telemetry expires. Actual climate
             // remains unknown in the Feed; live_climate_write still requires it.
-            let value = if iid == 521 { value } else { value.or_else(|| self.values.get(&iid).cloned()) };
+            let value = if [HVAC_ON,MAX_DEFROST,519,533,520,534].contains(&iid) { value.or_else(|| self.values.get(&iid).cloned()) } else { value };
             for c in self
                 .accessories
                 .iter_mut()
@@ -97,7 +105,7 @@ impl VehicleState {
     pub fn live_climate_write(
         message: &[u8],
         current: Option<&ClimateState>,
-    ) -> Option<(Option<i64>, Result<ClimateCommand, ()>)> {
+    ) -> Option<(Option<i64>, Result<ClimateCommand, ()>, bool)> {
         let request = live_request(message)?;
         if request.get("command").and_then(Value::as_str) != Some("writeRequest") {
             return None;
@@ -105,7 +113,7 @@ impl VehicleState {
         let written = request.get("values")?.as_dict()?;
         if !written
             .iter()
-            .any(|(k, _)| k.as_int().is_some_and(|i| [HVAC_ON, 520, 534].contains(&i)))
+            .any(|(k, _)| k.as_int().is_some_and(|i| [HVAC_ON, MAX_DEFROST, 520, 534].contains(&i)))
         {
             return None;
         }
@@ -124,6 +132,11 @@ impl VehicleState {
                     return Err(());
                 };
                 return Ok(ClimateCommand::Power { on });
+            }
+            if written.len() == 1 && written[0].0.as_int() == Some(MAX_DEFROST) {
+                let Value::Bool(on) = written[0].1 else { return Err(()) };
+                current.defrost_mode.ok_or(())?;
+                return Ok(ClimateCommand::MaxDefrost { on });
             }
             let (min, max) = current
                 .min_temp_celsius
@@ -168,7 +181,9 @@ impl VehicleState {
                 passenger_celsius,
             })
         })();
-        Some((transaction, command))
+        // Scope follows the requested characteristic even when its current
+        // measurement is absent and command construction fails.
+        Some((transaction, command, written.iter().any(|(id,_)| id.as_int()==Some(MAX_DEFROST))))
     }
     pub fn live_climate_response(message: &[u8], success: bool) -> Vec<u8> {
         let request = live_request(message).unwrap();

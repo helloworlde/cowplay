@@ -60,8 +60,8 @@
 | --- | --- | --- | --- |
 | E01 | `batteryLevel` / `usableBatteryLevel` | VSP 电量，CSM 参数 24 | 已接 batteryLevel；usable 是另一语义，不能悄悄覆盖显示 SOC |
 | E02 | rated / estimated / ideal 三种续航 | VSP range；CSM 电动续航 | 已接 rated。三种分别保留来源，不拼接为同一读数；mile → km |
-| E03 | `chargingStatus` | CSM `is_charging` | 可补；Starting / NoPower / Complete / Stopped 等状态不能一律视为正在充电 |
-| E04 | `connectedCableType`、快充类型／品牌／是否存在 | CSM `active_connector`，条件映射 | 可补有可靠等价的接口；不能仅由“快充”推断 CCS / GB / Tesla 枪型 |
+| E03 | `chargingStatus` | CSM `is_charging` | r25 已接 CSM 参数 25；仅 Charging=true，其他已知阶段=false，未知不发布 |
+| E04 | `connectedCableType`、快充类型／品牌／是否存在 | CSM `active_connector`，条件映射 | r25 条件接参数 28：仅已确认的 J1772、Type2、CHAdeMO、GB/T AC/DC；CCS / NACS 未确认则保留未知 |
 | E05 | 实际充电功率、电压、实际／导引电流、请求／最大电流、相数、chargingAmps | 未证实对应原生充电仪表；可本机显示 | 保留字段，不能塞进电机驱动功率 U03 |
 | E06 | 充电速率、预计充满／达到限额时间 | 未证实；本机或明确标注的信息行 | 保留；mi/h 不是车速，接收时刻不是预计时间的原始采样时刻 |
 | E07 | 本次充入 kWh、rated / ideal 增加里程 | 未证实 | 不等于电池剩余 kWh 或整包容量，不能用于 U11 |
@@ -99,11 +99,11 @@
 | C03 | 车辆允许的最低／最高温度 | VSP 目标温度 metadata | 已读；手机是否会动态重建范围需验收。LO / HI 端点语义不能仅按数字断定 |
 | C04 | 单一舱内温度 `insideTempCelsius` | VSP 双区 current temperature 521 / 535 | 待接入；只有共用舱温，须明确标注共用来源，不伪造两只独立传感器 |
 | C05 | 车外温度 `outsideTempCelsius` | CSM outside_temperature，参数 4 | 可补；不是双区舱温，也不能直接塞成目标温度 |
-| C06 | 风量 `fanStatus` | VSP fanLevel / fanOn | 条件可补只读；需核实车辆原始级别与 Ultra 0–7 的一致性，无对应可靠写命令时不开放原生写入 |
-| C07 | 自动温控 `isAutoConditioningOn` / hvacAutoRequest | VSP autoClimateOn；fanAuto 仅相近 | 前者可评估只读；不能据此声称独立自动风量、独立压缩机状态 |
+| C06 | 风量 `fanStatus` | VSP fanLevel / fanOn | r25 只读 fanLevel / fanOn；仅接受原始 0–7，其余未知；没有可靠写命令，不开放原生风量写入 |
+| C07 | 自动温控 `isAutoConditioningOn` / hvacAutoRequest | VSP autoClimateOn；fanAuto 仅相近 | r25 只读 autoClimateOn；不声明独立 fanAuto 或压缩机状态 |
 | C08 | 左／右送风方向 | VSP 上／中／下 vents 和 AUTO | 条件；原始枚举不等价于三个布尔位，先核实映射及车型差异 |
-| C09 | 前／后窗除霜状态 | VSP 前／后窗 heating | 可评估只读；前除霜不等于最大除霜；后窗、镜面加热不能合并 |
-| C10 | 原始 defrostMode、Swift `defrostOn`、setPreconditioningMax | VSP maxDefrostOn，条件 | Swift Mapper 把 normal / max 合并为同一个 true，不能直接映射最大除霜；须从 wire 保留原始模式。Driver 权限、命令语义及全车影响独立验证 |
+| C09 | 前／后窗除霜状态 | VSP 前／后窗 heating | r25 分别只读前／后窗 heating；前除霜不等于最大除霜，后窗不代表镜面加热 |
+| C10 | 原始 defrostMode、Swift `defrostOn`、setPreconditioningMax | VSP maxDefrostOn，条件 | r25 从 wire 保留 off / normal / max，maxDefrostOn 仅 max=true；原生写入调用官方 HvacSetPreconditioningMaxAction，需要 Driver、新鲜读数和明确的本次会话授权；现场效果待验收 |
 | C11 | 内循环、独立 compressor、MAX AC、zonesSynced、fanAuto、ventsAuto | VSP 有定义；当前 BLE 模型缺少直接同义状态 | 保留为“Ultra 有、BLE 证据不足”；不能从相同设温、空调开启或自动模式推断 |
 | C12 | 前排座椅加热 0–3、setSeatHeater | VSP seats on + level 0–2 | 条件；先核实 Ultra on/level 与 Tesla off/low/medium/high 的组合编码，不直接 clamp 丢档 |
 | C13 | 后排／靠背／第三排座椅加热 | 当前 LIVI 模板只定义前排两个座椅 | 保留；需要真实座位布局和已核实的原生扩展，不能复用前排 IID |
@@ -161,8 +161,8 @@
 | A | 只读 Drive：总里程 D04、电机功率 D03；本机车速 D01／挡位 D02 | 核对字段、单位、负功率；分类失败隔离、时效、断连清失效；不声称原生 speed / gear | 已实现，开发版本 0.0.2-r24 | 见第 8 节 | 未运行 |
 | B | 持续只读温度及 HVAC 状态 C01–C05／C20，接回 VSP 当前舱温和 CSM 车外温度 | 复用 Monitor 读取；不把只读温度授予控制权；不伪造独立双区传感器 | 已实现，开发版本 0.0.2-r24；当前舱温仅发布驾驶位 current 特征 | 见第 8 节 | 未运行 |
 | C | 胎压完善 T01–T05 | 保留逐轮时间／未知；核实 warning enum 后再映射，推荐冷压留本机／信息行 | 未开始 | 未运行 | 未运行 |
-| D | CSM 充电状态 E03、接口 E04 | 核实充电枚举与接口类型，识别“无数据”和 false；不外推容量 | 未开始 | 未运行 | 未运行 |
-| E | 有数据的只读扩展 C06–C10／C12，车辆信息 B01–B06，媒体 M01–M03 | 先明确 UI 承载与只读 ownership；逐项解决档位／语义／数据源问题 | 未开始 | 未运行 | 未运行 |
+| D | CSM 充电状态 E03、接口 E04 | 核实充电枚举与接口类型，识别“无数据”和 false；不外推容量 | r25 已实现已确认子集，CCS / NACS 保留未知 | 见第 9 节 | 未运行 |
+| E | 有数据的只读扩展 C06–C10／C12，车辆信息 B01–B06，媒体 M01–M03 | 先明确 UI 承载与只读 ownership；逐项解决档位／语义／数据源问题 | r25 部分实现 C06、C07、C09、C10；其余继续保留 | 见第 9 节 | 未运行 |
 | F | 新原生控制、位置／路线、媒体控制、更多座位及资源等其余项目 | 必须先补齐可靠协议映射、交互、权限、车型能力与现场验证；不能为凑齐 UI 填模板值 | 未开始 | 未运行 | 未运行 |
 
 当前已实现、须保留并复验：E01/E02 的 batteryLevel 与 rated range，T01/T02 的压力与时效，C01/C02 的受限控制，C03 的范围解码，B05 的休眠探测。新增能力不能以回退这些行为为代价。
@@ -727,3 +727,19 @@
 上述结果不包含真实车载 BLE 或 iPhone 原生 Ultra 绘制。
 
 未满足项：真实车辆 Monitor 权限是否返回这些类别、各车型数值／采样时钟、iPhone 原生布局／显示、CSM 旧值清除和长期运行均未现场验收。后续 C–F 批次及主表其他未接入项继续保留；本增量没有扩展车辆控制命令白名单。
+
+
+## 9. 原生温控与充电增量
+
+开发版本 `0.0.2-r25` 延续持久状态格式，兼容 r24。车辆命令使用 Tesla 官方 schema；CarPlay 使用已有 VSP 原生控件，没有新增网页最大除霜按钮或自定义温控应用。Ultra 实现依据已固定的 LIVI 协议资料，不声称经过 Apple 官方认证或全量协议验证。
+
+| 范围 | 行为与边界 |
+| --- | --- |
+| 原生最大除霜 | VSP `maxDefrostOn` → Tesla `HvacSetPreconditioningMaxAction`（action 12）；normal 与 max 分开，缺少 defrostMode 时拒绝写入；不设置 manual override。命令单次发送，ACK 与实际读回分别判断 |
+| 会话授权 | 旧页面／旧 API 授权仅允许开关与温度；新版确认明确包含最大除霜，携带 `max_defrost=true`。撤销、重授权、换手机或换车会取消旧请求；旧后台读回不能撤销新授权，旧成功缓存不能绕过当前范围 |
+| 只读温控 | 自动空调、0–7 风量、前后窗加热来自新鲜原始状态；声明只读、过期失效。拒绝写入不会触发派生状态变化或通知；不声明独立自动风量、座椅／方向盘加热和压缩机控制 |
+| 充电 | CSM 参数 25 使用单字节 bool，只有 Charging=true；28 使用单字节已核实接口枚举，仅正在充电且接口明确时发布。0 是 CCS1，不能用来清除接口或表示断开 |
+| 未知与失效 | 沿用 30 秒采样时效和类别失败隔离；无法确认接口或缺少阶段则省略相应参数。CSM 省略参数是否清除 iPhone 旧值仍待现场验收，不把省略等同于原生清空 |
+| 继续保留 | 座椅 Tesla off/low/medium/high 与模板 0–2 无可靠完整等价，不裁档；CCS/NACS、TPMS 告警、车身、媒体、位置及其它批次仍在主表中，未标为完成 |
+
+本地验证覆盖官方命令报文、模式与接口枚举、未知／冲突／缺字段、原生配置／读写／订阅／失效、只读副作用、旧授权兼容、范围缩减取消排队命令、迟到响应和加密会话。实际车辆 BLE、原生 CarPlay 布局、除霜效果和 CSM 旧值清除须单列现场结果，不能用合成对端替代。
