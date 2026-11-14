@@ -511,6 +511,18 @@ mod tests {
         assert_eq!(a.hub.display_spec(),Some(resized),"next idle session uses the new window");
         assert!(commands.try_recv().is_err());
     }
+    #[tokio::test]
+    async fn wider_passive_window_does_not_change_live_native_density() {
+        let (a,_server,mut commands,_dir)=display_fixture().await;
+        a.hub.set_display_spec(f50_server::DisplaySpec{width:3664,height:1744,fps:60,width_mm:180,hevc:false,microphone:false,right_hand_drive:false});
+        let original=a.hub.display_spec().unwrap();
+        a.hub.phone_active.store(true,Ordering::Release);
+        let window=f50_server::clients::Window{w:3840,h:720,rw:3840,rh:720,dpr:1.0};
+        let requested=a.spec_for(&a.policy().defaults,Some(window),&a.policy());
+        a.commit_display(requested,false).unwrap();
+        assert_eq!(a.hub.display_spec(),Some(original),"passive window geometry must not pre-inflate effective native density");
+        assert!(commands.try_recv().is_err(),"passive geometry must not invite a new session");
+    }
     fn arm_auto_fps(a: &Admin, viewer: &f50_server::clients::Client) {
         let context = a.auto_context(&a.policy(), viewer).unwrap();
         let mut auto = a.auto_fps.lock().unwrap(); auto.sync(Some(context.clone()));

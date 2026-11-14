@@ -175,6 +175,7 @@ pub struct InfoBase {
 impl Credentials {
     /// /info for one connection using the display spec selected in the settings.
     pub fn info_for(&self, spec: &crate::DisplaySpec) -> Vec<u8> {
+        let spec=spec.native_layout();
         let b = &self.info_base;
         let bytes = f50_core::info::build(&f50_core::info::DisplayInfo {
             name: &b.name,
@@ -196,7 +197,7 @@ impl Credentials {
         crate::ultra::augment_info(bytes)
     }
     pub fn default_spec(&self) -> crate::DisplaySpec {
-        crate::DisplaySpec { width: self.width, height: self.height, fps: 30, width_mm: 180, hevc: false, microphone: false, right_hand_drive: false }
+        crate::DisplaySpec { width: self.width, height: self.height, fps: 30, width_mm: 180, hevc: false, microphone: false, right_hand_drive: false }.native_layout()
     }
 }
 pub struct Receiver {
@@ -610,6 +611,7 @@ async fn connection(
     }
     let mut audio_tasks = std::collections::BTreeMap::<u8, tokio::task::AbortHandle>::new();
     let mut audio_ids = std::collections::HashSet::new();
+    let mut retired_media = std::collections::HashSet::new();
     let (keepalive_activity, mut keepalive_activity_rx) =
         watch::channel(tokio::time::Instant::now());
     hub.set_status("IPHONE_CONTROL_CONNECTED; AUTHENTICATION_PENDING");
@@ -621,13 +623,19 @@ async fn connection(
          result=tasks.join_next_with_id(),if !tasks.is_empty()=>{
              match result {
                  Some(Ok((id, result))) => {
+                     if retired_media.remove(&id) { continue; }
                      if finish_audio_task(id, &mut audio_ids, &mut audio_tasks, &hub) {
                          if let Err(error) = result { crate::diag_echo!(Warn, "audio", "audio_transport_stopped error={error}"); }
                          continue;
                      }
+                     if let Err(error)=&result {
+                         let role=if screen.as_ref().is_some_and(|t|t.id()==id){"video"}else if tunnel_task.as_ref().is_some_and(|t|t.id()==id){"iap"}else if probe_tasks.values().any(|t|t.id()==id){"ultra"}else{"events_or_timing"};
+                         crate::diag_echo!(Warn,"carplay","media_transport_failed role={role} kind={:?}",error.kind());
+                     }
                      return result;
                  }
                  Some(Err(error)) => {
+                     if retired_media.remove(&error.id()) { continue; }
                      if finish_audio_task(error.id(), &mut audio_ids, &mut audio_tasks, &hub) || error.is_cancelled() { continue; }
                      return Err(err("native media task panicked"));
                  }
@@ -896,7 +904,7 @@ async fn connection(
                                             let seed = stream.get("seed").and_then(bplist::stream_identifier).ok_or_else(|| err("Ultra tunnel seed missing"))?;
                                             let listener = TcpListener::bind(SocketAddr::new(local, 0)).await?;
                                             let port = listener.local_addr()?.port();
-                                            if let Some(previous) = probe_tasks.remove(&lane) { previous.abort(); }
+                                            if let Some(previous) = probe_tasks.remove(&lane) { retire_media_task(previous,&mut retired_media); }
                                             let probe = probe.as_ref().unwrap().clone();
                                             let shared = **secret;
                                             let handle = tasks.spawn(crate::ultra::stream(listener, peer, shared, seed, probe, lane));
@@ -930,7 +938,7 @@ async fn connection(
                                                         .await?;
                                                 let port = listener.local_addr()?.port();
                                                 if let Some(previous) = tunnel_task.take() {
-                                                    previous.abort()
+                                                    retire_media_task(previous,&mut retired_media)
                                                 }
                                                 let tunnel_credentials = credentials.clone();
                                                 let tunnel_tx = tunnel_commands.clone();
@@ -982,7 +990,7 @@ async fn connection(
                                                     .await?;
                                             let port = listener.local_addr()?.port();
                                             if let Some(previous) = screen.take() {
-                                                previous.abort()
+                                                retire_media_task(previous,&mut retired_media)
                                             }
                                             let screen_hub = hub.clone();
                                             let (w, h) = (spec.width, spec.height);
@@ -1166,20 +1174,20 @@ async fn connection(
                                     }
                                     110 => {
                                         if let Some(task) = screen.take() {
-                                            task.abort()
+                                            retire_media_task(task,&mut retired_media)
                                         }
                                         hub.clear_video();
                                     }
                                     130 => {
                                         match stream_id {
                                             Some(id @ 0x100..=0x101) => {
-                                                if let Some(task) = probe_tasks.remove(&((id - 0x100) as u8)) { task.abort(); }
+                                                if let Some(task) = probe_tasks.remove(&((id - 0x100) as u8)) { retire_media_task(task,&mut retired_media); }
                                             }
-                                            Some(1) => { if let Some(task) = tunnel_task.take() { task.abort(); } }
+                                            Some(1) => { if let Some(task) = tunnel_task.take() { retire_media_task(task,&mut retired_media); } }
                                             Some(_) => status = 461,
                                             None => {
-                                                if let Some(task) = tunnel_task.take() { task.abort(); }
-                                                for (_, task) in std::mem::take(&mut probe_tasks) { task.abort(); }
+                                                if let Some(task) = tunnel_task.take() { retire_media_task(task,&mut retired_media); }
+                                                for (_, task) in std::mem::take(&mut probe_tasks) { retire_media_task(task,&mut retired_media); }
                                             }
                                         }
                                     }
@@ -1311,6 +1319,11 @@ async fn iap_tunnel(
 }
 // A replaced/removed audio task retains its role until joined. Its late completion
 // must neither close the control session nor clear a newer stream of the same kind.
+fn retire_media_task(task: tokio::task::AbortHandle, retired: &mut std::collections::HashSet<tokio::task::Id>) {
+    // An already finished task keeps its queued result even after abort().
+    retired.insert(task.id());
+    task.abort();
+}
 fn finish_audio_task(id: tokio::task::Id, ids: &mut std::collections::HashSet<tokio::task::Id>, current: &mut std::collections::BTreeMap<u8,tokio::task::AbortHandle>, hub: &Hub) -> bool {
     if !ids.remove(&id) { return false; }
     if let Some(kind) = current.iter().find_map(|(kind,handle)| (handle.id()==id).then_some(*kind)) {
@@ -1518,6 +1531,9 @@ async fn event_stream(
     night: bool,
 ) -> io::Result<()> {
     let mut socket = accept_peer(listener, peer).await?;
+    // HID presses and releases are separate short writes on this socket.
+    // Do not hold a release behind an earlier packet's delayed TCP ACK.
+    socket.set_nodelay(true)?;
     let mut seq = 0u32;
     // Same order as PlayPort: the head unit's appearance is announced as soon as events exist.
     let wire = command_request(&mut seq, &night_command(night))?;
@@ -1588,6 +1604,22 @@ async fn timing_loop(socket: UdpSocket, peer: SocketAddr, hub: Arc<Hub>) -> io::
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn already_completed_replaced_media_error_is_retired_without_hiding_current_failure() {
+        let mut tasks=JoinSet::new();let (done,finished)=tokio::sync::oneshot::channel();
+        let old=tasks.spawn(async move {let _=done.send(());Err::<(),_>(io::Error::new(io::ErrorKind::TimedOut,"old accept expired"))});
+        finished.await.unwrap();assert!(old.is_finished());
+        let replacement=tasks.spawn(std::future::pending::<io::Result<()>>());
+        let mut retired=std::collections::HashSet::new();retire_media_task(old,&mut retired);
+        let (id,result)=tasks.join_next_with_id().await.unwrap().unwrap();
+        assert!(result.is_err(),"abort cannot retract a completion already queued in JoinSet");
+        assert!(retired.remove(&id),"a replaced completion must not terminate the current phone session");
+        assert!(!replacement.is_finished());
+        let current=tasks.spawn(async {Err::<(),_>(io::Error::new(io::ErrorKind::BrokenPipe,"current stream failed"))});
+        let (id,result)=tasks.join_next_with_id().await.unwrap().unwrap();
+        assert_eq!(id,current.id());assert!(result.is_err());assert!(!retired.remove(&id),"a real current-stream failure must remain visible");
+        tasks.abort_all();
+    }
     #[tokio::test]
     async fn late_old_audio_completion_cannot_stop_a_replacement() {
         let (hub,_)=Hub::new("123456".into(),"https://test.invalid".into());
@@ -1699,6 +1731,34 @@ mod tests {
         fn certificate(&self)->&[u8] {&[]}
         fn sign_digest(&self,_:&[u8;32])->f50_core::Result<[u8;64]> {Err(f50_core::Error::Authentication)}
     }
+    #[test]
+    fn wide_native_climate_preserves_enough_layout_height_in_info_and_panels() {
+        let credentials=Credentials{pairing_store:None,endpoint:None,pairing_id:b"synthetic-accessory".to_vec(),signing_seed:Zeroizing::new([0;32]),mfi:Arc::new(NoIdentity),info:Vec::new(),info_base:InfoBase{name:"synthetic".into(),model:"F50".into(),manufacturer:"test".into(),device_id:"02:00:00:00:00:01".into(),bluetooth_mac:"02:00:00:00:00:01".into()},width:800,height:480};
+        let spec=crate::DisplaySpec{width:3664,height:1744,fps:60,width_mm:180,hevc:false,microphone:false,right_hand_drive:false};
+        let info=bplist::decode(&credentials.info_for(&spec)).unwrap();
+        let main=&info.as_dictionary().unwrap()["displays"].as_array().unwrap()[0];
+        let main=main.as_dictionary().unwrap();
+        let width=main["widthPhysical"].as_unsigned_integer().unwrap();
+        let height=main["heightPhysical"].as_unsigned_integer().unwrap();
+        assert!(height>=105,"the native driver temperature row must fit, rather than clipping at the 86mm standard declaration");
+        assert_eq!(height,(width*1744+1832)/3664,"preserve square pixels instead of stretching only one physical axis");
+        for panel in info.as_dictionary().unwrap()["displayPanels"].as_array().unwrap() {
+            let panel=panel.as_dictionary().unwrap();
+            for key in ["widthPixels","heightPixels","widthPhysical","heightPhysical"] {assert_eq!(panel[key],main[key]);}
+        }
+        assert_eq!(main["widthPixels"].as_unsigned_integer(),Some(3664));
+        assert_eq!(main["heightPixels"].as_unsigned_integer(),Some(1744));
+        let (hub,_)=Hub::new("123456".into(),"https://test.invalid".into());
+        hub.set_display_spec(spec);
+        let final_spec=crate::DisplaySpec{width:3840,height:720,..hub.display_spec().unwrap()};
+        hub.set_display_spec(final_spec);
+        let stored=hub.display_spec().unwrap();
+        assert!(u32::from(stored.width_mm)*720/3840>=105,"normalize again after a caller replaces the dimensions");
+        let extreme=crate::DisplaySpec{width:3840,height:240,..stored};
+        hub.set_display_spec(extreme);
+        assert!(hub.display_spec().unwrap().width_mm<=600,"stay within the existing protocol limit when the compatibility floor cannot fit");
+    }
+
     #[test]
     fn capture_preference_does_not_remove_implemented_audio_capabilities() {
         let credentials=Credentials{pairing_store:None,endpoint:None,pairing_id:b"synthetic-accessory".to_vec(),signing_seed:Zeroizing::new([0;32]),mfi:Arc::new(NoIdentity),info:Vec::new(),info_base:InfoBase{name:"synthetic".into(),model:"F50".into(),manufacturer:"test".into(),device_id:"02:00:00:00:00:01".into(),bluetooth_mac:"02:00:00:00:00:01".into()},width:800,height:480};

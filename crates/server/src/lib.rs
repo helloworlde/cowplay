@@ -197,6 +197,18 @@ pub struct DisplaySpec {
     pub microphone: bool,
     pub right_hand_drive: bool,
 }
+impl DisplaySpec {
+    /// The native driver panel clips its last row on the verified wide-screen
+    /// layout below 105 mm. Preserve the pixel aspect while limiting density;
+    /// this is a tested compatibility floor, not a protocol requirement.
+    pub fn native_layout(mut self) -> Self {
+        if ultra::enabled() && self.height != 0 {
+            let minimum=(105*u32::from(self.width)).div_ceil(u32::from(self.height));
+            self.width_mm=self.width_mm.max(minimum.min(600) as u16);
+        }
+        self
+    }
+}
 impl Hub {
     pub fn observation(&self) -> serde_json::Value {
         serde_json::json!({"verified":self.phone_verified.load(Ordering::Acquire),"phone":self.phone_active.load(Ordering::Acquire),"viewer":self.viewer.load(Ordering::Acquire),"video":self.video_received.load(Ordering::Acquire),"display":*self.display_report.lock().unwrap(),"protocol":*self.session_status.lock().unwrap(),"ultra":self.ultra_observation()})
@@ -505,6 +517,7 @@ impl Hub {
     }
     /// Store a new declaration; returns true when it differs from the previous one.
     pub fn set_display_spec(&self, spec: DisplaySpec) -> bool {
+        let spec=spec.native_layout();
         self.display_spec.lock().unwrap().replace(spec) != Some(spec)
     }
     /// End the live session on purpose (new display/voice declaration). The receiver reports it as
