@@ -177,6 +177,7 @@ mod tests {
                     model: "F50".into(),
                     manufacturer: "test".into(),
                     serial: "synthetic".into(),
+                    device_id: "02:00:00:00:00:02".into(),
                     bluetooth_mac: [2, 0, 0, 0, 0, 2],
                     ssid: "synthetic-test".into(),
                     password: Zeroizing::new("synthetic-only".into()),

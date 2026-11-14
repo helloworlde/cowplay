@@ -87,7 +87,7 @@ export const pairingFinishing = (p: PairingStatus) => /^pairing$/i.test(p.phase)
 export const pairingWaiting = (p: PairingStatus) => p.open && /^waiting$/i.test(p.phase);
 /** A phone call is in progress: the service reports an iPhone mid hand-off (it may wait at “使用
  * CarPlay？”, bounded), or a step is active and changed within the last minute. Some service paths
- * leave a step “active” (e.g. scanning after a window expired); that must not block retries forever. */
+ * leave a step “active” after it stopped; that must not block retries forever. */
 export const linkBusy = (s: State) => {
   const l = s.link;
   return !!s.handoff || ((l.bluetooth === 'active' || l.wifi === 'active' || l.carplay === 'active') && s.now_ms - l.updated_ms < 60_000);
@@ -101,12 +101,14 @@ export function targetPhone(s: State | null): Phone | undefined {
   const calling = !!s && (linkBusy(s) || !!recentLinkError(s) || !!s.stopped);
   return list.find(x => x.current) ?? (calling ? list.find(x => x.selected) : undefined) ?? list.find(x => x.preferred) ?? list[0];
 }
-export type PairStage = 'start' | 'waiting' | 'code' | 'finishing' | 'connecting' | 'failed' | 'connected';
+export type PairStage = 'start' | 'waiting' | 'code' | 'finishing' | 'connecting' | 'failed' | 'connected' | 'stopped';
 /** One reading of the pairing window for every page. After the bond, the window ends (Cancelled)
  * while the receiver invites the new phone; that phone stays the window's device until a new window. */
 export function pairStage(s: State): PairStage {
   const p = s.pairing, dev = p.device ? s.phones?.find(x => x.id === p.device) : undefined;
+  if (s.stopped && dev) return 'stopped';
   if (pairingCode(p)) return 'code';
+  if (p.open) return pairingFinishing(p) ? 'finishing' : 'waiting';
   if (!s.hub.phone && recentLinkError(s)) return 'failed';
   if (pairingFinishing(p)) return 'finishing';
   if (pairingWaiting(p)) return 'waiting';

@@ -2,9 +2,8 @@ import {receiverDevice} from '../shared/receiver';
 import {confirmAction} from '../shared/confirmation';
 // 01 · Connect flow: onboard, add iPhone, pair, connecting, choose, takeover, not found, token, stopped.
 import {$, clear, h} from '../shared/dom';
-import {mmss} from '../shared/fmt';
 import {qrSvg} from '../shared/qr';
-import {pairingAdapterName, pairingCode, pairingFinishing, pairingWaiting, recentLinkError, targetPhone, type Phone} from '../shared/api';
+import {linkBusy, pairingAdapterName, pairingCode, pairingFinishing, pairingWaiting, recentLinkError, targetPhone, type Phone} from '../shared/api';
 import type {NearbyPhones} from '../shared/pairing';
 import {ConnectionDebug} from '../shared/connection-debug';
 import {app, phoneName, phonesOf, type Scene} from './app';
@@ -15,6 +14,7 @@ export interface ConnectActions {
   pick(id: string): void;
   openChoose(): void;
   retry(): void;
+  stop(): void;
   takeoverNow(): void;
   keep(): void;
   /** Open a pairing window for another iPhone. */
@@ -37,12 +37,12 @@ export function scene(): Scene {
   if (app.stopped || s.stopped) return 'stopped';
   const p = s.pairing;
   if (pairingCode(p)) return 'pair';
-  if (!s.hub.phone && recentLinkError(s)) return 'connecting';
+  if (!p.open && !s.hub.phone && recentLinkError(s)) return 'connecting';
   if (pairingFinishing(p)) return 'finishing';
   const phones = phonesOf(s);
   if (app.addPhone || p.pairing_error) return 'window';
   if (!phones.length && !s.phones_error) return 'onboard';
-  if (pairingWaiting(p)) return 'window';
+  if (p.open) return 'window';
   if (app.takeover) return 'takeover';
   if (app.choose) return 'choose';
   if (notFound()) return 'notfound';
@@ -50,7 +50,8 @@ export function scene(): Scene {
 }
 export function notFound(): boolean {
   const s = app.state;
-  if (!s || !app.connectingSince || s.hub.phone || recentLinkError(s) || s.pairing.pairing_error || s.link.wifi === 'active' || s.link.carplay === 'active') return false;
+  // Time spent confirming a pair must not override current, bounded connection progress.
+  if (!s || !app.connectingSince || s.hub.phone || recentLinkError(s) || s.pairing.pairing_error || linkBusy(s) || s.link.wifi === 'active' || s.link.carplay === 'active') return false;
   return Date.now() - app.connectingSince > NOT_FOUND_MS && s.link.bluetooth !== 'ok';
 }
 
@@ -171,21 +172,21 @@ export function renderConnect(a: ConnectActions): void {
       body.push(h('div', {class: 'qrs'},
         qrCard('第 1 步', '加入 Wi‑Fi', `${ssid} · 自动填入密码`, s?.wifi_qr ?? null, '加入 Wi‑Fi 的二维码'),
         qrCard('第 2 步', '打开配对页', `${location.host}/pair`, pairUrl, '打开配对页的二维码')));
-      body.push(h('p', {class: 'lead'}, openError ? `配对窗口未打开：${openError}` : adapter ? `也可以直接在 iPhone 的 设置 › 蓝牙 里点 “${adapter}”${p.open && p.remaining_s != null ? `（${mmss(p.remaining_s)}）` : ''}` : unknownName));
+      body.push(h('p', {class: 'lead'}, openError ? `配对尚未开始：${openError}` : adapter ? `也可以直接在 iPhone 的 设置 › 蓝牙 里点 “${adapter}”` : unknownName));
       if (pairingWaiting(p) && (p.nearby ?? []).some(d => d.iphone || d.phone)) body.push(Object.assign(a.nearby.view(p, {limit: 2, phonesOnly: true, header: '或点附近的 iPhone：'}), {className: 'nearby-phones inline'}));
       break;
     }
     case 'window': {
       const p = s!.pairing;
-      if (pairingWaiting(p)) {
-        t = [`添加 iPhone · 剩 ${mmss(p.remaining_s ?? 0)}`, adapter ? `在 iPhone 上点“${adapter}”` : '蓝牙名称暂时未知', adapter ? `打开新 iPhone 的 设置 › 蓝牙，在“其他设备”里点“${adapter}”；也可以直接点下面的 iPhone。` : unknownName, '配对期间不会连接其他 iPhone'];
+      if (p.open) {
+        t = ['正在添加 iPhone', adapter ? `在 iPhone 上点“${adapter}”` : '蓝牙名称暂时未知', p.pairing_error ? `${p.pairing_error}；仍会继续尝试。` : adapter ? `打开新 iPhone 的 设置 › 蓝牙，在“其他设备”里点“${adapter}”；也可以直接点下面的 iPhone。` : unknownName, '持续等待并重试，直到完成或手动取消'];
         const near = a.nearby.view(p, {limit: 4, phonesOnly: true, header: p.discovering ? '附近的手机 · 点一下即可配对' : '附近的手机 · 扫描已停止'});
         near.classList.toggle('grid', near.querySelectorAll('.nearby-phone').length >= 3);
         body.push(near);
-        body.push(actions(btn('取消', '', () => a.cancelAdd())));
+        body.push(actions(btn('重新开始', '', () => a.addPhone()), btn('取消', '', () => a.cancelAdd())));
       } else {
         const err = p.pairing_error ?? openError;
-        t = [err ? '配对未完成' : '配对窗口已结束', '还没有添加新 iPhone', err ? `${err.replace(/[。.]$/, '')}。` : '3 分钟内没有 iPhone 完成配对。', '已保存的 iPhone 不受影响'];
+        t = [err ? '配对未完成' : '配对已关闭', '还没有添加新 iPhone', err ? `${err.replace(/[。.]$/, '')}。` : '可重新开始配对。', '已保存的 iPhone 不受影响'];
         eb.className = 'eyebrow orange';
         body.push(actions(btn('重新开始', 'blue', () => a.addPhone()), btn('返回', '', () => a.cancelAdd())));
       }
@@ -228,7 +229,7 @@ export function renderConnect(a: ConnectActions): void {
     case 'notfound':
       t = ['连接尚未完成', `正在等待 ${name}`, '还没有收到连接确认，请检查手机并展开下方日志查看当前步骤。', '可以重试或选择另一台手机'];
       body.push(h('ul', {class: 'checklist'}, h('li', {}, 'iPhone 的蓝牙和 Wi‑Fi 都已打开'), h('li', {}, 'iPhone 没有连着车自带的蓝牙'), h('li', {}, 'iPhone 在车内，没有被锁在后备箱')));
-      body.push(actions(btn('重新查找', 'blue', () => a.retry()), btn('换一台 iPhone', '', () => a.openChoose())));
+      body.push(actions(btn('重新查找', 'blue', () => a.retry()), btn('停止连接', '', () => a.stop()), btn('换一台 iPhone', '', () => a.openChoose())));
       break;
     case 'stopped':
       t = ['已断开', '连接哪一台 iPhone？', '配对都已保留，点一台就会连接。', '断开后不会自动重连'];
@@ -249,7 +250,7 @@ export function renderConnect(a: ConnectActions): void {
         : ['正在连接', name, '保持 iPhone 的蓝牙和 Wi‑Fi 打开，通常 10 秒内出现画面。', '连上后自动进入 CarPlay'];
       if (e) eb.className = 'eyebrow orange';
       body.push(stepList());
-      body.push(actions(e ? btn('重新连接', 'blue', () => a.retry()) : null, btn('换一台 iPhone', '', () => a.openChoose())));
+      body.push(actions(e ? btn('重新连接', 'blue', () => a.retry()) : null, btn('停止连接', '', () => a.stop()), btn('换一台 iPhone', '', () => a.openChoose())));
     }
   }
   eb.textContent = t[0];

@@ -188,6 +188,7 @@ impl Settings {
                 model: cfg.model,
                 manufacturer: cfg.manufacturer,
                 serial: wifi.serial,
+                device_id: cfg.device_id,
                 bluetooth_mac: mac,
                 ssid: wifi.ssid,
                 password: Zeroizing::new(password),

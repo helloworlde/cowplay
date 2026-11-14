@@ -67,6 +67,7 @@ fn authenticated_wifi_handoff_matches_upstream_wire_fields() {
         model: "synthetic".into(),
         manufacturer: "test".into(),
         serial: "test".into(),
+        device_id: "dev-1".into(),
         bluetooth_mac: [2, 0, 0, 0, 0, 1],
         ssid: "LIVI".into(),
         password: "secret123".to_owned().into(),
@@ -159,7 +160,7 @@ fn authenticated_wifi_handoff_matches_upstream_wire_fields() {
     let expected = vector("CarPlayStartSession#wireless");
     let actual_fields = params(&started.body).unwrap();
     let expected_fields = params(&expected.body).unwrap();
-    for id in [1, 2, 5] {
+    for id in [1, 2, 3, 5] {
         assert_eq!(
             actual_fields.iter().find(|(k, _)| *k == id),
             expected_fields.iter().find(|(k, _)| *k == id),

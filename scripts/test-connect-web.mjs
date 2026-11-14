@@ -45,10 +45,13 @@ try {
   await click('换一台 iPhone');await b.wait(()=>b.evaluate("!!document.querySelector('#c-body .choice.add')"),'home phone list again');await b.evaluate("document.querySelector('#c-body .choice.add').click()");await confirmation(b);
   await b.wait(async()=>(await fixture({})).cmds.some(x=>x.cmd==='openPairWindow'),'add from the home list');
   await b.wait(()=>b.evaluate("document.body.dataset.scene==='window'"),'add scene');
-  await fixture({phase:'Expired',open:false});await b.wait(()=>b.evaluate("document.querySelector('#c-eyebrow').textContent==='配对窗口已结束'"),'expired window stays on the add scene');
+  await fixture({phase:'Expired',open:true});await delay(2200);
+  assert.equal(await b.evaluate("document.body.dataset.scene"),'window','a failed individual request keeps the user pairing flow open');
+  assert.equal(await b.evaluate("document.querySelector('#c-eyebrow').textContent"),'正在添加 iPhone');
+  await fixture({phase:'Cancelled',open:false});await b.wait(()=>b.evaluate("document.querySelector('#c-eyebrow').textContent==='配对已关闭'"),'closed pairing stays on the add scene');
   const calls=(await fixture({})).cmds.filter(x=>x.cmd==='connect').length;await delay(2200);assert.equal((await fixture({})).cmds.filter(x=>x.cmd==='connect').length,calls,'no old-phone call while the add scene is open');
   await click('返回');await b.wait(()=>b.evaluate("document.body.dataset.scene==='connecting'"),'leaving the add scene resumes connecting');
-  checks.push('home list connects any saved phone, adds a new one, and an ended window waits for the user');
+  checks.push('home list connects saved phones; individual request failure keeps pairing open and a closed flow waits for the user');
   // As after a real disconnect: every link step idle, so nothing counts as calling a phone.
   await fixture({mode:'connecting',phase:'closed',stopped:true,newPhone:'/org/bluez/hci0/dev_00_11_22_33_44_99',link:{bluetooth:'idle',wifi:'idle',carplay:'idle'},clear:true});await load('stopped-shared');await authed();
   await b.wait(()=>b.evaluate("document.body.dataset.scene==='stopped'"),'disconnect from another page is honoured');await shot('car-stopped');

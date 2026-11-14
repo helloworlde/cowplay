@@ -16,7 +16,50 @@ export async function runPairingContract(kind) {
   const commands = async type => (await fixture({})).cmds.filter(x => x.cmd === type);
   const load = async route => { await b.goto(origin+route); await b.wait(() => value(car ? "!!document.querySelector('#c-title')?.textContent" : "document.documentElement.dataset.ready==='true'"), 'page'); };
   try {
-    await fixture({mode:'connecting',auth:true,generation:7,phase:'Confirm',request:1,code:'000042',open:true,clear:true});
+    await fixture({mode:'connecting',auth:true,generation:6,phase:'Waiting',request:null,code:null,open:true,clear:true});
+    await b.viewport(car ? 800 : 390, car ? 480 : 844);
+    await load(car ? '/car?persistent-pairing' : '/pair?persistent-pairing');
+    if (car) await b.wait(() => value("document.body.dataset.scene==='window'"), 'pairing state before advancing the page clock');
+    await value("window.pairingClock=Date.now;Date.now=()=>window.pairingClock()+3_600_000");
+    try {
+      const reads=(await fixture({})).stateReads;
+      await b.wait(async () => (await fixture({})).stateReads>reads, 'pairing remains open beyond three minutes');
+      assert.equal(await value(car ? "document.body.dataset.scene==='window'" : "document.querySelector('.pair-bottom').textContent.includes('持续等待')"),true);
+      assert.equal(await value(car ? "/剩 |3 分钟|\\d{1,2}:\\d{2}/.test(document.querySelector('#c-eyebrow').textContent)" : "/3 分钟|\\d{1,2}:\\d{2}/.test(document.querySelector('.pair-bottom').textContent)"),false);
+      await fixture({phase:'Expired',pairingError:'合成单次请求超时',link:{bluetooth:'fail',error:{step:'bluetooth',title:'合成单次请求超时',hint:'等待重试',ts_ms:Date.now()}}});
+      await b.wait(() => value("document.body.textContent.includes('合成单次请求超时')"), 'failed exchange remains visible while retrying');
+      assert.equal(await value(car ? "document.body.dataset.scene==='window'" : "document.querySelector('.pair-bottom').textContent.includes('取消')"),true);
+      assert.equal((await commands('connect')).length,0,'an unfinished pairing must not invite an older saved phone');
+      shots.push(await b.shot(kind+'-persistent-pairing-retry'));
+      await click('取消');
+      await b.wait(async () => (await commands('closePairWindow')).length===1, 'explicit cancel ends the persistent flow');
+      assert.equal((await commands('closePairWindow'))[0].generation,6);
+    } finally {
+      await value("Date.now=window.pairingClock;delete window.pairingClock");
+    }
+    checks.push('pairing has no countdown beyond three minutes; failed exchange keeps cancel and never connects an older phone');
+    if (car) {
+      await fixture({mode:'onboard',stopped:false,phase:'Waiting',open:true,pairingError:null,link:{},clear:true});
+      await load('/car?persistent-onboarding');
+      await b.wait(() => value("document.body.dataset.scene==='onboard'"), 'first-use pairing instructions after authorization');
+      assert.equal(await value("document.body.dataset.scene"),'onboard','ongoing pairing must retain first-use Wi-Fi and pairing QR instructions');
+    }
+    const STOP_TARGET='/org/bluez/hci0/dev_00_11_22_33_44_99';
+    for (const failed of [false,true]) {
+      await fixture({mode:'connecting',stopped:false,phase:'Paired',open:false,device:STOP_TARGET,newPhone:STOP_TARGET,pairingError:null,link:failed?{bluetooth:'fail',error:{step:'bluetooth',title:'合成自动重试',hint:'稍后继续连接',ts_ms:Date.now()}}:{bluetooth:'active',wifi:'idle',carplay:'idle',error:null},clear:true});
+      await load(car ? '/car?stop-connection' : '/pair?stop-connection');
+      if (car) await b.wait(() => value("document.querySelector('#c-title').textContent==='新 iPhone'"), 'post-bond target before stopping');
+      await click('停止连接'); await confirmation(b);
+      await b.wait(async () => (await commands('disconnect')).length===1, 'stop connection command');
+      await b.wait(() => value(car ? "document.body.dataset.scene==='stopped'" : "document.querySelector('h1').textContent==='已停止连接'"), 'stop is acknowledged on the page');
+      const reads=(await fixture({})).stateReads;
+      await b.wait(async () => (await fixture({})).stateReads>reads, 'poll after stopping');
+      assert.equal((await commands('connect')).length,0,'polling after stop must not invite the phone again');
+      assert.equal((await commands('forgetPhone')).length,0,'stopping keeps the saved bond');
+    }
+    checks.push('connecting and automatic-retry error pages expose stop; ACK stops invitations and preserves pairing');
+    await fixture({newPhone:null,device:null});
+    await fixture({mode:'connecting',stopped:false,auth:true,generation:7,phase:'Confirm',request:1,code:'000042',open:true,pairingError:null,link:{},clear:true});
     await b.viewport(car ? 800 : 390, car ? 480 : 844);
     await load(car ? '/car' : '/pair'); await code('000042');
     assert.equal(await value(`getComputedStyle(document.getElementById('${prefix}passkey')).color`),'rgb(255, 255, 255)');
@@ -71,16 +114,47 @@ export async function runPairingContract(kind) {
       checks.push('viewer startup preserves Waiting, Confirm and Pairing');
       // The F50 invites a just-paired phone itself; the car names it and never targets an older phone.
       const NEW='/org/bluez/hci0/dev_00_11_22_33_44_99';
-      await fixture({phase:'Paired',request:null,code:null,open:false,device:NEW,newPhone:NEW,link:{bluetooth:'active',wifi:'idle'},clear:true});
-      await load('/car?paired'); await b.wait(() => value("document.querySelector('#c-title').textContent==='新 iPhone'"), 'car names the new phone being invited');
-      await new Promise(r=>setTimeout(r,2200));
-      assert.ok((await commands('connect')).every(c => !c.id || c.id===NEW), 'an older phone is never called explicitly');
-      assert.equal(await value("[...document.querySelectorAll('#c-body button')].some(e=>e.textContent==='连接 CarPlay')"), false);
-      await fixture({phase:'Cancelled',link:{bluetooth:'fail',wifi:'idle',error:{step:'bluetooth',title:'配对成功，但自动连接未完成',hint:'点“重新连接”。',ts_ms:Date.now()}},clear:true});
+      await fixture({mode:'connecting',phase:'Confirm',generation:12,request:7,code:'001122',open:true,device:NEW,link:{bluetooth:'active',wifi:'idle',carplay:'idle',error:null},clear:true});
+      await load('/car?first-pair-history'); await code('001122');
+      await b.wait(async () => (await fixture({})).wsAttempts>0, 'viewer before first pairing');
+      await action('accept');
+      await b.wait(() => value("document.body.dataset.scene==='finishing'"), 'confirmed pairing is still being saved');
+      // Advance only the page clock. Keep the same document and real poll/confirmation history.
+      await value("window.pairingClock=Date.now;window.pairingDocument=document;Date.now=()=>window.pairingClock()+25_000");
+      try {
+        const reads=(await fixture({})).stateReads;
+        await b.wait(async () => (await fixture({})).stateReads>reads, 'pairing poll after twenty seconds');
+        assert.equal(await value("document.body.dataset.scene"),'finishing');
+        await fixture({phase:'Paired',request:null,code:null,open:false,newPhone:NEW,link:{bluetooth:'active',bluetooth_detail:'蓝牙绑定已保存，正在等待手机服务发现完成',wifi:'idle',carplay:'idle',error:null}});
+        await b.wait(() => value("document.body.dataset.scene!=='finishing'"), 'bond saved after long confirmation');
+        assert.equal(await value("document.body.dataset.scene"),'connecting','a saved bond still discovering services must not be reported as a failed connection');
+        assert.equal(await value("document.querySelector('#c-title').textContent"),'新 iPhone');
+        assert.equal(await value("document.querySelector('#c-eyebrow').textContent"),'正在连接');
+        assert.equal(await value("/连接尚未完成|重新查找|重新连接/.test(document.querySelector('#c-body').textContent)"),false);
+        assert.equal((await commands('connect')).length,0,'the page must not interrupt the first automatic invitation');
+        shots.push(await b.shot('car-long-pairing-service-discovery'));
+        await fixture({mode:'handoff',link:{}});
+        await b.wait(() => value("document.querySelector('#c-eyebrow').textContent==='已连接'"), 'first CarPlay control session is established');
+        assert.equal(await value("window.pairingDocument===document&&location.search==='?first-pair-history'"),true,'the whole pairing handoff stays in one document');
+        assert.equal((await commands('connect')).length,0);
+        shots.push(await b.shot('car-long-pairing-connected'));
+      } finally {
+        await value("Date.now=window.pairingClock;delete window.pairingClock;delete window.pairingDocument");
+      }
+      checks.push('same-page long confirmation and service discovery continue automatically to CarPlay without a false retry prompt');
+      await fixture({mode:'connecting',phase:'Cancelled',link:{bluetooth:'fail',wifi:'idle',carplay:'idle',error:{step:'bluetooth',title:'配对成功，但自动连接未完成',hint:'点“重新连接”。',ts_ms:Date.now()}},clear:true});
       await b.wait(() => value("[...document.querySelectorAll('#c-body button')].some(e=>e.textContent==='重新连接')&&document.querySelector('#c-title').textContent==='新 iPhone'"), 'failed invitation keeps the new phone');
       await click('重新连接'); await b.wait(async () => (await commands('connect')).some(c => c.id===NEW), 'retry targets the new phone');
+      await value("window.pairingClock=Date.now;Date.now=()=>window.pairingClock()+25_000");
+      try {
+        await fixture({phase:'Paired',link:{bluetooth:'active',wifi:'idle',carplay:'idle',error:null,updated_ms:Date.now()-61_000}});
+        await b.wait(() => value("document.body.dataset.scene==='notfound'"), 'stale service discovery is still bounded');
+        assert.equal(await value("[...document.querySelectorAll('#c-body button')].some(e=>e.textContent==='重新查找')"),true);
+      } finally {
+        await value("Date.now=window.pairingClock;delete window.pairingClock");
+      }
       await fixture({newPhone:null,device:null,link:{}});
-      checks.push('after bonding the car names and retries only the new phone');
+      checks.push('real invitation failure retries the new phone; stale active progress still offers retry');
       await fixture({phase:'Confirm',generation:12,request:7,code:'000042',open:true});
       await b.viewport(390,844); await load('/car?portrait'); await code('000042');
       assert.equal(await value("document.querySelector('#car-pairing-dialog').open"),true);

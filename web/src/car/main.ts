@@ -419,6 +419,7 @@ const connectActions: ConnectActions = {
   openChoose() { const s = app.state; app.choose = {manual: true, picked: phonesOf(s).find(p => p.current || p.preferred)?.id ?? null, deadline: 0}; render(); },
   // Retry the phone that was being called (e.g. a just-paired one), not whichever is preferred.
   async retry() { await manualCommand('connect',targetPhone(app.state)?.id,()=>{retry=0;app.channelError=null;if(!socket)connectSocket(false);app.connectingSince=Date.now();lastCall=Date.now();void poll();render();}); },
+  stop: disconnect,
   takeoverNow,
   keep() {
     if (app.takeover) app.takeover = {deadline: null};
@@ -588,13 +589,14 @@ $('sheet-all').addEventListener('click', e => { e.preventDefault(); location.has
 $('sheet-manage').addEventListener('click', e => { e.preventDefault(); location.hash = 'settings/phones'; });
 const stopBtn = $('sheet-stop');
 function resetStop(): void { stopBtn.classList.remove('armed'); stopBtn.textContent = '断开 CarPlay'; }
-stopBtn.addEventListener('click', async () => {
+async function disconnect(): Promise<void> {
   await manualCommand('disconnect',undefined,()=>{
     stateReadEpoch++;
     if(app.state)app.state.stopped=true;
     app.stopped=true;app.sheet=false;invalidate('CarPlay 已断开');closeSocket();app.everRendered=false;exitFull();setView('connect');
   });
-});
+}
+stopBtn.addEventListener('click', disconnect);
 async function reconnect(): Promise<void> {
   if(!socket||!app.channel){await takeoverNow();return;}
   await manualCommand('reconnect',undefined,()=>{

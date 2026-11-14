@@ -55,23 +55,21 @@ impl Phase {
 }
 
 pub struct PairingWindow {
-    opened: Instant,
-    deadline: Instant,
+    deadline: Option<Instant>,
     phase: Phase,
     sequence: u64,
 }
 
 impl PairingWindow {
-    pub fn new(now: Instant) -> Self {
+    pub fn new(_now: Instant) -> Self {
         Self {
-            opened: now,
-            deadline: now + Duration::from_secs(180),
+            deadline: None,
             phase: Phase::Waiting,
             sequence: 0,
         }
     }
     pub fn phase(&mut self, now: Instant) -> Phase {
-        if now >= self.deadline
+        if self.deadline.is_some_and(|deadline| now >= deadline)
             && matches!(
                 self.phase,
                 Phase::Waiting | Phase::Confirm { .. } | Phase::Pairing
@@ -80,6 +78,10 @@ impl PairingWindow {
             self.phase = Phase::Expired;
         }
         self.phase
+    }
+    /// Only an individual protocol exchange expires; waiting for an iPhone does not.
+    pub fn begin_request(&mut self, now: Instant) {
+        self.deadline = Some(now + Duration::from_secs(120));
     }
     pub fn request_confirmation(
         &mut self,
@@ -92,9 +94,7 @@ impl PairingWindow {
         if passkey > 999_999 {
             return Err("invalid Bluetooth passkey");
         }
-        self.deadline = self
-            .deadline
-            .max((now + Duration::from_secs(120)).min(self.opened + Duration::from_secs(600)));
+        self.begin_request(now);
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -116,6 +116,7 @@ impl PairingWindow {
             return Err("pairing request changed or expired");
         }
         self.phase = if accept {
+            self.begin_request(now);
             Phase::Pairing
         } else {
             Phase::Cancelled
@@ -133,10 +134,6 @@ impl PairingWindow {
     pub fn is_open(&mut self, now: Instant) -> bool {
         matches!(self.phase(now), Phase::Waiting | Phase::Confirm { .. } | Phase::Pairing)
     }
-    /// Time left before the window closes.
-    pub fn remaining(&self, now: Instant) -> Duration {
-        self.deadline.saturating_duration_since(now)
-    }
     pub fn cancel(&mut self) {
         self.phase = Phase::Cancelled;
     }
@@ -152,6 +149,25 @@ mod tests {
         for value in ["wpa2", "owe", "", "unknown"] {
             assert_eq!(handoff_security(value), None);
         }
+    }
+    #[test]
+    fn waiting_remains_open_until_the_user_closes_it() {
+        let now = Instant::now();
+        let mut w = PairingWindow::new(now);
+        let later = now + Duration::from_secs(3600);
+        assert_eq!(w.phase(later), Phase::Waiting);
+        assert!(w.is_open(later));
+        w.cancel();
+        assert!(!w.is_open(later));
+    }
+    #[test]
+    fn each_protocol_request_still_has_its_own_deadline() {
+        let now = Instant::now();
+        let mut w = PairingWindow::new(now);
+        w.begin_request(now);
+        assert_eq!(w.phase(now + Duration::from_secs(119)), Phase::Waiting);
+        assert_eq!(w.phase(now + Duration::from_secs(120)), Phase::Expired);
+        assert!(w.request_confirmation(now + Duration::from_secs(121), 42).is_err());
     }
     #[test]
     fn late_attempt_gets_time_to_confirm() {
@@ -201,7 +217,7 @@ mod tests {
         w.bluez_paired(now).unwrap();
         assert!(!w.is_open(now));
         assert_eq!(w.phase(now).name(), "Paired");
-        assert!(!PairingWindow::new(now).is_open(now + Duration::from_secs(181)));
+        assert!(PairingWindow::new(now).is_open(now + Duration::from_secs(3600)));
     }
     #[test]
     fn no_automatic_pairing_or_duplicate_request() {

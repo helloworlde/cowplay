@@ -5,6 +5,8 @@ use std::sync::atomic::Ordering;
 use std::{sync::Arc, time::Duration};
 /// A newer phone selection (switch, disconnect, new pairing) replaced this operation.
 const SUPERSEDED: &str = "此操作已被新的手机选择替代";
+/// One connection attempt. Automatic recovery applies this to the entire operation.
+pub(crate) const CONNECT_ATTEMPT: Duration = Duration::from_secs(35);
 fn current(hub: &Hub, epoch: u64) -> crate::RuntimeResult<()> {
     if hub.phones.is_current(epoch) {
         Ok(())
@@ -65,17 +67,33 @@ pub async fn pair_device(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&str, gene
     current(hub,epoch)?;
     let stopped=manager.prepare_pair(device,generation).await?;
     current(hub,epoch)?;
+    start_pairing(manager,hub,device,generation,stopped,epoch);
+    Ok(())
+}
+pub(crate) fn start_pairing(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&str, generation:u64, stopped:tokio::sync::watch::Receiver<bool>, epoch:u64) {
     let manager=manager.clone();
     let hub=hub.clone();
     let device=device.to_owned();
     tokio::spawn(async move {
-        match manager.pair(&device,generation,stopped).await {
+        if !hub.phones.is_current(epoch) { return; }
+        let result=manager.pair(&device,generation,stopped).await;
+        finish_pairing_result(&manager,&hub,&device,generation,epoch,result).await;
+    });
+}
+pub(crate) async fn finish_pairing_result(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&str, generation:u64, epoch:u64, result:crate::RuntimeResult<PairOutcome>) {
+        if !hub.phones.is_current(epoch) { return; }
+        let Some(fresh)=manager.pairing_outcome(device,epoch,generation) else { return; };
+        match result {
             // Keep the original epoch: a late Pair reply cannot override a newer selection.
             Ok(PairOutcome::WaitingForPhone) => return,
-            Ok(PairOutcome::Paired) if hub.phones.is_current(epoch) => connect_paired(&manager,&hub,&device,epoch).await,
+            Ok(PairOutcome::Paired) if fresh => connect_paired(&manager,&hub,&device,epoch).await,
             Ok(PairOutcome::Paired) => {}
+            Err(_) if fresh => {
+                diag().event("warn","bt","蓝牙绑定已保存；原配对请求未完成，继续已有配对的 CarPlay 连接恢复");
+                connect_paired(&manager,&hub,&device,epoch).await;
+            }
             Err(error) if hub.phones.is_current(epoch) && manager.status().pairing_error.is_some() => {
-                let hint=if manager.fresh_pairing().as_deref()==Some(device.as_str()) {
+                let hint=if manager.fresh_pairing().as_deref()==Some(device) {
                     "配对记录已保留；点“重新连接”，或在 iPhone 列表里选择这台手机。"
                 }else{"保持 iPhone 的设置 › 蓝牙页面打开，重新扫描后重试。"};
                 diag().link_fail("bluetooth",error.to_string(),hint);
@@ -83,9 +101,7 @@ pub async fn pair_device(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&str, gene
             _=>{}
         }
         // Pair may record the bond and still fail (e.g. a late agent Cancel); never leave the guard set.
-        manager.finish_new_pairing(&device,epoch);
-    });
-    Ok(())
+        manager.finish_pairing_attempt(device,epoch,generation);
 }
 /// An iPhone that paired from its own Bluetooth settings is invited exactly like an outgoing Pair.
 pub async fn connect_new_pairing(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&str, epoch:u64) {
@@ -93,7 +109,7 @@ pub async fn connect_new_pairing(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&s
     connect_paired(manager,hub,device,epoch).await;
 }
 async fn connect_paired(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&str, epoch:u64) {
-    // pair_new already released the old phone; preserve the new bond's live ACL.
+    // Outgoing Pair already released its old SDP; an incoming bond can keep its ACL.
     let result = async {
         current(hub, epoch)?;
         manager.validate_phone(device).await?;
@@ -110,7 +126,7 @@ async fn connect_paired(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&str, epoch
     }.await;
     if let Err(error)=result {
         if hub.phones.is_current(epoch) && hub.phones.automatic_retry_allowed() && !error.to_string().contains(SUPERSEDED) && manager.selected_phone().as_deref()==Some(device) {
-            diag().link_fail("bluetooth",format!("配对成功，但自动连接未完成：{error}"),"点“重新连接”，或在 iPhone 列表里选择这台手机。");
+            diag().link_fail("bluetooth",format!("配对成功，本次连接未完成：{error}"),"配对已保留，将自动重试；也可手动停止或重新连接。");
         }
     }
     manager.finish_new_pairing(device,epoch);
@@ -121,7 +137,7 @@ pub async fn cancel_pairing(manager:&Manager,hub:&Hub,generation:u64)->crate::Ru
     current(hub,observed_epoch)?;
     let status=manager.status();
     // A stale page may cancel only the window it displayed, never a newer window or session.
-    let unfinished=matches!(status.phase,"Waiting"|"Confirm"|"Pairing")||manager.fresh_pairing().is_some()||status.pairing_error.is_some();
+    let unfinished=status.open||matches!(status.phase,"Waiting"|"Confirm"|"Pairing")||manager.fresh_pairing().is_some()||status.pairing_error.is_some();
     if status.generation!=generation||hub.has_phone_session()||!unfinished {
         return Err("配对状态已变化，当前连接未改动；请刷新后重试".into());
     }

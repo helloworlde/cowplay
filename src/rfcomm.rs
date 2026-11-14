@@ -9,6 +9,27 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::io::unix::AsyncFd;
+/// BlueZ keeps a descriptor for the socket passed through Profile1.NewConnection.
+/// Closing our duplicate alone leaves that transport connected in the daemon.
+pub struct Socket(OwnedFd);
+impl Socket {
+    pub fn new(fd: OwnedFd) -> crate::RuntimeResult<Self> {
+        validate(&fd)?;
+        Ok(Self(fd))
+    }
+    #[cfg(test)]
+    pub(crate) fn test_unix(fd: std::os::unix::net::UnixStream) -> Self { Self(fd.into()) }
+}
+impl AsRawFd for Socket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd { self.0.as_raw_fd() }
+}
+impl Drop for Socket {
+    fn drop(&mut self) {
+        // SAFETY: this owns a live, validated RFCOMM socket. Shutdown affects the
+        // shared transport before OwnedFd closes our copy, including cancellation.
+        let _ = unsafe { libc::shutdown(self.as_raw_fd(), libc::SHUT_RDWR) };
+    }
+}
 pub fn validate(fd: &OwnedFd) -> crate::RuntimeResult<()> {
     #[cfg(target_os = "linux")]
     {
@@ -51,7 +72,7 @@ pub fn validate(fd: &OwnedFd) -> crate::RuntimeResult<()> {
     #[allow(unreachable_code)]
     Ok(())
 }
-async fn read(fd: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> std::io::Result<usize> {
+async fn read(fd: &AsyncFd<Socket>, buffer: &mut [u8]) -> std::io::Result<usize> {
     loop {
         let mut ready = fd.readable().await?;
         match ready.try_io(|inner| {
@@ -74,7 +95,7 @@ async fn read(fd: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> std::io::Result<usize
         }
     }
 }
-async fn write(fd: &AsyncFd<OwnedFd>, bytes: &[u8]) -> std::io::Result<()> {
+async fn write(fd: &AsyncFd<Socket>, bytes: &[u8]) -> std::io::Result<()> {
     let mut offset = 0;
     while offset < bytes.len() {
         let mut ready = fd.writable().await?;
@@ -167,7 +188,7 @@ async fn session(
     result
 }
 async fn drive(
-    fd: std::os::fd::OwnedFd,
+    fd: Socket,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     endpoint: &Arc<Endpoint>,
     identity: &dyn Identity,
@@ -275,6 +296,63 @@ mod tests {
         fn certificate(&self) -> &[u8] { b"SYNTHETIC" }
         fn sign_digest(&self, _: &[u8; 32]) -> f50_core::Result<[u8; 64]> { Ok([0; 64]) }
     }
+    fn endpoint() -> Arc<Endpoint> {
+        Arc::new(Endpoint {
+            name: "synthetic".into(), model: "synthetic".into(), manufacturer: "test".into(),
+            serial: "synthetic".into(), bluetooth_mac: [2; 6], ssid: "synthetic".into(),
+            device_id: "02:10:20:30:40:50".into(),
+            password: zeroize::Zeroizing::new("not-a-real-password".into()), channel: 36, security: 2,
+            addresses: vec!["192.0.2.1".parse().unwrap()], airplay_port: 7000,
+            pairing_public_key: [3; 32], source_version: "366.0".into(),
+        })
+    }
+    async fn shared_socket_closes(cancel: bool) {
+        let (receiver, phone) = std::os::unix::net::UnixStream::pair().unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        phone.set_nonblocking(true).unwrap();
+        // BlueZ retains conn->io after passing the same socket through NewConnection.
+        let bluez_copy = receiver.try_clone().unwrap();
+        let (hub, _) = f50_server::Hub::new("synthetic".into(), "https://test.invalid".into());
+        let device = "/org/bluez/hci0/dev_02_00_00_00_00_01";
+        hub.phones.initialize(Some(device)).unwrap();
+        let selection = hub.phones.epoch();
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            drive(Socket(receiver.into()), &mut stopped, &endpoint(), &Synthetic, &hub, selection, device).await
+        });
+        let mut peer = tokio::net::UnixStream::from_std(phone).unwrap();
+        let mut bytes = [0; 256];
+        assert!(tokio::time::timeout(Duration::from_secs(1), peer.read(&mut bytes)).await.unwrap().unwrap() > 0);
+        if cancel {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        } else {
+            stop.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut Vec::new())).await;
+        assert!(closed.is_ok(), "stopping RFCOMM must close the transport even while BlueZ retains its descriptor");
+        closed.unwrap().unwrap();
+        drop(bluez_copy);
+    }
+    #[tokio::test]
+    async fn stopping_rfcomm_closes_the_socket_retained_by_bluez() { shared_socket_closes(false).await; }
+    #[tokio::test]
+    async fn cancelling_rfcomm_closes_the_socket_retained_by_bluez() { shared_socket_closes(true).await; }
+    #[tokio::test]
+    async fn discarded_channel_closes_the_socket_before_session_start() {
+        let (receiver, phone) = std::os::unix::net::UnixStream::pair().unwrap();
+        phone.set_nonblocking(true).unwrap();
+        let bluez_copy = receiver.try_clone().unwrap();
+        let (_, stop) = tokio::sync::watch::channel(false);
+        drop(Channel {
+            fd: Socket(receiver.into()), epoch: 1, selection: 1,
+            device: "/org/bluez/hci0/dev_02_00_00_00_00_01".into(), stop,
+        });
+        let mut phone = tokio::net::UnixStream::from_std(phone).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), phone.read(&mut [0; 1])).await.unwrap().unwrap(), 0);
+        drop(bluez_copy);
+    }
     struct Peer {
         socket: tokio::net::UnixStream,
         link: Link,
@@ -315,13 +393,7 @@ mod tests {
         receiver.set_nonblocking(true).unwrap();
         phone.set_nonblocking(true).unwrap();
         let mut backpressure = receiver.try_clone().unwrap();
-        let endpoint = Arc::new(Endpoint {
-            name: "synthetic".into(), model: "synthetic".into(), manufacturer: "test".into(),
-            serial: "synthetic".into(), bluetooth_mac: [2; 6], ssid: "synthetic".into(),
-            password: zeroize::Zeroizing::new("not-a-real-password".into()), channel: 36, security: 2,
-            addresses: vec!["192.0.2.1".parse().unwrap()], airplay_port: 7000,
-            pairing_public_key: [3; 32], source_version: "366.0".into(),
-        });
+        let endpoint = endpoint();
         let (hub, _) = f50_server::Hub::new("synthetic".into(), "https://test.invalid".into());
         let device = "/org/bluez/hci0/dev_02_00_00_00_00_01";
         hub.phones.initialize(Some(device)).unwrap();
@@ -330,7 +402,7 @@ mod tests {
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         let task = tokio::spawn({
             let hub = hub.clone();
-            async move { drive(receiver.into(), &mut stopped, &endpoint, &Synthetic, &hub, selection, device).await }
+            async move { drive(Socket(receiver.into()), &mut stopped, &endpoint, &Synthetic, &hub, selection, device).await }
         });
         let mut peer = Peer { socket: tokio::net::UnixStream::from_std(phone).unwrap(), link: Link::default(), csm: CsmDecoder::default() };
         peer.link.start(0).unwrap();

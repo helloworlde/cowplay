@@ -9,7 +9,6 @@ use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
 
 pub(crate) const IDLE: Duration = Duration::from_secs(60);
-const ATTEMPT: Duration = Duration::from_secs(35);
 
 #[derive(Default)]
 struct State {
@@ -67,6 +66,30 @@ impl Drop for Manual {
     }
 }
 impl Standby {
+    fn adopt_completed_pairing(&self, a: &Admin) {
+        let mut s = self.state.lock().unwrap();
+        // A failed manual lookup can leave the same selection intact. Keep its
+        // pending handoff until that temporary barrier ends instead of losing it.
+        if self.manual.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let Some((target, epoch)) = a.manager.take_completed_pairing() else {
+            return;
+        };
+        if a.user_stopped()
+            || !a.hub.phones.is_current(epoch)
+            || a.manager.selected_phone().as_deref() != Some(target.as_str())
+        {
+            return;
+        }
+        self.owned.store(epoch, Ordering::Release);
+        s.armed = true;
+        s.requested = Some((epoch, target));
+        s.selection = epoch;
+        s.viewer = a.hub.viewer_generation();
+        s.failures = 0;
+        s.next = Some(Instant::now() + Duration::from_secs(15));
+    }
     pub(crate) fn reinvite_current(&self, a: &Admin, epoch: u64) {
         let _s = self.state.lock().unwrap();
         if self.allowed(a, a.hub.viewer_generation()) && a.hub.phones.is_current(epoch) {
@@ -142,6 +165,7 @@ impl Admin {
 
     pub(crate) async fn standby_step(&self, now: Instant) {
         let auto = &self.automatic;
+        auto.adopt_completed_pairing(self);
         let selection = self.hub.phones.snapshot();
         let viewing = self.hub.viewer_active();
         let viewer = self.hub.viewer_generation();
@@ -265,7 +289,7 @@ impl Admin {
             biased;
             _ = changes.changed() => None,
             _ = viewers.changed() => None,
-            r = tokio::time::timeout(ATTEMPT, connect) => Some(r),
+            r = tokio::time::timeout(crate::phone_flow::CONNECT_ATTEMPT, connect) => Some(r),
         };
         // An explicit selection owns its cleanup. Otherwise cancel the remote pending request,
         // not just the local future (BlueZ can still deliver a late RFCOMM descriptor).
@@ -297,7 +321,10 @@ impl Admin {
         });
         s.next = Some(now.max(Instant::now()) + delay);
         if let Some(r) = result {
-            if !matches!(r, Ok(Ok(()))) && self.hub.phones.automatic_retry_allowed() {
+            // A delivered channel outranks a lost ConnectProfile reply, including when the
+            // outer operation deadline fires first. Keep its progress and handoff guard.
+            if !matches!(r, Ok(Ok(()))) && self.hub.phones.automatic_retry_allowed()
+                && !self.hub.has_phone_session() && !self.manager.status().rfcomm {
                 diag().link_step(
                     "bluetooth",
                     "idle",

@@ -49,7 +49,11 @@ async fn wait(mut condition: impl FnMut() -> bool) {
 }
 impl Fixture {
     async fn new() -> Self {
-        let (manager, bus, a, b, old, dir) = phones_fixture().await;
+        Self::with_profile_timeout(Duration::from_millis(80)).await
+    }
+    async fn with_profile_timeout(timeout: Duration) -> Self {
+        let (mut manager, bus, a, b, old, dir) = phones_fixture().await;
+        crate::bluetooth::recovery_tests::set_profile_timeout(&mut manager, timeout);
         let (hub, commands) = Hub::with_phones(
             "123456".into(),
             "https://test.invalid".into(),
@@ -422,6 +426,105 @@ async fn corrupt_unverified_control_packet_cannot_disable_automatic_recovery() {
     phone.write_all(&invalid).await.unwrap();
     wait(||!f.admin.hub.has_phone_session()).await;
     assert!(f.admin.hub.phones.automatic_retry_allowed(),"failed decryption is not evidence that the selected phone lost its pairing");
+}
+
+#[tokio::test]
+async fn first_pair_failure_reaches_existing_recovery_without_another_page_command() {
+    let f = Fixture::new().await;
+    let _screen = f.screen().await;
+    let epoch = f.admin.hub.pause_phone().unwrap();
+    f.admin.manager.quiesce(epoch).await.unwrap();
+    let candidate = f.admin.hub.phones.prepare(B).unwrap();
+    f.admin.hub.phones.select(candidate, epoch, || f.admin.manager.select_phone(B, epoch)).unwrap();
+    f.admin.manager.set_fresh_for_test(B);
+    assert!(f.admin.manager.connect().await.is_err());
+    assert_eq!(f.b.calls.load(Ordering::SeqCst), 1);
+    f.admin.manager.finish_new_pairing(B, epoch);
+    // A temporary manual operation may fail validation without changing this selection.
+    let manual = f.admin.automatic.manual();
+    f.admin.standby_step(Instant::now()).await;
+    drop(manual);
+    f.admin.standby_step(Instant::now()).await;
+    f.admin.standby_step(Instant::now() + Duration::from_secs(16)).await;
+    assert_eq!(f.b.calls.load(Ordering::SeqCst), 2,
+        "the saved new phone must retry without a second connect command, even after manual busy");
+    assert_eq!(f.a.calls.load(Ordering::SeqCst), 0);
+    f.cmd("disconnect", None).await;
+    f.admin.standby_step(Instant::now() + IDLE * 5).await;
+    assert_eq!(f.b.calls.load(Ordering::SeqCst), 2, "manual stop must end recovery");
+    assert!(f.admin.manager.status().paired);
+}
+
+#[tokio::test]
+async fn old_pair_completion_cannot_replace_a_later_manual_phone_choice() {
+    let f = Fixture::new().await;
+    let _screen = f.screen().await;
+    let epoch = f.admin.hub.phones.epoch();
+    f.admin.manager.set_fresh_for_test(A);
+    f.admin.manager.finish_new_pairing(A, epoch);
+    f.cmd("switchPhone", Some(B)).await;
+    wait(|| {
+        f.b.calls.load(Ordering::Acquire) == 1
+            && f.admin.automatic.manual.load(Ordering::Acquire) == 0
+    }).await;
+    f.admin.standby_step(Instant::now() + Duration::from_secs(16)).await;
+    assert_eq!(f.admin.manager.selected_phone().as_deref(), Some(B));
+    assert_eq!(f.a.calls.load(Ordering::Acquire), 0,
+        "an unconsumed pairing completion cannot resurrect the old phone");
+    assert_eq!(f.b.calls.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test]
+async fn outer_attempt_timeout_preserves_a_channel_with_a_lost_profile_reply() {
+    async fn running(mut condition: impl FnMut() -> bool) {
+        let until=std::time::Instant::now()+Duration::from_secs(1);
+        while !condition() {
+            assert!(std::time::Instant::now()<until,"the paused-clock D-Bus operation did not reach its next boundary");
+            tokio::task::yield_now().await;
+        }
+    }
+    if std::env::var_os("COWPLAY_STANDBY_PROFILE_REPLY_ISOLATED").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "admin::standby::tests::outer_attempt_timeout_preserves_a_channel_with_a_lost_profile_reply", "--nocapture"])
+            .env("COWPLAY_STANDBY_PROFILE_REPLY_ISOLATED", "1").output().unwrap();
+        assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let f = Fixture::with_profile_timeout(crate::phone_flow::CONNECT_ATTEMPT).await;
+    let _screen = f.screen().await;
+    f.a.fail_connect.store(false, Ordering::Release);
+    f.a.hold_connect_reply.store(true, Ordering::Release);
+    // Cleanup is inside the outer 35s attempt, before ConnectProfile's own 35s deadline.
+    f.a.disconnect_delay_ms.store(100, Ordering::Release);
+    f.admin.automatic.request(&f.admin, A.into(), f.admin.hub.phones.epoch());
+    tokio::time::pause();
+    let started = Instant::now();
+    let attempt = tokio::spawn({let a=f.admin.clone();async move {a.standby_step(started).await}});
+    running(||f.a.disconnects.load(Ordering::Acquire)>0).await;
+    tokio::time::advance(Duration::from_millis(110)).await;
+    running(||f.a.calls.load(Ordering::Acquire)>0).await;
+    let profile_started = Instant::now();
+    assert!(profile_started.duration_since(started)>=Duration::from_millis(100));
+    // The validated channel arrives just before the outer limit; MFi may still be running.
+    tokio::time::advance((started+crate::phone_flow::CONNECT_ATTEMPT-Duration::from_millis(50)).saturating_duration_since(Instant::now())).await;
+    let channel=crate::bluetooth::recovery_tests::retain_channel(&f.admin.manager);
+    diag().link_begin();
+    diag().link_step("bluetooth","active","MFi 配件认证中");
+    let epoch=f.admin.hub.phones.epoch();
+    let disconnects=f.a.disconnects.load(Ordering::Acquire);
+    tokio::time::advance(Duration::from_millis(60)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(1),attempt).await.unwrap().unwrap();
+    assert!(Instant::now()<profile_started+crate::phone_flow::CONNECT_ATTEMPT,
+        "the outer deadline must fire while the inner RPC deadline is still pending");
+    assert!(f.admin.manager.status().rfcomm);
+    assert_eq!(diag().link().bluetooth,"active","an RPC deadline must not replace a real channel's handshake progress");
+    assert!(crate::console::handoff_now(&f.admin));
+    f.admin.standby_step(Instant::now()+Duration::from_secs(16)).await;
+    assert_eq!(f.admin.hub.phones.epoch(),epoch,"backoff must not restart the live handoff");
+    assert_eq!(f.a.calls.load(Ordering::Acquire),1);
+    assert_eq!(f.a.disconnects.load(Ordering::Acquire),disconnects);
+    f.admin.manager.complete(channel);
 }
 
 #[tokio::test]

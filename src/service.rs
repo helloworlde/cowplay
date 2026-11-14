@@ -305,6 +305,9 @@ async fn serve_once(
                 let epoch=hub.phones.epoch();
                 let polled=tokio::select!{_=signals.changed()=>break Ok(()),r=manager.poll()=>r};
                 if let Err(e)=polled{break Err(runtime_failure(e))}
+                if let Some(retry)=manager.take_pairing_retry() {
+                    crate::phone_flow::start_pairing(&manager,&hub,&retry.device,retry.generation,retry.stopped,epoch);
+                }
                 if let Some(device)=manager.take_new_pairing() {
                     let (m,h)=(manager.clone(),hub.clone());
                     tokio::spawn(async move{crate::phone_flow::connect_new_pairing(&m,&h,&device,epoch).await});
