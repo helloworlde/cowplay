@@ -161,15 +161,7 @@ impl Admin {
             (s.cpu, s.proc_cpu)
         };
         self.phone_probe().await;
-        let link = diag().link();
-        if link.wifi == "active" && diag::now_ms().saturating_sub(link.updated_ms) > 30_000 {
-            diag().link_step("wifi", "idle", "尚未收到 CarPlay 控制连接；手机关联状态尚未确认");
-            diag().link_fail(
-                "carplay",
-                "30 秒内未收到 iPhone 的 CarPlay 控制连接",
-                "未建立的是 CarPlay 控制连接，不能据此判定 Wi‑Fi 未关联。请在 iPhone 确认 CarPlay 提示，再点“重新连接”。",
-            );
-        }
+        self.check_handoff_timeout(diag::now_ms());
         let phone = self.sys.lock().unwrap().phone.clone();
         diag().set_system(json!({
             "cpu_percent": cpu,
@@ -199,6 +191,18 @@ impl Admin {
         if let Err(error) = self.apply_display(false) { f50_server::diag_echo!(Debug, "carplay", "display_not_applied={error}"); }
         self.observe_auto_fps();
         crate::console::sample_wifi(self).await;
+    }
+    pub(crate) fn check_handoff_timeout(&self, now_ms: u64) {
+        let link = diag().link();
+        if !self.hub.has_phone_session() && link.wifi == "active"
+            && now_ms.saturating_sub(link.updated_ms) >= crate::console::HANDOFF_TIMEOUT_MS {
+            diag().link_step("wifi", "idle", "尚未收到 CarPlay 控制连接；手机关联状态尚未确认");
+            diag().link_fail(
+                "carplay",
+                "120 秒内未收到 iPhone 的 CarPlay 控制连接",
+                "未建立的是 CarPlay 控制连接，不能据此判定 Wi‑Fi 未关联。请在 iPhone 确认 CarPlay 提示，再点“重新连接”。",
+            );
+        }
     }
     /// Phone hostname from DHCP leases and RSSI from `iw`, refreshed every five seconds.
     async fn phone_probe(&self) {

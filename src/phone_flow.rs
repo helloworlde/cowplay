@@ -46,6 +46,7 @@ pub async fn pair_new(manager: &Arc<Manager>, hub: &Hub) -> crate::RuntimeResult
     stop_locked(manager, hub, epoch).await?;
     manager.open().await?;
     current(hub, epoch)?;
+    diag().link_begin();
     diag().link_step(
         "bluetooth",
         "active",
@@ -103,6 +104,7 @@ async fn connect_paired(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&str, epoch
         current(hub, epoch)?;
         let candidate = hub.phones.prepare(device)?;
         hub.phones.select(candidate, epoch, || manager.select_phone(device, epoch))?;
+        diag().link_begin();
         diag().link_step("bluetooth", "active", "配对已保存，正在连接这部 iPhone 的 CarPlay…");
         invite_with_retry(manager, hub, epoch).await
     }.await;
@@ -180,6 +182,7 @@ pub async fn connect(
         let candidate = hub.phones.prepare(&device)?;
         hub.phones
             .select(candidate, epoch, || manager.select_phone(&device, epoch))?;
+        diag().link_begin();
         diag().link_step("bluetooth", "active", "正在连接所选 iPhone…");
         let result = invite_with_retry(manager, hub, epoch).await;
         current(hub, epoch)?;
@@ -194,11 +197,14 @@ pub async fn connect(
         } else {
             format!("连接所选手机未完成：{text}")
         };
-        diag().link_fail(
-            "bluetooth",
-            title,
-            if text.contains("br-connection-key-missing") {"先在 iPhone 的设置 › 通用 › CarPlay 中忽略此车，再在两端忘记蓝牙设备并重新配对；自动重试已停止。"} else {"确认手机在附近后重试；也可以选择另一部已保存手机或配对新 iPhone。"},
-        );
+        let hint = if text.contains("br-connection-key-missing") {"先在 iPhone 的设置 › 通用 › CarPlay 中忽略此车，再在两端忘记蓝牙设备并重新配对；自动重试已停止。"} else {"确认手机在附近后重试；也可以选择另一部已保存手机或配对新 iPhone。"};
+        if epoch == entry.epoch {
+            // Validation failed before this command owned a new selection. Its error
+            // must not turn another phone's in-progress handoff into a failed attempt.
+            diag().link_command_rejected(title, hint);
+        } else {
+            diag().link_fail("bluetooth", title, hint);
+        }
     }
     result
 }

@@ -691,7 +691,12 @@ impl Diag {
     pub fn link(&self) -> Link {
         self.link.lock().unwrap().clone()
     }
-    /// Update one step. A new Bluetooth attempt clears earlier failures and later steps.
+    /// A new explicit user operation clears the previous failure. Automatic retries
+    /// keep it until the control connection makes real progress.
+    pub fn link_begin(&self) {
+        *self.link.lock().unwrap() = Link { updated_ms: now_ms(), ..Link::default() };
+    }
+    /// Update the current attempt while retaining the most recent failure for display.
     pub fn link_step(&self, step: &'static str, state: &'static str, detail: impl Into<String>) {
         let mut l = self.link.lock().unwrap();
         let detail = detail.into();
@@ -700,7 +705,6 @@ impl Diag {
                 if state == "active" || (state == "ok" && l.bluetooth != "ok") {
                     let keep_carplay = l.carplay == "ok";
                     let fresh = Link::default();
-                    l.error = None;
                     l.wifi = fresh.wifi;
                     l.wifi_detail = fresh.wifi_detail;
                     if !keep_carplay {
@@ -738,7 +742,16 @@ impl Diag {
         }
         l.updated_ms = now_ms();
     }
-    /// Mark a step failed with a user-facing reason and next action; also logged as an error event.
+    /// A rejected command has not taken ownership of the current connection. Expose
+    /// its error without changing that connection's progress or extending its deadline.
+    pub fn link_command_rejected(&self, title: impl Into<String>, hint: impl Into<String>) {
+        let (title, hint) = (title.into(), hint.into());
+        self.link.lock().unwrap().error = Some(LinkError {
+            step: "bluetooth", title: title.clone(), hint, ts_ms: now_ms(),
+        });
+        self.event("error", "bt", title);
+    }
+    /// Mark a failure of the current connection attempt.
     pub fn link_fail(&self, step: &'static str, title: impl Into<String>, hint: impl Into<String>) {
         let (title, hint) = (title.into(), hint.into());
         {
@@ -1289,6 +1302,25 @@ mod tests {
         }).await.expect("writer must acknowledge its timed native sync without another line");
         assert!(d.shutdown_sink(tokio::time::Instant::now()+Duration::from_secs(2)).await);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn automatic_protocol_progress_keeps_the_last_connection_failure() {
+        let d = Diag::new();
+        d.link_fail("carplay", "synthetic control timeout", "retry");
+        let original = d.link().error.unwrap();
+        for detail in ["automatic retry", "RFCOMM connected", "identifying", "authenticating"] {
+            d.link_step("bluetooth", "active", detail);
+            assert_eq!(d.link().error.as_ref().map(|e| &e.title), Some(&original.title));
+            assert_eq!(d.link().carplay, "idle", "the new attempt has independent progress");
+        }
+        d.link_step("bluetooth", "ok", "MFi complete");
+        d.link_step("wifi", "active", "invitation sent");
+        assert_eq!(d.link().error.as_ref().map(|e| e.ts_ms), Some(original.ts_ms));
+        d.link_step("carplay", "active", "control connected");
+        assert!(d.link().error.is_none(), "an actual control connection resolves the old timeout");
+        d.link_fail("bluetooth", "synthetic old failure", "retry");
+        d.link_begin();
+        assert!(d.link().error.is_none(), "a new explicit selection clears the old phone's failure");
     }
     #[test]
     fn mac_masking_keeps_vendor_and_last_octet() {
