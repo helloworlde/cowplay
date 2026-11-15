@@ -66,7 +66,8 @@ impl Feed {
         let (changed, _) = watch::channel(snapshot.clone());
         let (retry, _) = watch::channel(0);
         let (climate, _) = watch::channel(ClimateSnapshot::default());
-        let (climate_requests, climate_receiver) = mpsc::channel(1);
+        // At most one background refresh and one user write may be queued.
+        let (climate_requests, climate_receiver) = mpsc::channel(2);
         Arc::new(Self {
             state: Mutex::new(State {
                 snapshot,

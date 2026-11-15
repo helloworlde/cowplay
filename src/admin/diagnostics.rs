@@ -187,7 +187,7 @@ impl Admin {
             f50_server::diag_log!(Info, "health", "sample={} cpu={cpu:?} proc_cpu={proc_cpu:?} temp={max_temp:?} rss_kb={:?} frames={} bytes={} dropped={} viewer={} storage={}",
                 diag().started.elapsed().as_secs(), status.get("VmRSS"), metrics["server"]["frames_in"], metrics["server"]["bytes_in"], metrics["server"]["dropped"], metrics["viewer"], diag().storage_status());
         }
-        // Persist viewport reports without terminating an active phone for geometry alone.
+        // Apply the latest debounced viewport report through the existing renegotiation path.
         if let Err(error) = self.apply_display(false) { f50_server::diag_echo!(Debug, "carplay", "display_not_applied={error}"); }
         self.observe_auto_fps();
         crate::console::sample_wifi(self).await;

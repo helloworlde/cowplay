@@ -128,7 +128,8 @@ impl Admin {
         self.hub.set_display_spec(spec);
         if self.hub.end_session() { true } else { self.hub.set_display_spec(previous); false }
     }
-    /// Ordinary viewport changes scale the existing stream; explicit settings may renegotiate.
+    /// Viewport reports are debounced by the browser; a new pixel aspect needs
+    /// a fresh phone declaration so native controls can reflow without stretching.
     pub fn apply_display(&self, restart: bool) -> Result<(), String> {
         let _display = self.display_gate.lock().unwrap();
         if let Some(spec) = self.wanted_display() { self.commit_display_locked(spec, restart)?; }
@@ -147,6 +148,8 @@ impl Admin {
     fn commit_display_locked(&self, mut spec: f50_server::DisplaySpec, restart: bool) -> Result<(), String> {
         let previous = self.hub.display_spec();
         let live = self.hub.has_phone_session();
+        let geometry_changed = previous.is_some_and(|old| old.width != spec.width || old.height != spec.height);
+        let restart = restart || geometry_changed;
         if live && !restart {
             if let Some(current) = self.hub.display_spec() {
                 spec.width = current.width; spec.height = current.height;

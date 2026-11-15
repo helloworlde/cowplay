@@ -611,7 +611,7 @@ pub async fn state(a: &Admin, me: &Client) -> Value {
         "phones_error": phones.as_ref().err(),
         "current_phone": current,
         "stopped": a.user_stopped(),
-        "handoff": handoff(pairing.rfcomm, a.hub.has_phone_session(), &link, diag::now_ms()),
+        "handoff": a.reinviting.load(Ordering::Acquire) || handoff(pairing.rfcomm, a.hub.has_phone_session(), &link, diag::now_ms()),
         "pairing": {"phase": pairing.phase, "generation": pairing.generation, "request": pairing.request, "open": pairing.open, "remaining_s": pairing.remaining_s, "passkey": pairing.passkey, "device": pairing.pairing_device, "name": pairing_name, "paired": pairing.paired, "discovering": pairing.discovering, "adapter_name": adapter.as_ref().map(|a|&a.controller_name), "adapter":adapter, "adapter_error":adapter_error, "pairing_error": pairing.pairing_error, "nearby": nearby},
         "link": link,
         "hub": hub,

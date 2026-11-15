@@ -624,3 +624,55 @@ async fn normal_only_lane_receives_updates_invalidation_and_recovery(){
     }
     task.abort();assert!(task.await.unwrap_err().is_cancelled());
 }
+
+#[tokio::test]
+async fn native_temperature_waits_behind_background_read_without_being_rejected() {
+    use f50_core::vehicle::ClimateCommand;
+    let feed=feed::Feed::new();climate_reading(&feed);
+    let mut requests=feed.take_climate_requests().unwrap();
+    let probe=Probe::with_feed(feed.clone());let (tx,mut replies)=mpsc::channel(16);
+    probe.outgoing.lock().unwrap().insert(0,tx);
+    let context=feed.climate().context;probe.set_climate_control(true,context).unwrap();
+    let read=probe.start_native(context,probe.native.subscribe(),None,None).unwrap();
+    let reading=requests.recv().await.unwrap();
+    let body=request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.0))]));
+    let pending=probe.native_write(0,&body).unwrap().unwrap();
+    assert!(pending.is_some(),"background telemetry must not reject a user's temperature selection");
+    let pending=pending.unwrap();
+    reading.reply.send(true).unwrap();probe.native_finished(0,read,true).unwrap();
+    let command=requests.recv().await.unwrap();
+    assert_eq!(command.command,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0}));
+    assert!(command.valid(context));command.reply.send(true).unwrap();
+    probe.native_finished(0,pending,true).unwrap();
+    let response=opened(&replies.recv().await.unwrap());
+    assert_eq!(iid(response.get("errors").unwrap(),520),Some(&Value::Int(0)));
+    assert!(requests.try_recv().is_err(),"a user command is sent once");
+}
+
+#[tokio::test]
+async fn native_write_on_other_lane_survives_a_background_read_and_replies_on_its_lane() {
+    let feed=feed::Feed::new();climate_reading(&feed);let mut requests=feed.take_climate_requests().unwrap();
+    // Make the periodic read due before the first timer tick. The existing
+    // lane grant models a previously authorized CarPlay session.
+    let snapshot=feed.climate();feed.publish_climate(true,snapshot.state,Some(feed::now_ms()-11_000));
+    let probe=Probe::with_feed(feed.clone());let shared=[23;32];
+    let (prior,_)=mpsc::channel(16);probe.outgoing.lock().unwrap().insert(0,prior);
+    probe.set_climate_control(true,feed.climate().context).unwrap();
+    let cipher=|seed|{let salt=format!("DataStream-Salt{seed}");ControlCipher::new(derive(&shared,salt.as_bytes(),b"DataStream-Input-Encryption-Key").unwrap(),derive(&shared,salt.as_bytes(),b"DataStream-Output-Encryption-Key").unwrap())};
+    let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
+    let read_task=tokio::spawn(stream(listener,address.ip(),shared,9,probe.clone(),0));let read_socket=TcpStream::connect(address).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1),async{while !probe.connected_channels()[0]{tokio::task::yield_now().await;}}).await.unwrap();
+    let read=tokio::time::timeout(Duration::from_secs(2),requests.recv()).await.unwrap().unwrap();assert!(read.command.is_none());
+    let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
+    let write_task=tokio::spawn(stream(listener,address.ip(),shared,10,probe.clone(),1));let mut write_socket=TcpStream::connect(address).await.unwrap();let mut write_cipher=cipher(10);
+    tokio::time::timeout(Duration::from_secs(1),async{while !probe.connected_channels()[1]{tokio::task::yield_now().await;}}).await.unwrap();
+    let body=request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.0))]));
+    write_socket.write_all(&write_cipher.encrypt(&package(ASYNC,COMMAND,0,&body).unwrap()).unwrap()).await.unwrap();
+    let write=tokio::time::timeout(Duration::from_secs(1),requests.recv()).await.unwrap().unwrap();
+    assert_eq!(write.command,Some(f50_core::vehicle::ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0}));
+    read.reply.send(true).unwrap();write.reply.send(true).unwrap();
+    let response=receive(&mut write_socket,&mut write_cipher).await;let response=opened(&response[32..]);
+    assert_eq!(response.get("command").and_then(Value::as_str),Some("writeResponse"));
+    assert_eq!(iid(response.get("errors").unwrap(),520),Some(&Value::Int(0)));
+    drop(write_socket);drop(read_socket);read_task.await.unwrap().unwrap();write_task.await.unwrap().unwrap();
+}

@@ -326,7 +326,8 @@ impl Manager {
                     if result.is_ok() && interrupts { native.take(); }
                     let _ = request.reply.send(result.map(|_| self.status()));
                 }
-                request = climate_requests.recv() => {
+                // A native write waits for the in-flight native read and cleanup.
+                request = climate_requests.recv(), if native.is_none() => {
                     let Some(request) = request else { break; };
                     let command = request.command.map_or(Command::ClimateQuery, Command::ClimateCommand);
                     if !request.valid(self.feed.climate().context)

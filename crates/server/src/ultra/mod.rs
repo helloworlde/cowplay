@@ -35,6 +35,7 @@ pub struct Probe {
     native: watch::Sender<Option<u64>>,
     native_defrost: Mutex<bool>,
     native_busy: Arc<AtomicBool>,
+    native_read_busy: Arc<AtomicBool>,
     native_replies: Mutex<BTreeMap<i64, (u64, Vec<u8>, Vec<u8>)>>,
     climate_feedback: Mutex<(u64, u64, &'static str)>,
 }
@@ -79,7 +80,7 @@ impl Probe {
         let controlled = feed.climate();
         state.set_live_climate(display_climate(&snapshot, &controlled));
         let (native, _) = watch::channel(None);
-        Arc::new(Self {state:Mutex::new(state),outgoing:Mutex::new(BTreeMap::new()),feed,native,native_defrost:Mutex::new(false),native_busy:Arc::new(AtomicBool::new(false)),native_replies:Mutex::new(BTreeMap::new()),climate_feedback:Mutex::new((0,0,""))})
+        Arc::new(Self {state:Mutex::new(state),outgoing:Mutex::new(BTreeMap::new()),feed,native,native_defrost:Mutex::new(false),native_busy:Arc::new(AtomicBool::new(false)),native_read_busy:Arc::new(AtomicBool::new(false)),native_replies:Mutex::new(BTreeMap::new()),climate_feedback:Mutex::new((0,0,""))})
     }
     pub fn climate_control(&self) -> serde_json::Value {
         let snapshot = self.feed.climate();
@@ -179,10 +180,16 @@ impl Probe {
         self.outgoing.lock().unwrap().get(&lane).ok_or_else(||failure("Ultra reply channel missing"))?.try_send(message).map_err(failure)
     }
     fn start_native(&self, context: u64, grant: watch::Receiver<Option<u64>>, command: Option<ClimateCommand>, request: Option<(i64, Vec<u8>)>) -> Option<NativePending> {
-        if self.native_busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() { return None; }
+        // One user write may wait behind one telemetry read. Separate ownership
+        // keeps a background refresh from rejecting a temperature press.
+        let busy = if command.is_some() { &self.native_busy } else {
+            if self.native_busy.load(Ordering::Acquire) { return None; }
+            &self.native_read_busy
+        };
+        if busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() { return None; }
         match self.feed.request_climate(context,command,grant.clone()) {
-            Some(reply) => Some(NativePending { request,reply,context,deadline:tokio::time::Instant::now()+Duration::from_secs(45),grant,busy:self.native_busy.clone() }),
-            None => { self.native_busy.store(false,Ordering::Release); None }
+            Some(reply) => Some(NativePending { request,reply,context,deadline:tokio::time::Instant::now()+Duration::from_secs(45),grant,busy:busy.clone() }),
+            None => { busy.store(false,Ordering::Release); None }
         }
     }
     fn native_write(&self, lane: u8, body: &[u8]) -> io::Result<Option<Option<NativePending>>> {
@@ -294,6 +301,7 @@ async fn duplex(socket: TcpStream, mut cipher: ControlCipher, probe: Arc<Probe>,
     let mut refresh = tokio::time::interval(Duration::from_secs(5));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending: Option<NativePending> = None;
+    let mut reading: Option<NativePending> = None;
     probe.refresh()?;
     loop {
         tokio::select! {
@@ -302,12 +310,15 @@ async fn duplex(socket: TcpStream, mut cipher: ControlCipher, probe: Arc<Probe>,
             _=refresh.tick()=>{
                 probe.refresh()?;
                 let climate=probe.feed.climate();
-                if pending.is_none() && *probe.native.borrow() == Some(climate.context) && climate.received_ms.is_none_or(|at| feed::now_ms().saturating_sub(at)>=10_000) {
-                    pending=probe.start_native(climate.context,probe.native.subscribe(),None,None);
+                if pending.is_none() && reading.is_none() && *probe.native.borrow() == Some(climate.context) && climate.received_ms.is_none_or(|at| feed::now_ms().saturating_sub(at)>=10_000) {
+                    reading=probe.start_native(climate.context,probe.native.subscribe(),None,None);
                 }
             }
             result=async { match pending.as_mut() { Some(p)=>tokio::time::timeout_at(p.deadline,&mut p.reply).await.unwrap_or(Ok(false)), None=>std::future::pending().await } }=>{
                 probe.native_finished(lane,pending.take().unwrap(),result.unwrap_or(false))?;
+            }
+            result=async { match reading.as_mut() { Some(p)=>tokio::time::timeout_at(p.deadline,&mut p.reply).await.unwrap_or(Ok(false)), None=>std::future::pending().await } }=>{
+                probe.native_finished(lane,reading.take().unwrap(),result.unwrap_or(false))?;
             }
             received = rd.read(&mut read) => {
                 let n = received?;

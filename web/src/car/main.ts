@@ -366,7 +366,7 @@ let phoneGoneSince = 0;
 function leaveEndedSession(s: State): void {
   phoneGoneSince = s.hub.phone ? 0 : phoneGoneSince || Date.now();
   if (app.view !== 'session' || app.rendered || app.stall) return;
-  if (pairingActive(s.pairing) || s.stopped || (!app.sheet&&phoneGoneSince && Date.now() - phoneGoneSince > 6000)) { if (app.fullscreen) exitFull(); setView('connect'); }
+  if (pairingActive(s.pairing) || s.stopped || (!s.handoff&&!app.sheet&&phoneGoneSince && Date.now() - phoneGoneSince > 6000)) { if (app.fullscreen) exitFull(); setView('connect'); }
 }
 /** Keep a first-use window open while the onboarding codes are on screen; back off after a failure. */
 let onboardOpening = false;

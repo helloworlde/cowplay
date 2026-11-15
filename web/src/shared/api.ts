@@ -134,7 +134,7 @@ export interface State {
   phones: Phone[] | null; phones_error: string | null; current_phone: string | null;
   /** Someone pressed “断开 CarPlay”; screens do not call a phone until a connect/switch/pair. */
   stopped?: boolean;
-  /** An iPhone is between Bluetooth and CarPlay (iAP2 up, no session yet); bounded by the service. */
+  /** A bounded Bluetooth handoff or planned display renegotiation is in progress. */
   handoff?: boolean;
   pairing: PairingStatus;
   link: Link;

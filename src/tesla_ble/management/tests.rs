@@ -854,3 +854,47 @@ async fn acknowledged_command_stays_confirmed_when_readback_is_cancelled() {
     assert_eq!(manager.status().climate.last_command_status,"confirmed");assert!(manager.status().climate.state.is_none());
     stop.send(true).unwrap();actor.await.unwrap();
 }
+
+#[tokio::test]
+async fn native_write_waits_for_read_cleanup_and_rechecks_queued_revocation() {
+    for revoke in [false,true] {
+        let dir=tempfile::tempdir().unwrap();let feed=Feed::new();let manager=Manager::new(dir.path(),feed.clone());
+        let queries=Arc::new(AtomicUsize::new(0));let writes=Arc::new(AtomicUsize::new(0));
+        let started=Arc::new(tokio::sync::Notify::new());let release=Arc::new(tokio::sync::Notify::new());
+        let cleaned=Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop,rx)=watch::channel(false);
+        let actor=tokio::spawn(manager.clone().run_with(rx,{
+            let queries=queries.clone();let writes=writes.clone();let started=started.clone();let release=release.clone();let cleaned=cleaned.clone();
+            move |operation,_,_,mut cancelled| {
+                let queries=queries.clone();let writes=writes.clone();let started=started.clone();let release=release.clone();let cleaned=cleaned.clone();
+                Box::pin(async move {match operation {
+                    Operation::ClimatePair=>Ok(Outcome::Done),
+                    Operation::ClimateQuery=>{
+                        if queries.fetch_add(1,Ordering::SeqCst)>0 {started.notify_one();release.notified().await;cleaned.store(true,Ordering::SeqCst);}
+                        Ok(Outcome::Climate(Some(ClimateState{hvac_on:Some(false),driver_temp_celsius:Some(21.0),passenger_temp_celsius:Some(22.0),min_temp_celsius:Some(15.0),max_temp_celsius:Some(28.0),sampled_ms:Some(now_ms()),..Default::default()})))
+                    },
+                    Operation::ClimateCommand(command)=>{
+                        assert!(cleaned.load(Ordering::SeqCst),"write cannot start before read cleanup");
+                        assert_eq!(command,ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0});
+                        writes.fetch_add(1,Ordering::SeqCst);Ok(Outcome::Climate(None))
+                    },
+                    _=>{let _=cancelled.changed().await;Ok(Outcome::Done)}
+                }})
+            }
+        }));
+        manager.command(configure("SYNTH000000000001",true)).await.unwrap();
+        manager.command(Command::ClimatePair).await.unwrap();climate_ready(&manager).await;
+        manager.command(Command::ClimateQuery).await.unwrap();climate_ready(&manager).await;
+        let context=feed.climate().context;let (grant,_)=watch::channel(Some(context));
+        let read=feed.request_climate(context,None,grant.subscribe()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1),started.notified()).await.unwrap();
+        let write=feed.request_climate(context,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0}),grant.subscribe()).unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst),0);
+        if revoke {grant.send_replace(None);}
+        release.notify_one();
+        let _=tokio::time::timeout(Duration::from_secs(1),read).await.unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1),write).await.unwrap().unwrap(),!revoke);
+        assert_eq!(writes.load(Ordering::SeqCst),usize::from(!revoke),"revoked queued writes cannot run or retry");
+        stop.send(true).unwrap();actor.await.unwrap();
+    }
+}

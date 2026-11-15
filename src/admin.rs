@@ -81,7 +81,7 @@ pub struct Admin {
     pub(crate) identity_pending: std::sync::atomic::AtomicBool,
     pub(crate) sys: Mutex<SysState>,
     /// A settings-triggered phone re-invite is in flight.
-    reinviting: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) reinviting: Arc<std::sync::atomic::AtomicBool>,
     /// The user disconnected CarPlay; screens stop calling a phone until someone connects again.
     pub(crate) stopped: std::sync::atomic::AtomicBool,
     /// The last successfully cancelled pairing selection; zero means no cancellation.
@@ -498,21 +498,23 @@ mod tests {
         (a,server,commands,dir)
     }
     #[tokio::test]
-    async fn passive_window_changes_keep_the_live_declaration_and_do_not_end_the_phone() {
+    async fn changed_window_renegotiates_live_declaration_once() {
         let (a,_server,mut commands,_dir) = display_fixture().await;
         let original = a.hub.display_spec().unwrap();
         a.hub.phone_active.store(true,Ordering::Release);
         let resized = f50_server::DisplaySpec {width:1280,height:800,..original};
         a.commit_display(resized,false).unwrap();
-        assert_eq!(a.hub.display_spec(),Some(original),"resize must not rewrite an active phone's declaration");
-        assert!(commands.try_recv().is_err(),"passive geometry must not end CarPlay");
+        assert_eq!(a.hub.display_spec(),Some(resized.native_layout()),"resize must negotiate the new picture region");
+        assert!(matches!(commands.try_recv().unwrap(),f50_server::Control::EndSession));
+        a.commit_display(resized,false).unwrap();
+        assert!(commands.try_recv().is_err(),"an unchanged viewport does not restart twice");
         a.hub.phone_active.store(false,Ordering::Release);
         a.commit_display(resized,false).unwrap();
         assert_eq!(a.hub.display_spec(),Some(resized),"next idle session uses the new window");
         assert!(commands.try_recv().is_err());
     }
     #[tokio::test]
-    async fn wider_passive_window_does_not_change_live_native_density() {
+    async fn wider_window_normalizes_native_density_with_the_new_geometry() {
         let (a,_server,mut commands,_dir)=display_fixture().await;
         a.hub.set_display_spec(f50_server::DisplaySpec{width:3664,height:1744,fps:60,width_mm:180,hevc:false,microphone:false,right_hand_drive:false});
         let original=a.hub.display_spec().unwrap();
@@ -520,8 +522,28 @@ mod tests {
         let window=f50_server::clients::Window{w:3840,h:720,rw:3840,rh:720,dpr:1.0};
         let requested=a.spec_for(&a.policy().defaults,Some(window),&a.policy());
         a.commit_display(requested,false).unwrap();
-        assert_eq!(a.hub.display_spec(),Some(original),"passive window geometry must not pre-inflate effective native density");
-        assert!(commands.try_recv().is_err(),"passive geometry must not invite a new session");
+        assert_ne!(Some(requested.native_layout()),Some(original));
+        assert_eq!(a.hub.display_spec(),Some(requested.native_layout()),"native density follows the newly negotiated geometry");
+        assert!(matches!(commands.try_recv().unwrap(),f50_server::Control::EndSession));
+    }
+    #[tokio::test]
+    async fn viewport_change_renegotiates_once_and_preserves_fixed_resolution() {
+        let (a,_server,mut commands,_dir)=display_fixture().await;
+        let mut prefs=f50_server::clients::ScreenPrefs::default();
+        let window=|rw|f50_server::clients::Window{w:1184,h:706,rw,rh:706,dpr:1.0};
+        let original=a.spec_for(&prefs,Some(window(1116)),&a.policy());
+        a.hub.set_display_spec(original);a.hub.phone_active.store(true,Ordering::Release);
+        let resized=a.spec_for(&prefs,Some(window(1184)),&a.policy());
+        a.commit_display(resized,false).unwrap();
+        assert_eq!((a.hub.display_spec().unwrap().width,a.hub.display_spec().unwrap().height),(1184,706));
+        assert!(matches!(commands.try_recv().unwrap(),f50_server::Control::EndSession));
+        a.commit_display(resized,false).unwrap();assert!(commands.try_recv().is_err(),"unchanged window must not restart again");
+        a.reinviting.store(false,Ordering::Release);
+        prefs.quality="custom".into();prefs.resolution="1280x720".into();
+        let fixed=a.spec_for(&prefs,Some(window(1116)),&a.policy());
+        a.hub.set_display_spec(fixed);
+        a.commit_display(a.spec_for(&prefs,Some(window(1184)),&a.policy()),false).unwrap();
+        assert!(commands.try_recv().is_err(),"explicit fixed resolution remains fixed");
     }
     fn arm_auto_fps(a: &Admin, viewer: &f50_server::clients::Client) {
         let context = a.auto_context(&a.policy(), viewer).unwrap();

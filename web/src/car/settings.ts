@@ -33,6 +33,10 @@ export function renderTabs(): void {
   renderManagementEntry($('s-admin'), s?.network.management ?? s?.network.luci ?? null, s?.network.platform);
   const tabs = $('s-tabs'), scroll = tabs.scrollTop;
   const owner = s?.me.id ?? '';
+  // Touch browsers may retain :active after delivering click. Selection belongs
+  // to the route and must update even while preserving the pressed DOM node.
+  for (const tab of tabs.querySelectorAll('button.s-tab'))
+    tab.setAttribute('aria-current', tab.id === `settings-tab-${app.tab}` ? 'page' : 'false');
   if (tabsOwner === owner && tabs.querySelector('button:active,a:active')) return;
   tabsOwner = owner;
   const online = (s?.phones ?? []).filter(x => x.online).length;
