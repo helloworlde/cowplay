@@ -53,6 +53,8 @@ try{
    let frames=0,requests=0;const errors=[];
    const player=new VideoPlayer(document.querySelector('#screen'),message=>{if(message)errors.push(message)},()=>frames++,()=>{requests++;player.configure(copy());player.pushFrame(frame)});
    player.configure(config);player.pushFrame(frame);
+   // Simulate the page recovery owner replaying config before a slow first output.
+   setTimeout(()=>{player.configure(copy());player.pushFrame(frame)},2500);
    await new Promise(r=>setTimeout(r,3400));
    const slow={frames,requests,decoders:instances.length};
    if(frames===0){player.reset();return {slow};}
@@ -61,20 +63,39 @@ try{
    await new Promise(r=>setTimeout(r,20));
    const before=frames;
    instances.at(-1).reject(); // Hardware failure selects the existing fallback.
-   instances.at(-1).reject(); // Fallback closes and asks the server for config + IDR.
+   instances.at(-1).reject(); // A transient fallback failure is handed to the page recovery owner.
+   player.configure(copy());player.pushFrame(frame);
    await new Promise(r=>setTimeout(r,20));
    const recovered=frames>before&&player.isConfigured;
    player.reset();
    player.configure({...copy(),codec:2,codecData:new Uint8Array([1,1,96,0,0,0,176,0,0,0,0,0,120,0,0,0,0,0,0,0,0,255,0])});
    await new Promise(r=>setTimeout(r,20));
    const hevc={configured:player.isConfigured,codec:player.codecName};
-   player.reset();return {slow,recovered,hevc,errors};
+   player.reset();
+   let probes=0;Decoder.isConfigSupported=async config=>{probes++;return {supported:false,config}};
+   const unsupportedHevc={...copy(),codec:2};
+   const requestsBefore=requests;
+   player.configure(unsupportedHevc);await new Promise(r=>setTimeout(r,20));
+   const firstProbes=probes;
+   for(let i=0;i<5;i++)player.configure({...unsupportedHevc});
+   await new Promise(r=>setTimeout(r,20));
+   const blocked={unsupported:player.isUnsupported,firstProbes,probes,requests:requests-requestsBefore};
+   Decoder.isConfigSupported=async config=>({supported:true,config});
+   player.configure({...unsupportedHevc,width:4});await new Promise(r=>setTimeout(r,20));
+   const changedConfig=player.isConfigured&&!player.isUnsupported;
+   player.reset();document.querySelector('#screen').width=2;document.querySelector('#screen').height=2;
+   return {slow,recovered,hevc,blocked,changedConfig,errors};
  })()`);
  assert.ok(result.slow.frames>0,'a healthy slow decoder must survive unchanged config replay');
  assert.equal(result.slow.decoders,1,'unchanged configuration must retain the healthy decoder');
  assert.equal(result.recovered,true,'closed fallback decoder must recover with the same configuration');
  assert.deepEqual(result.hevc,{configured:true,codec:'hvc1.1.6.L120.B0'},'HEVC diagnostics must report the adopted decoder');
  assert.ok(result.errors.some(message=>message.includes('EncodingError')));
+ assert.equal(result.blocked.unsupported,true);
+ assert.ok(result.blocked.firstProbes>0);
+ assert.equal(result.blocked.probes,result.blocked.firstProbes,'unsupported HEVC replay must not probe forever');
+ assert.equal(result.blocked.requests,0);
+ assert.equal(result.changedConfig,true,'a changed video configuration may retry');
  await evaluate(`(async()=>{
    const {InputController}=await import('/input.js');
    const canvas=document.querySelector('#screen');canvas.style.width='400px';canvas.style.height='240px';
@@ -142,3 +163,5 @@ await import('./test-connect-web.mjs');
 await import('./test-viewer-handshake-web.mjs');
 await import('./test-display-web.mjs');
 await import('./test-control-flow-web.mjs');
+
+await import('./test-viewer-failure-web.mjs');

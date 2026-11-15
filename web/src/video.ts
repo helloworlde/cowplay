@@ -14,8 +14,6 @@ interface HevcCandidate {
   software: boolean;
 }
 
-const STALL_TIMEOUT_MS = 2500;
-
 /** Decodes CarPlay's H.264/H.265 stream with WebCodecs and paints it to a canvas. */
 export class VideoPlayer {
   private state: DecoderState | null = null;
@@ -23,8 +21,8 @@ export class VideoPlayer {
   private preferHardware = true;
   private requestedHardware = true;
   private generation = 0;
-  private watchdog: number | null = null;
-  private framesRendered = 0;
+  private unsupportedConfig: VideoConfigMessage | null = null;
+  configuredAt = 0;
   private lastFrameSize = { width: 0, height: 0 };
   private submitted = new Map<number, number>();
   private decodeSamples: number[] = [];
@@ -48,6 +46,8 @@ export class VideoPlayer {
     return this.state !== null;
   }
 
+  get isUnsupported(): boolean { return this.unsupportedConfig !== null; }
+
   get decodeQueueSize(): number {
     return this.state?.decoder.decodeQueueSize ?? 0;
   }
@@ -57,13 +57,11 @@ export class VideoPlayer {
 
   configure(message: VideoConfigMessage): void {
     // Keyframe recovery may replay the same config. Keep an active decoder so
-    // that a slow first frame is not repeatedly cancelled by its watchdog.
+    // that a slow first frame is not repeatedly cancelled by recovery.
     const last = this.lastConfig;
-    if (this.state?.decoder.state === 'configured' && last &&
-        last.codec === message.codec && last.streamType === message.streamType &&
-        last.width === message.width && last.height === message.height &&
-        last.codecData.length === message.codecData.length &&
-        last.codecData.every((byte, index) => byte === message.codecData[index])) return;
+    if (sameConfig(this.unsupportedConfig, message)) return;
+    if (this.state?.decoder.state === 'configured' && sameConfig(last, message)) return;
+    this.unsupportedConfig = null;
     void this.configureAsync(message);
   }
 
@@ -71,7 +69,9 @@ export class VideoPlayer {
     this.close();
     const generation = ++this.generation;
     this.lastConfig = message;
+    this.configuredAt = performance.now();
     if (typeof VideoDecoder === 'undefined') {
+      this.unsupportedConfig = message;
       this.onError(
         globalThis.isSecureContext ? 'This browser does not expose WebCodecs VideoDecoder.' :
         'WebCodecs video decoding needs a secure context. Open the https:// URL printed by the server ' +
@@ -87,7 +87,7 @@ export class VideoPlayer {
       await this.configureH265(message, generation);
     } catch (error) {
       if (generation === this.generation) {
-        this.fail(`Video decoder rejected the stream: ${describeError(error)}`);
+        this.fail(`Video decoder rejected the stream: ${describeError(error)}`, unsupported(error));
       }
     }
   }
@@ -102,7 +102,8 @@ export class VideoPlayer {
       ...(descriptionPresent ? { description: message.codecData } : {}),
     };
     const decoder = this.createDecoder();
-    decoder.configure(config);
+    try { decoder.configure(config); }
+    catch (error) { decoder.close(); throw error; }
     if (generation !== this.generation) {
       decoder.close();
       return;
@@ -137,11 +138,11 @@ export class VideoPlayer {
       this.adopt(decoder, candidate.description !== undefined, message);
       return;
     }
+    this.unsupportedConfig = message;
     this.onError(
       'This phone sent H.265/HEVC, but this browser cannot decode it. ' +
         'Switch the video codec back to H.264 in the Display panel.',
     );
-    this.onRequestKeyframe();
   }
 
   private adopt(decoder: VideoDecoder, usesDescription: boolean, message: VideoConfigMessage): void {
@@ -154,8 +155,6 @@ export class VideoPlayer {
       height: message.height,
     };
     this.resizeCanvas(message.width, message.height);
-    this.framesRendered = 0;
-    this.armWatchdog();
     this.onError('');
   }
 
@@ -185,20 +184,18 @@ export class VideoPlayer {
         }),
       );
     } catch (error) {
-      this.fail(`Video decode failed: ${describeError(error)}`);
+      this.fail(`Video decode failed: ${describeError(error)}`, unsupported(error));
     }
   }
 
-  reset():void{this.close();this.lastConfig=null;this.lastArrivalAt=0;this.decodeSamples=[];this.paintTimes=[];this.submitted.clear();this.lastPaintAt=0;}
+  reset():void{this.close();this.lastConfig=null;this.unsupportedConfig=null;this.configuredAt=0;this.lastArrivalAt=0;this.decodeSamples=[];this.paintTimes=[];this.submitted.clear();this.lastPaintAt=0;}
 
   close(): void {
     this.canvas.getContext('2d')?.clearRect(0,0,this.canvas.width,this.canvas.height);
-    this.framesRendered=0;
     this.lastFrameSize = { width: 0, height: 0 };
     this.generation++;
     const state = this.state;
     this.state = null;
-    this.clearWatchdog();
     if (state) {
       try {
         state.decoder.close();
@@ -209,20 +206,20 @@ export class VideoPlayer {
   }
 
   /**
-   * Tears the decoder down and recovers: silently retries in software when the hardware decoder
-   * failed, and asks the phone for a fresh keyframe (which also re-sends the codec config).
+   * Tries without a hardware preference once. The page owns bounded stream recovery;
+   * a keyframe cannot fix an unsupported codec/profile/resolution.
    */
-  private fail(message: string): void {
+  private fail(message: string, permanent = false, fallback = true): void {
     this.close();
-    if (this.preferHardware) {
+    if (fallback && this.preferHardware) {
       this.preferHardware = false;
       if (this.lastConfig) {
         this.configure(this.lastConfig);
         return;
       }
     }
+    if (permanent) this.unsupportedConfig = this.lastConfig;
     this.onError(message);
-    this.onRequestKeyframe();
   }
 
   private createDecoder(): VideoDecoder {
@@ -232,30 +229,14 @@ export class VideoPlayer {
         if(generation!==this.generation){frame.close();return;}
         try {
           this.paint(frame);
+        } catch (error) {
+          this.fail(`Video paint failed: ${describeError(error)}`, false, false);
         } finally {
           frame.close();
         }
       },
-      error: (error) => {if(generation===this.generation)this.fail(`Video decoder error: ${describeError(error)}`);},
+      error: (error) => {if(generation===this.generation)this.fail(`Video decoder error: ${describeError(error)}`, unsupported(error));},
     });
-  }
-
-  private armWatchdog(): void {
-    this.clearWatchdog();
-    this.watchdog = window.setTimeout(() => {
-      this.watchdog = null;
-      if (this.state && this.framesRendered === 0) {
-        this.onRequestKeyframe();
-        this.armWatchdog();
-      }
-    }, STALL_TIMEOUT_MS);
-  }
-
-  private clearWatchdog(): void {
-    if (this.watchdog !== null) {
-      window.clearTimeout(this.watchdog);
-      this.watchdog = null;
-    }
   }
 
   /** Browser-side measurements for the diagnostics overlay; no estimates. */
@@ -280,9 +261,16 @@ export class VideoPlayer {
   }
 
   private paint(frame: VideoFrame): void {
+    const context = this.canvas.getContext('2d');
+    if (!context) throw new Error('Canvas 2D context is unavailable');
+    if (frame.displayWidth !== this.lastFrameSize.width || frame.displayHeight !== this.lastFrameSize.height) {
+      this.resizeCanvas(frame.displayWidth, frame.displayHeight);
+      this.onResolutionChange(frame.displayWidth, frame.displayHeight);
+    }
+    context.drawImage(frame, 0, 0, this.canvas.width, this.canvas.height);
+    this.lastFrameSize = { width: frame.displayWidth, height: frame.displayHeight };
     const cs = frame.colorSpace;
     if (cs?.primaries) this.color = `${cs.primaries} / ${cs.matrix ?? cs.primaries}`;
-    this.framesRendered += 1;
     const now = performance.now();
     const submittedAt = this.submitted.get(frame.timestamp);
     if (submittedAt !== undefined) {
@@ -294,15 +282,6 @@ export class VideoPlayer {
     this.lastPaintAt = now;
     this.paintTimes.push(now);
     if (this.paintTimes.length > 61) this.paintTimes.shift();
-    this.clearWatchdog();
-    const context = this.canvas.getContext('2d');
-    if (!context) return;
-    if (frame.displayWidth !== this.lastFrameSize.width || frame.displayHeight !== this.lastFrameSize.height) {
-      this.lastFrameSize = { width: frame.displayWidth, height: frame.displayHeight };
-      this.resizeCanvas(frame.displayWidth, frame.displayHeight);
-      this.onResolutionChange(frame.displayWidth, frame.displayHeight);
-    }
-    context.drawImage(frame, 0, 0, this.canvas.width, this.canvas.height);
     this.onFrame();
   }
 
@@ -312,6 +291,16 @@ export class VideoPlayer {
       this.canvas.height = height;
     }
   }
+}
+
+function sameConfig(a: VideoConfigMessage | null, b: VideoConfigMessage): boolean {
+  return !!a && a.codec === b.codec && a.streamType === b.streamType &&
+    a.width === b.width && a.height === b.height && a.codecData.length === b.codecData.length &&
+    a.codecData.every((byte, index) => byte === b.codecData[index]);
+}
+
+function unsupported(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'NotSupportedError' || error.name === 'TypeError');
 }
 
 /**

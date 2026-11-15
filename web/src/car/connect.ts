@@ -242,6 +242,7 @@ export function renderConnect(a: ConnectActions): void {
       break;
     default: {
       const e = app.channelError ? {title: '这块屏幕暂时连不上 CowPlay', hint: app.channelError}
+        : app.stall ? {title: app.stall.attempts >= (s?.policy.retries ?? 3) ? '自动恢复未成功' : '首帧自动恢复中', hint: `${app.stall.cause}（第 ${app.stall.attempts} 次）。可重新连接或调整画质后重试。`}
         : app.videoError ? {title: '这块屏幕暂时无法解码画面', hint: app.videoError}
         : s?.phones_error ? {title: '暂时读不到已保存的 iPhone', hint: s.phones_error}
         : s ? recentLinkError(s) : null;

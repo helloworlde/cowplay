@@ -106,7 +106,8 @@ export class AudioEngine {
     if (message.codec === AudioCodec.AacLc || message.codec === AudioCodec.Opus) {
       if (typeof AudioDecoder === 'undefined') {
         this.onError(
-          'WebCodecs audio decoding needs a secure context. Open the https:// URL printed by the server.',
+          globalThis.isSecureContext ? '此浏览器未提供 WebCodecs AudioDecoder，无法解码 AAC/Opus 音频。' :
+          '音频解码需要安全上下文，请使用 HTTPS 和浏览器信任的证书，不要绕过证书警告。',
         );
         this.streams.set(message.streamType, state);
         return;
