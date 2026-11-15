@@ -4,7 +4,19 @@
 
 ## 命令行首次安装
 
-按 [README 的 OpenWrt 命令](../README.md#f50--mu300-openwrt) 导入发布公钥，通过签名 `packages.adb` 使用标准 `apk add --repository` 安装两包。该软件源须先公开发布；旧版附件尚无索引。此入口仅用于首次安装，后续使用 LuCI 更新流程检查兼容性并备份状态。安装后执行 `cowplay update-bootstrap` 初始化更新信任；为全新状态目录执行一次 `cowplay init-access /etc/cowplay/state`，它拒绝覆盖已有访问状态。
+适用于 OpenWrt 25.12.6、`aarch64_generic`、厂商 5.4 内核。以下以已发布的开发预发布 `v0.0.2-r8` 为例，管理员在 F50 上执行；其他版本须确认 Release 附带 `packages.adb`，并使用同一版本的两包。
+
+先核对下方发布公钥指纹，再下载公钥、校验并导入 APK 信任目录，通过签名软件源安装：
+
+```sh
+repo="https://github.com/helloworlde/cowplay/releases/download/v0.0.2-r8"
+wget -O /tmp/cowplay-release.pem "$repo/release-key.pem" &&
+echo '5f926239adc2029a33ed58c6e7e2107dcc424fb7e8133cdbdcb777e5f1a8b40f  /tmp/cowplay-release.pem' | sha256sum -c - &&
+cp /tmp/cowplay-release.pem /etc/apk/keys/cowplay-release.pem &&
+apk add --repository "$repo/packages.adb" cowplay luci-app-cowplay
+```
+
+此入口仅用于首次安装，后续使用 LuCI 更新流程检查兼容性并备份状态。安装后执行 `cowplay update-bootstrap` 初始化更新信任；为全新状态目录执行一次 `cowplay init-access /etc/cowplay/state`，它拒绝覆盖已有访问状态。
 
 配置示例安装在 `/usr/share/cowplay/config.example.json`。准备本地合法身份、热点与可信 HTTPS 文件，写入 `/etc/cowplay/state/config.json` 后再启动服务。配置和私钥权限为 `0600`，私有状态目录为 `0700`。
 
@@ -12,7 +24,7 @@ MU300 OpenWrt 必须保留厂商 5.4 蓝牙驱动、`/opt/mu300/bin/mu300-bt-ini
 
 ## 首次安装：只有 LuCI 软件包页时
 
-1. 等仓库公开，并确保 F50 可访问 GitHub。打开 LuCI“系统 → 软件包”，更新列表，从设备已有官方源安装 `luci-app-commands` 和 `curl`。不要安装内核模块或更换软件源。
+1. 确保 F50 可访问 GitHub。打开 LuCI“系统 → 软件包”，更新列表，从设备已有官方源安装 `luci-app-commands` 和 `curl`。不要安装内核模块或更换软件源。
 2. 刷新 LuCI，打开“系统 → 自定义命令 → 配置”（英文为 Custom Commands → Configure）。添加一个命令，描述填写“安装 CowPlay”。**不要勾选“公开访问”或“自定义参数”。** 此操作继续使用已有 LuCI 登录和 HTTPS。
 3. 从所选 Release 正文“LuCI 首次安装命令”复制完整命令到“命令”，保存并应用。命令固定版本、渠道、脚本 SHA-256 和发布公钥指纹。
 4. 在“自定义命令 → 概览”点击“安装 CowPlay”。页面显示 Started 表示后台任务已启动，**不代表安装完成**。不要重复点击，也不要断电。
