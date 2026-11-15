@@ -1449,23 +1449,40 @@ async fn screen_stream(
     }
 }
 async fn read_screen_part(socket: &mut (impl tokio::io::AsyncRead + Unpin), bytes: &mut [u8], stage: &'static str, configured: bool, received_frame: bool, session: Option<&str>) -> io::Result<()> {
+    let mut partial_bytes = 0;
+    let mut last_progress = tokio::time::Instant::now();
+    let mut partial_started = None;
     let result = async {
         // Empty time between complete records is legitimate for a static picture.
-        let read_from = if stage == "header" && configured && received_frame && !bytes.is_empty() {
+        if stage == "header" && configured && received_frame && !bytes.is_empty() {
             let n = socket.read(&mut bytes[..1]).await?;
             if n == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "video-header EOF")); }
-            1
-        } else { 0 };
-        tokio::time::timeout(Duration::from_secs(15), socket.read_exact(&mut bytes[read_from..])).await
+            partial_bytes = n;
+            last_progress = tokio::time::Instant::now();
+        }
+        partial_started = Some(tokio::time::Instant::now());
+        // Keep one total deadline. Count completed reads so cancellation at that
+        // deadline cannot erase whether bytes arrived during the partial record.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while partial_bytes < bytes.len() {
+                let n = socket.read(&mut bytes[partial_bytes..]).await?;
+                if n == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "video partial-record EOF")); }
+                partial_bytes += n;
+                last_progress = tokio::time::Instant::now();
+            }
+            Ok::<(), io::Error>(())
+        }).await
             .map_err(|_|io::Error::new(io::ErrorKind::TimedOut, "15s read deadline elapsed"))??;
         Ok::<(),io::Error>(())
     }.await;
     let Err(error) = result else { return Ok(()); };
+    let idle_ms = last_progress.elapsed().as_millis();
+    let partial_read_ms = partial_started.map(|started| started.elapsed().as_millis()).unwrap_or(0);
     let kind = match error.kind() { io::ErrorKind::TimedOut=>"TimedOut", io::ErrorKind::UnexpectedEof=>"UnexpectedEof", io::ErrorKind::ConnectionReset=>"ConnectionReset", io::ErrorKind::ConnectionAborted=>"ConnectionAborted", io::ErrorKind::BrokenPipe=>"BrokenPipe", _=>"Other" };
     if let Some(session) = session {
         crate::diag::diag().transport_failure(session,crate::diag::TransportFailure {ts_ms:crate::diag::now_ms(),stage,kind,expected_bytes:bytes.len(),read_budget_ms:15000,configured,received_frame});
     }
-    Err(io::Error::new(error.kind(), format!("video-{stage} session={} expected_bytes={} partial_bytes=unknown configured={configured} received_frame={received_frame}: {error}", session.unwrap_or("unknown"), bytes.len())))
+    Err(io::Error::new(error.kind(), format!("video-{stage} session={} expected_bytes={} partial_bytes={partial_bytes} idle_ms={idle_ms} partial_read_ms={partial_read_ms} configured={configured} received_frame={received_frame}: {error}", session.unwrap_or("unknown"), bytes.len())))
 }
 /// `setNightMode` command (PlayPort/DiPlay AirPlaySession.setNightMode).
 fn night_command(night: bool) -> Value {
@@ -1997,6 +2014,43 @@ mod tests {
         assert!(task.await.unwrap().is_err());
     }
     #[tokio::test(start_paused = true)]
+    async fn static_screen_eof_does_not_report_idle_wait_as_partial_read() {
+        let (mut input, output) = tokio::io::duplex(128);
+        let task = tokio::spawn(async move {
+            read_screen_part(&mut input, &mut [0; 128], "header", true, true, None).await.unwrap_err()
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(!task.is_finished());
+        drop(output);
+        let error = task.await.unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let detail = error.to_string();
+        assert!(detail.contains("partial_bytes=0"), "{detail}");
+        assert!(detail.contains("partial_read_ms=0"), "{detail}");
+        assert!(detail.contains("idle_ms=120000"), "{detail}");
+    }
+    #[tokio::test(start_paused = true)]
+    async fn partial_screen_read_reports_progress_without_renewing_deadline() {
+        let (mut input, mut output) = tokio::io::duplex(128);
+        output.write_all(&[1, 2]).await.unwrap();
+        let task = tokio::spawn(async move {
+            read_screen_part(&mut input, &mut [0; 128], "body", true, true, None).await.unwrap_err()
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(14)).await;
+        assert!(!task.is_finished());
+        output.write_all(&[3, 4]).await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let error = task.await.unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let detail = error.to_string();
+        assert!(detail.contains("partial_bytes=4"), "{detail}");
+        assert!(detail.contains("idle_ms=1000"), "{detail}");
+        assert!(detail.contains("partial_read_ms=15000"), "{detail}");
+    }
+    #[tokio::test(start_paused = true)]
     async fn screen_header_and_body_deadlines_preserve_stage_and_error_kind() {
         for stage in ["header", "body"] {
             let (mut input, mut output) = tokio::io::duplex(128);
@@ -2011,7 +2065,7 @@ mod tests {
             let error=task.await.unwrap();
             assert_eq!(error.kind(),io::ErrorKind::TimedOut);
             let text=error.to_string();
-            assert!(text.contains(&format!("video-{stage}")) && text.contains("15s") && text.contains("partial_bytes=unknown"));
+            assert!(text.contains(&format!("video-{stage}")) && text.contains("15s") && text.contains("partial_bytes=2"));
             drop(output);
         }
         let (mut input, output) = tokio::io::duplex(128); drop(output);

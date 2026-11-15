@@ -32,6 +32,7 @@ function authorizationChanged(): void {
   cancelConfirmation(); authorization++; commandSequence++; pendingCommands.clear(); pendingSave = null; resetPictureDraft(); clearDiagnostics();
   app.state = null;
   app.stats = null; app.statsAt = 0; app.statsError = '';
+  app.videoError = null;
   app.prefsSaving = false; app.prefsError = '';
 }
 let k = scale().k;
@@ -73,10 +74,16 @@ const input = new InputController(canvas,message=>{
 });
 const player = new VideoPlayer(canvas, message => {
   if (!message) return;
-  input.setEnabled(false); inputReady = false; app.rendered = false; send({type: 'display', state: 'error'});
+  app.videoError = message.slice(0, 200);
+  input.setEnabled(false); inputReady = false; app.rendered = false;
+  send({type: 'display', state: 'error', error: {
+    webcodecs: typeof VideoDecoder !== 'undefined', codec: player.codecName ?? undefined,
+    name: message.match(/\b[A-Za-z]+Error\b/)?.[0],
+  }});
   $('cover-text').textContent = `画面暂时无法解码，正在自动恢复（${message.slice(0, 60)}）`; render();
 }, () => {
   if (!app.rendered) {
+    app.videoError = null;
     retry = 0; app.rendered = true; app.everRendered = true; inputReady = true; input.setEnabled(true); send({type: 'display', state: 'rendered'});
     $('cover').hidden = true; freeze.hidden = true; app.connectingSince = 0; app.addPhone = false;
     if (app.view === 'connect') setView('session');
@@ -95,6 +102,7 @@ function snapshot(): void {
 }
 /** The picture is gone (session ended, channel lost): keep the last frame greyed, stop input. */
 function invalidate(note: string, stopAudio = true): void {
+  app.videoError = null;
   snapshot(); input.setEnabled(false); inputReady = false; player.reset(); if (stopAudio) audio.stopAll();
   app.rendered = false; $('cover').hidden = !freeze.hidden; $('cover-text').textContent = note; render();
 }
@@ -105,7 +113,7 @@ function closeSocket(): void {
   app.local.rttMs = null; app.local.jitterMs = null; app.local.lossPct = null;
   old?.close();
 }
-function windowInfo() { const r = region(k); return {w: r.w, h: r.h, dpr: devicePixelRatio, rw: r.rw, rh: r.rh}; }
+function windowInfo() { const r = region(k); return {w: r.w, h: Math.floor(r.h), dpr: devicePixelRatio, rw: r.rw, rh: r.rh}; }
 function connectSocket(takeover = false): void {
   if (!app.authorized || app.stopped) return;
   app.channelError = null;
@@ -147,6 +155,7 @@ function onText(next: WebSocket, text: string): void {
     }
     if (m.code === 'VIEWER_BUSY') { closeSocket(); app.takeover = {deadline: null}; render(); return; }
     if (m.code === 'VIEWER_REPLACED') { invalidate('画面已切到另一块屏幕'); closeSocket(); app.takeover = {deadline: null}; setView('connect'); return; }
+    app.channelError = `投屏通道被拒绝（${String(m.code ?? 'UNKNOWN').slice(0, 40)}）：${String(m.message ?? '请重新连接').slice(0, 160)}`;
     failed(next); return;
   }
   if (m.type === 'hello') {
@@ -175,7 +184,7 @@ function failed(next: WebSocket): void {
 function schedule(): void {
   clearTimeout(retryTimer);
   if (!app.authorized || app.stopped || app.takeover) return;
-  if (retry >= 4) { app.channelError = '自动重连 4 次仍未成功，请检查网络后点“重新连接”。'; render(); return; }
+  if (retry >= 4) { app.channelError ??= '自动重连 4 次仍未成功，请检查网络后点“重新连接”。'; render(); return; }
   const s = Math.min(8, 2 ** retry); retry++;
   retryTimer = window.setTimeout(() => connectSocket(false), s * 1000);
   render();
@@ -274,7 +283,7 @@ function local(): Local {
     paintAgeMs: st.lastPaintAt ? performance.now()-st.lastPaintAt : null};
 }
 function reportCaps(): void {
-  send({type: 'caps', caps: {h264: typeof VideoDecoder !== 'undefined', fullscreen: !!document.fullscreenEnabled, width: innerWidth, height: innerHeight, dpr: devicePixelRatio, ua: navigator.userAgent.slice(0, 200), browser: browserName()}});
+  send({type: 'caps', caps: {h264: typeof VideoDecoder !== 'undefined', secure: isSecureContext, fullscreen: !!document.fullscreenEnabled, width: innerWidth, height: innerHeight, visual_height: window.visualViewport?.height ?? innerHeight, dpr: devicePixelRatio, ua: navigator.userAgent.slice(0, 200), browser: browserName()}});
 }
 
 // ---------------- state polling and the connect flow ----------------

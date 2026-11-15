@@ -139,5 +139,6 @@ try{
 
 await import('./test-session-web.mjs');
 await import('./test-connect-web.mjs');
+await import('./test-viewer-handshake-web.mjs');
 await import('./test-display-web.mjs');
 await import('./test-control-flow-web.mjs');

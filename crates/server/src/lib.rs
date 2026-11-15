@@ -883,8 +883,22 @@ fn handshake() -> String {
 async fn client(mut socket: WebSocket, h: Arc<Hub>, id: String) {
     let auth = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
     let hello = match auth {
-        Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Hello>(&t).ok(),
-        _ => None,
+        Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<Hello>(&t) {
+            Ok(hello) => {
+                let raw_height = serde_json::from_str::<serde_json::Value>(&t).ok()
+                    .and_then(|v| v.pointer("/window/h").and_then(|n| n.as_f64()));
+                diag_log!(Info, "web", "VIEWER_HANDSHAKE parsed raw_height={raw_height:?} window={:?}", hello.window);
+                Some(hello)
+            }
+            Err(error) => {
+                diag_log!(Warn, "web", "VIEWER_HANDSHAKE rejected reason=invalid_hello line={} column={}", error.line(), error.column());
+                None
+            }
+        },
+        _ => {
+            diag_log!(Warn, "web", "VIEWER_HANDSHAKE rejected reason=missing_hello");
+            None
+        },
     };
     let Some(hello) = hello else {
         let invalid = serde_json::json!({"type":"error","code":"INVALID_HELLO","message":"连接初始化数据无效。"});
@@ -1150,12 +1164,25 @@ async fn viewer_message(
                 }
                 Input::Caps { caps } => {
                     if caps.to_string().len() <= 3000 {
+                        let chromium = caps["ua"].as_str().and_then(|ua| ua.split("Chrome/").nth(1))
+                            .and_then(|version| version.split('.').next()).and_then(|major| major.parse::<u32>().ok());
+                        diag_log!(Info, "web", "VIEWER_CAPS chromium={chromium:?} webcodecs={:?} secure={:?} viewport={:?}x{:?} visual_height={:?} dpr={:?}",
+                            caps["h264"].as_bool(), caps["secure"].as_bool(), caps["width"].as_u64(), caps["height"].as_u64(), caps["visual_height"].as_f64(), caps["dpr"].as_f64());
                         diag::diag().viewer_caps(caps)
                     }
                 }
                 Input::Window { window } => h.clients.set_window(id, window),
                 Input::Stall { ms } => diag::diag().stall(ms.min(600_000)),
-                Input::Display { state } => h.display(&state),
+                Input::Display { state, error } => {
+                    if state == "error" {
+                        if let Some(error) = error {
+                            let codec = error.codec.as_deref().filter(|s| s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'));
+                            let name = error.name.as_deref().filter(|s| s.len() <= 40 && s.bytes().all(|b| b.is_ascii_alphabetic()));
+                            diag_log!(Warn, "web", "VIEWER_DECODE_ERROR webcodecs={} codec={codec:?} name={name:?}", error.webcodecs);
+                        }
+                    }
+                    h.display(&state);
+                },
                 Input::Audioprogress { kind, timestamp_us } => h.audio_progress(kind, timestamp_us),
                 Input::Ping => return send(socket, Message::Text(r#"{"type":"pong"}"#.into())).await,
             }
@@ -1175,6 +1202,13 @@ async fn viewer_message(
     }
 }
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisplayError {
+    webcodecs: bool,
+    codec: Option<String>,
+    name: Option<String>,
+}
+#[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Input {
     Knob { knob: f50_core::media::KnobState },
@@ -1183,7 +1217,7 @@ enum Input {
     Touch { contacts: Vec<Contact> },
     Home,
     Keyframe,
-    Display { state: String },
+    Display { state: String, error: Option<DisplayError> },
     Audioprogress { kind: u8, timestamp_us: u64 },
     Ping,
     Metrics { report: diag::ViewerReport },
@@ -1558,6 +1592,30 @@ mod wire_tests {
         connect_async,
         tungstenite::{client::IntoClientRequest, Message as WsMessage},
     };
+    #[tokio::test]
+    async fn viewer_accepts_fractional_viewport_at_handshake_and_resize() {
+        let (hub, _commands) = Hub::new("123456".into(), "https://test.invalid".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let routes = router(hub.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap(); });
+        let mut request = format!("ws://{address}/ws").into_client_request().unwrap();
+        request.headers_mut().insert("Origin", "https://test.invalid".parse().unwrap());
+        request.headers_mut().insert("Cookie", test_cookie(&hub).parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        socket.send(WsMessage::Text(r#"{"takeover":false,"window":{"w":1184,"h":641.8181762695312,"dpr":1,"rw":1120,"rh":640}}"#.into())).await.unwrap();
+        let response: serde_json::Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(response["type"], "hello", "fractional CSS pixels must not reject the viewing channel");
+        let id = hub.viewer_client().unwrap();
+        assert_eq!(hub.clients.get(&id).unwrap().window.unwrap().h, 641);
+        socket.send(WsMessage::Text(r#"{"type":"window","window":{"w":1184,"h":706.25,"dpr":1,"rw":1116,"rh":706}}"#.into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while hub.clients.get(&id).unwrap().window.unwrap().h != 706 { tokio::task::yield_now().await; }
+        }).await.expect("fractional resize must update the same viewer without disconnecting it");
+        assert!(hub.viewer_active());
+        socket.close(None).await.unwrap();
+        server.abort();
+    }
     #[tokio::test]
     async fn viewer_initializes_without_version_gate() {
         let (hub, _commands) = Hub::new("123456".into(), "https://test.invalid".into());

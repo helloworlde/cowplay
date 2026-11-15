@@ -72,12 +72,25 @@ impl ScreenPrefs {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Window {
+    #[serde(deserialize_with = "css_dimension")]
     pub w: u32,
+    #[serde(deserialize_with = "css_dimension")]
     pub h: u32,
     pub dpr: f64,
     /// Picture region in CSS pixels (window minus control rail, even).
+    #[serde(deserialize_with = "css_dimension")]
     pub rw: u32,
+    #[serde(deserialize_with = "css_dimension")]
     pub rh: u32,
+}
+// VisualViewport dimensions are doubles. Keep the existing integer model and
+// limits while accepting fractional CSS pixels from previously cached pages.
+fn css_dimension<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u32, D::Error> {
+    let value = f64::deserialize(input)?;
+    if !value.is_finite() || !(0.0..=8192.0).contains(&value) {
+        return Err(serde::de::Error::custom("CSS dimension must be between 0 and 8192"));
+    }
+    Ok(value.floor() as u32)
 }
 impl Window {
     pub fn valid(&self) -> bool {
@@ -480,6 +493,17 @@ fn persist(i: &Inner) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fractional_css_dimensions_are_normalized_without_accepting_invalid_values() {
+        let input = r#"{"w":1184,"h":641.8181762695312,"dpr":1.1,"rw":1120,"rh":640}"#;
+        let window: Window = serde_json::from_str(input).unwrap();
+        assert_eq!((window.w, window.h, window.rw, window.rh), (1184, 641, 1120, 640));
+        assert!(window.valid());
+        for height in ["-0.1", "8192.1", "null", "\"706\""] {
+            let input = format!(r#"{{"w":1184,"h":{height},"dpr":1,"rw":1116,"rh":706}}"#);
+            assert!(serde_json::from_str::<Window>(&input).is_err(), "{input}");
+        }
+    }
     #[test]
     fn explicit_open_mode_persists_and_enabling_code_requires_verification_without_losing_prefs() {
         let dir=tempdir();write_private(&dir.join("access-token"),SETUP_REQUIRED.as_bytes()).unwrap();

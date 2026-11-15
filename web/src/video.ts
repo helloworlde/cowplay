@@ -73,6 +73,7 @@ export class VideoPlayer {
     this.lastConfig = message;
     if (typeof VideoDecoder === 'undefined') {
       this.onError(
+        globalThis.isSecureContext ? 'This browser does not expose WebCodecs VideoDecoder.' :
         'WebCodecs video decoding needs a secure context. Open the https:// URL printed by the server ' +
           'with a browser-trusted certificate. Do not bypass certificate warnings.',
       );

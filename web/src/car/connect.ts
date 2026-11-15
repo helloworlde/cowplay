@@ -242,6 +242,7 @@ export function renderConnect(a: ConnectActions): void {
       break;
     default: {
       const e = app.channelError ? {title: '这块屏幕暂时连不上 CowPlay', hint: app.channelError}
+        : app.videoError ? {title: '这块屏幕暂时无法解码画面', hint: app.videoError}
         : s?.phones_error ? {title: '暂时读不到已保存的 iPhone', hint: s.phones_error}
         : s ? recentLinkError(s) : null;
       t = e ? ['连接未完成', name, `${e.title.replace(/[。.]$/, '')}。${e.hint}`, '连上后自动进入 CarPlay']
