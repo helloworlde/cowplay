@@ -25,7 +25,16 @@ impl Admin {
         let (width,height)=fit_box(rw,rh,mw,mh).unwrap_or(fallback);
         let fps = if custom { screen.fps } else if screen.quality == "smooth" { 30 } else { 60 }.min(policy.max_fps);
         // Presets retain H.264 compatibility; an explicit custom preference offers HEVC.
-        f50_server::DisplaySpec { width, height, fps, width_mm: size_mm(display_size(&screen.ui_size)), hevc: custom && screen.codec == "hevc", microphone: screen.call == "web", right_hand_drive: screen.right_hand_drive }
+        let mut spec=f50_server::DisplaySpec { width, height, fps, width_mm: size_mm(display_size(&screen.ui_size)), hevc: custom && screen.codec == "hevc", microphone: screen.call == "web", right_hand_drive: screen.right_hand_drive };
+        if screen.ui_size=="small" {
+            // Apply the existing small/standard ratio after native height correction;
+            // otherwise a wide display can clamp both choices to the same width.
+            let standard_mm=size_mm("default");
+            let standard=f50_server::DisplaySpec{width_mm:standard_mm,..spec}.native_layout();
+            spec.width_mm=(u32::from(standard.width_mm)*u32::from(spec.width_mm))
+                .div_ceil(u32::from(standard_mm)).min(600) as u16;
+        }
+        spec
     }
     fn wanted_display(&self) -> Option<f50_server::DisplaySpec> {
         let policy = self.policy();
@@ -125,6 +134,8 @@ impl Admin {
         let Some(previous) = self.hub.display_spec() else { return false; };
         if previous.fps <= 30 { return false; }
         spec.width = previous.width; spec.height = previous.height; spec.fps = spec.fps.min(30);
+        // This is an FPS-only change, even if a newer window report arrived.
+        spec.width_mm = previous.width_mm;
         self.hub.set_display_spec(spec);
         if self.hub.end_session() { true } else { self.hub.set_display_spec(previous); false }
     }

@@ -748,6 +748,62 @@ mod tests {
         assert_eq!(tuned.fps,45);
     }
     #[tokio::test]
+    async fn automatic_fps_change_preserves_current_control_density_after_window_resize() {
+        let (admin,_server,mut commands,_dir)=display_fixture().await;
+        let mut policy=crate::policy::Policy::default();policy.max_res="2160p".into();
+        let mut prefs=f50_server::clients::ScreenPrefs::default();prefs.ui_size="small".into();
+        let window=|w,h|f50_server::clients::Window{w,h,rw:w,rh:h,dpr:1.0};
+        admin.hub.set_display_spec(admin.spec_for(&prefs,Some(window(3664,1744)),&policy));
+        let current=admin.hub.display_spec().unwrap();
+        admin.hub.phone_active.store(true,Ordering::Release);
+        let mut candidate=admin.spec_for(&prefs,Some(window(3840,720)),&policy);
+        assert_ne!((candidate.width,candidate.height),(current.width,current.height),"exercise a new window aspect");
+        if f50_server::ultra::enabled() {
+            assert_ne!(candidate.width_mm,current.width_mm,"native height correction changes the small declaration for the new aspect");
+        }
+        candidate.fps=30;
+        assert!(admin.set_auto_spec(candidate));
+        assert_eq!(admin.hub.display_spec(),Some(f50_server::DisplaySpec{fps:30,..current}),"automatic FPS changes must not change the active pixel or physical dimensions");
+        assert!(matches!(commands.try_recv().unwrap(),f50_server::Control::EndSession));
+        assert!(!admin.set_auto_spec(candidate));
+        assert!(commands.try_recv().is_err(),"the same FPS decision cannot restart twice");
+    }
+    #[tokio::test]
+    async fn small_controls_survive_native_height_correction_without_changing_pixels() {
+        let (admin,_server,_commands,_dir)=display_fixture().await;
+        let mut policy=crate::policy::Policy::default();policy.max_res="2160p".into();
+        for (resolution,standard_mm,small_mm) in [
+            ("3664x1744",221,271),
+            ("1280x720",187,229),
+            ("800x480",180,220),
+            ("720x1280",180,220),
+            ("3840x240",600,600),
+        ] {
+            let mut prefs=f50_server::clients::ScreenPrefs::default();
+            prefs.quality="custom".into();prefs.resolution=resolution.into();
+            let standard=admin.spec_for(&prefs,None,&policy);
+            admin.hub.set_display_spec(standard);
+            let standard=admin.hub.display_spec().unwrap();
+            prefs.ui_size="small".into();
+            let small=admin.spec_for(&prefs,None,&policy);
+            admin.hub.set_display_spec(small);
+            let small=admin.hub.display_spec().unwrap();
+            let (standard_mm,small_mm)=if f50_server::ultra::enabled() {(standard_mm,small_mm)}else{(180,220)};
+            assert_eq!(standard.width_mm,standard_mm,"{resolution}: standard remains unchanged");
+            if standard_mm<600 {assert!(small.width_mm>standard.width_mm,"{resolution}: small controls must not collapse to standard");}
+            assert_eq!(small.width_mm,small_mm,"{resolution}: small must retain its existing relative scale after height correction");
+            assert_eq!(small,f50_server::DisplaySpec{width_mm:small_mm,..standard},"control size must not change pixels, codec, fps or input");
+            admin.hub.set_display_spec(small.native_layout());
+            assert_eq!(admin.hub.display_spec(),Some(small),"normalization must not repeatedly enlarge the declaration");
+            prefs.ui_size="std".into();
+            admin.hub.set_display_spec(admin.spec_for(&prefs,None,&policy));
+            assert_eq!(admin.hub.display_spec(),Some(standard),"returning to standard must not reuse the enlarged small declaration");
+            prefs.ui_size="large".into();
+            let large=admin.spec_for(&prefs,None,&policy).native_layout();
+            assert_eq!(large,f50_server::DisplaySpec{width_mm:150,..standard}.native_layout(),"large keeps the existing compatibility limit");
+        }
+    }
+    #[tokio::test]
     async fn small_and_tall_caps_never_fall_back_above_the_requested_size() {
         let (admin,_server,_commands,_dir)=display_fixture().await;
         let window=f50_server::clients::Window{w:1280,h:720,rw:1208,rh:720,dpr:1.0};
