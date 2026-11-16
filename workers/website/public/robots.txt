@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+Disallow: /updates/
+Sitemap: https://cowplay.hellowood.dev/sitemap.xml

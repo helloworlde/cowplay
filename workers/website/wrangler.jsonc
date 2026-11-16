@@ -1,0 +1,16 @@
+{
+  "name": "cowplay-website",
+  "compatibility_date": "2026-11-15",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    {
+      "pattern": "cowplay.hellowood.dev/*",
+      "zone_name": "hellowood.dev"
+    }
+  ],
+  "assets": {
+    "directory": "./public",
+    "not_found_handling": "404-page"
+  }
+}

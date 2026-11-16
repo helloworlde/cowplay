@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1b1b1f">
+  <meta name="description" content="CowPlay 的 CarPlay Ultra 将车辆信息与温度控制带入 CarPlay。查看功能界面与使用要求。">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:title" content="CarPlay Ultra · CowPlay">
+  <meta property="og:description" content="车辆信息与温控集成，查看功能界面与使用要求。">
+  <meta property="og:url" content="https://cowplay.hellowood.dev/ultra/">
+  <meta property="og:image" content="https://cowplay.hellowood.dev/screenshots/iphone16pro-ultra-climate.jpg">
+  <link rel="canonical" href="https://cowplay.hellowood.dev/ultra/">
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="apple-touch-icon" href="/icon.png">
+  <link rel="stylesheet" href="/styles.css">
+
+  <title>CarPlay Ultra · CowPlay</title>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到正文</a>
+  <header class="header wrap">
+    <a class="brand" href="/" aria-label="CowPlay 首页"><img src="/icon.png" width="48" height="48" alt=""><span>CowPlay</span></a>
+    <nav aria-label="主导航"><a href="/#features">功能</a><a href="/#install">安装</a><a href="/#requirements">要求</a><a href="/ultra/" aria-current="page">CarPlay Ultra</a></nav>
+    <a class="header-download" href="https://github.com/helloworlde/cowplay/releases">下载 <span aria-hidden="true">↗</span></a>
+  </header>
+
+
+  <main id="main">
+    <section class="ultra-page wrap" aria-labelledby="ultra-title">
+      <h1 id="ultra-title">CarPlay Ultra</h1>
+      <p class="ultra-intro">将车辆信息与温度控制，带入 CarPlay。</p>
+      <dl class="ultra-capabilities">
+        <div><dt>车辆信息</dt><dd>接入电量、剩余续航与四轮胎压，在 CarPlay 中查看。</dd></div>
+        <div><dt>空调与温度</dt><dd>空调开关与双区目标温度控制，需要车辆授权和当前会话许可。</dd></div>
+      </dl>
+      <figure class="ultra-preview"><img src="/screenshots/iphone16pro-ultra-climate.jpg" width="1826" height="869" alt="CarPlay Ultra 温控界面原始截图；灰色控件为不可用入口。" fetchpriority="high"></figure>
+      <p class="ultra-boundary">可用数据与操作取决于车辆数据接入、授权和当前会话；灰色控件为不可用入口。</p>
+    </section>
+    <section class="wrap section" aria-labelledby="scope-title">
+      <h2 id="scope-title">使用要求</h2>
+      <dl class="requirements-list ultra-requirements">
+        <div><dt>CarPlay 会话</dt><dd>iPhone 已连接 CowPlay，并在当前会话启用 Ultra。</dd></div>
+        <div><dt>车辆数据接入</dt><dd>接收端完成相应车辆连接与配对，提供所需车辆数据。</dd></div>
+        <div><dt>车辆授权</dt><dd>获得数据读取与控制权限；操作范围以车辆授予的权限为准。</dd></div>
+      </dl>
+      <a class="button button-secondary" href="/#install">安装 CowPlay <span aria-hidden="true">→</span></a>
+    </section>
+  </main>
+  <footer class="footer wrap"><span>CowPlay · GPL-3.0-only</span><span>Based on LIVI by Lasse Heitgres.</span></footer>
+</body>
+</html>
