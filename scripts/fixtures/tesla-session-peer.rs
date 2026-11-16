@@ -193,6 +193,7 @@ struct Peer {
     roles: Mutex<HashMap<Vec<u8>, u64>>,
     sessions: Mutex<HashSet<(Vec<u8>, u8)>>,
     hvac: AtomicBool,
+    temperatures: Mutex<(f32, f32)>,
     max_defrost: AtomicBool,
     hold_charge: AtomicBool,
     charge_held: AtomicBool,
@@ -313,11 +314,14 @@ impl Peer {
             } else if get.has(14) {
                 assert_eq!(role, 5, "tire reads keep the read-only identity");
                 self.tires.fetch_add(1, Ordering::SeqCst);
-                let mut state = vec![];
+                let mut state = b(1,&stamp());
                 for wheel in 0..4 {
                     state.extend(f(2 + wheel, 2.5f32.to_bits()));
                     state.extend(b(6 + wheel, &stamp()));
+                    state.extend(i(10+wheel,u64::from(wheel==0)));
+                    state.extend(i(14+wheel,0));
                 }
+                state.extend(f(18,2.8f32.to_bits()));state.extend(f(19,2.9f32.to_bits()));
                 join(vec![b(1, &[]), b(2, &b(19, &state))])
             } else if get.has(4) {
                 assert_eq!(role,5,"drive reads use the Monitor identity");
@@ -326,6 +330,7 @@ impl Peer {
             } else if get.has(3) {
                 assert!(role==3||role==5,"climate reads use Monitor or explicitly enrolled Driver");
                 if role==5 {self.monitor_climate.fetch_add(1,Ordering::SeqCst);} else {self.climate.fetch_add(1,Ordering::SeqCst);}
+                let (driver, passenger) = *self.temperatures.lock().unwrap();
                 join(vec![
                     b(1, &[]),
                     b(
@@ -336,8 +341,8 @@ impl Peer {
                                 i(110, u64::from(self.hvac.load(Ordering::SeqCst))),
                                 f(101, 24f32.to_bits()),
                                 f(102, 28f32.to_bits()),
-                                f(103, 21f32.to_bits()),
-                                f(104, 22f32.to_bits()),
+                                f(103, driver.to_bits()),
+                                f(104, passenger.to_bits()),
                                 f(111, 15f32.to_bits()),
                                 f(112, 28f32.to_bits()),
                                 b(33, &stamp()),
@@ -352,6 +357,15 @@ impl Peer {
                 self.controls.fetch_add(1, Ordering::SeqCst);
                 self.hvac
                     .store(action.nested(10).int(1) != 0, Ordering::SeqCst);
+                b(1, &[])
+            } else if action.has(14) {
+                assert_eq!(role, 3, "Monitor cannot change temperature");
+                let temperature = action.nested(14);
+                assert!(temperature.nested(5).has(3), "pinned official temperature level");
+                let (driver, passenger) = (f32::from_bits(temperature.fixed(6)), f32::from_bits(temperature.fixed(7)));
+                assert!((15.0..=28.0).contains(&driver) && (15.0..=28.0).contains(&passenger));
+                self.controls.fetch_add(1, Ordering::SeqCst);
+                *self.temperatures.lock().unwrap() = (driver, passenger);
                 b(1, &[])
             } else if action.has(12) {
                 assert_eq!(role,3,"Monitor cannot control maximum defrost");
@@ -560,6 +574,7 @@ async fn main() {
     let socket = dir.path().join("synthetic-bus");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let peer = Arc::new(Peer::default());
+    *peer.temperatures.lock().unwrap() = (21.0, 22.0);
     let remote = peer.clone();
     let name = Client::new(VIN, Identity::generate()).unwrap().local_name();
     let server = tokio::spawn(async move {
@@ -636,6 +651,10 @@ async fn main() {
     })
     .await;
     assert!(peer.drive.load(Ordering::SeqCst)>0&&peer.monitor_climate.load(Ordering::SeqCst)>0);
+    let observed=feed.snapshot();
+    assert_eq!(observed.last_readings["tire_hard_warning_0"].reading.value.as_bool(),Some(true));
+    assert_eq!(observed.last_readings["tire_soft_warning_0"].reading.value.as_bool(),Some(false));
+    assert!((observed.last_readings["recommended_tires_kpa_0"].reading.value.as_f64().unwrap()-280.0).abs()<0.001);
     assert!(!manager.status().climate.authorized,"Monitor readings do not grant Driver control");
     manager.command(Command::ClimatePair).await.unwrap();
     wait("Driver enrollment", || manager.status().climate.authorized).await;
@@ -700,6 +719,32 @@ async fn main() {
     manager.command(Command::ClimateCommand(f50_core::tesla::ClimateCommand::MaxDefrost{on:true})).await.unwrap();
     wait("maximum defrost ACK and real readback",||{let s=manager.status();s.climate.last_command_status=="confirmed"&&s.climate.state.as_ref().is_some_and(|s|s.defrost_mode==Some(f50_core::vehicle::DefrostMode::Max))}).await;
     assert_eq!(peer.controls.load(Ordering::SeqCst),2,"each requested control is sent once");
+    let context = feed.climate().context;
+    let (grant, _) = tokio::sync::watch::channel(Some(context));
+    for (zones, requested, expected) in [
+        ([true, false], (23.5, 22.0), (23.5, 22.0)),
+        ([false, true], (21.0, 24.5), (23.5, 24.5)),
+        ([true, true], (15.0, 28.0), (15.0, 28.0)),
+    ] {
+        let before = peer.controls.load(Ordering::SeqCst);
+        let reply = feed.request_climate(context, Some(f50_core::tesla::ClimateCommand::SetTemperature {
+            driver_celsius: requested.0, passenger_celsius: requested.1,
+        }), grant.subscribe(), zones).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(8), reply).await.unwrap().unwrap());
+        let state = manager.status().climate;
+        assert_eq!(state.last_command_status, "confirmed");
+        assert!(state.fresh);
+        let measured = state.state.unwrap();
+        assert_eq!((measured.driver_temp_celsius, measured.passenger_temp_celsius), (Some(expected.0), Some(expected.1)));
+        assert_eq!(*peer.temperatures.lock().unwrap(), expected);
+        assert_eq!(peer.controls.load(Ordering::SeqCst), before + 1, "a temperature command is transmitted once");
+    }
+    let before = peer.controls.load(Ordering::SeqCst);
+    let invalid = feed.request_climate(context, Some(f50_core::tesla::ClimateCommand::SetTemperature {
+        driver_celsius: 14.5, passenger_celsius: 22.0,
+    }), grant.subscribe(), [true; 2]).unwrap();
+    assert!(!tokio::time::timeout(Duration::from_secs(8), invalid).await.unwrap().unwrap());
+    assert_eq!(peer.controls.load(Ordering::SeqCst), before, "out-of-range temperature never reaches GATT");
     assert!(peer.climate.load(Ordering::SeqCst) >= 2);
     let charge = peer.charge.load(Ordering::SeqCst);
     wait("monitor continues", || {
@@ -727,6 +772,6 @@ async fn main() {
     server.abort();
     let _ = server.await;
     println!(
-        "PRODUCTION_TESLA_SESSION_PASSED monitor, Driver enrollment/authentication, one power and one maximum-defrost control, ACK, readback, continued monitor, one shared GATT link, explicit cleanup"
+        "PRODUCTION_TESLA_SESSION_PASSED monitor, Driver enrollment/authentication, power, maximum defrost, single/dual-zone temperature controls and range rejection, ACK, actual readback, continued monitor, one shared GATT link, explicit cleanup"
     );
 }

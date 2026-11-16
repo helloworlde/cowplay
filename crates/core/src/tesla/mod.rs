@@ -159,8 +159,9 @@ pub fn decode_state(category: Category, payload: &[u8], received_ms: u64) -> Res
         }
         Category::Tires => {
             let state = vehicle.nested(19)?.ok_or(Error::Malformed)?;
-            let mut tires = [None; 4];
-            for (n, tire) in tires.iter_mut().enumerate() {
+            let at = timestamp(state.nested(1)?)?;
+            let mut tires = crate::vehicle::TireReadings::default();
+            for (n, tire) in tires.pressures.iter_mut().enumerate() {
                 let value = state
                     .fixed(n as u32 + 2)?
                     .map(f32::from_bits)
@@ -173,6 +174,16 @@ pub fn decode_state(category: Category, payload: &[u8], received_ms: u64) -> Res
                 let clock_consistent =
                     sampled.is_some_and(|t| t <= received_ms && received_ms - t <= 120_000);
                 *tire = reading(value, sampled, clock_consistent);
+            }
+            for n in 0..4 {
+                let warning = |field| -> Result<Option<Reading<bool>>> {
+                    Ok(state.int(field)?.map(|value| Reading {value:value!=0,received_ms,sample_received_ms:received_ms,sampled_ms:at,sampled_time_trusted:at.is_some()}))
+                };
+                tires.hard_warning[n] = warning(n as u32+10)?;
+                tires.soft_warning[n] = warning(n as u32+14)?;
+            }
+            for (n, pressure) in tires.recommended_kpa.iter_mut().enumerate() {
+                *pressure = reading(state.fixed(n as u32+18)?.map(f32::from_bits).filter(|v|v.is_finite() && *v>0.0 && *v<=10.0).map(|v|f64::from(v)*100.0),at,at.is_some());
             }
             Ok(Update::Tires(tires))
         }

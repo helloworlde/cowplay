@@ -23,7 +23,7 @@ impl VehicleState {
         self.accessories.splice(before..before,accessories);
         self
     }
-    pub fn set_live_climate(&mut self, state: Option<&ClimateState>) -> Vec<(Lane, Vec<u8>)> {
+    pub fn set_live_climate(&mut self, state: Option<&ClimateState>, new_vehicle: bool) -> Vec<(Lane, Vec<u8>)> {
         let fields = [
             (521, state.and_then(|s| s.inside_temp_celsius).filter(|v| v.is_finite()).map(|v| Value::Real(f64::from(v)))),
             (MAX_DEFROST,state.and_then(|s|s.defrost_mode).map(|m|Value::Bool(m==f50_core::vehicle::DefrostMode::Max))),
@@ -57,7 +57,9 @@ impl VehicleState {
         for (iid, value) in fields {
             // Retain the control's selection when telemetry expires. Actual climate
             // remains unknown in the Feed; live_climate_write still requires it.
-            let value = if [HVAC_ON,MAX_DEFROST,519,533,520,534].contains(&iid) { value.or_else(|| self.values.get(&iid).cloned()) } else { value };
+            let value = if [HVAC_ON,MAX_DEFROST,519,533,520,534].contains(&iid) {
+                value.or_else(|| if new_vehicle {Some(match iid {HVAC_ON|MAX_DEFROST=>Value::Bool(false),519|533=>Value::Bool(true),_=>Value::Real(21.0)})} else {self.values.get(&iid).cloned()})
+            } else { value };
             for c in self
                 .accessories
                 .iter_mut()
@@ -69,7 +71,7 @@ impl VehicleState {
                 if [520, 534].contains(&iid) {
                     if let Some((a, b)) = range {
                         c.range = Some((f64::from(a), f64::from(b), 0.5));
-                    }
+                    } else if new_vehicle { c.range=Some((TEMPERATURE_LO,TEMPERATURE_HI,0.5)); }
                     // The phone constructs a numeric control from this metadata even
                     // offline. Keep its template/last valid range when readings expire;
                     // it is not a measured temperature or permission to send a command.
@@ -86,7 +88,7 @@ impl VehicleState {
     pub fn live_climate_write(
         message: &[u8],
         current: Option<&ClimateState>,
-    ) -> Option<(Option<i64>, Result<ClimateCommand, ()>, bool)> {
+    ) -> Option<(Option<i64>, Result<ClimateCommand, ()>, bool, [bool; 2])> {
         let request = live_request(message)?;
         if request.get("command").and_then(Value::as_str) != Some("writeRequest") {
             return None;
@@ -164,7 +166,8 @@ impl VehicleState {
         })();
         // Scope follows the requested characteristic even when its current
         // measurement is absent and command construction fails.
-        Some((transaction, command, written.iter().any(|(id,_)| id.as_int()==Some(MAX_DEFROST))))
+        let zones = [520, 534].map(|zone| written.iter().any(|(id, _)| id.as_int() == Some(zone)));
+        Some((transaction, command, written.iter().any(|(id,_)| id.as_int()==Some(MAX_DEFROST)), zones))
     }
     pub fn live_climate_response(message: &[u8], success: bool) -> Vec<u8> {
         let request = live_request(message).unwrap();

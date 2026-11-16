@@ -202,7 +202,7 @@ async fn drive(
     let mut bootstrap = Bootstrap::new(false, 0).map_err(|e| format!("iAP2 start: {e:?}"))?;
     let mut vehicle_updates=hub.vehicle.subscribe();
     let vehicle=hub.vehicle.snapshot();
-    bootstrap.set_vehicle(vehicle.enabled,vehicle.values,0).map_err(|e|format!("iAP2 vehicle: {e:?}"))?;
+    bootstrap.set_vehicle(vehicle.enabled || !vehicle.last_readings.is_empty(),vehicle.carplay_values(),0).map_err(|e|format!("iAP2 vehicle: {e:?}"))?;
     let mut stage = bootstrap.stage();
     let mut carplay_available = None;
     f50_server::diag_echo!(Info, "iap2", "IAP2_STAGE {stage}");
@@ -262,7 +262,7 @@ async fn drive(
             result=vehicle_updates.changed()=>{
                 if result.is_err(){break;}
                 let vehicle=vehicle_updates.borrow_and_update().clone();
-                bootstrap.set_vehicle(vehicle.enabled,vehicle.values,started.elapsed().as_millis() as u64).map_err(|e|format!("iAP2 vehicle: {e:?}"))?;
+                bootstrap.set_vehicle(vehicle.enabled || !vehicle.last_readings.is_empty(),vehicle.carplay_values(),started.elapsed().as_millis() as u64).map_err(|e|format!("iAP2 vehicle: {e:?}"))?;
             },
             _=phone_changes.changed()=>{if !hub.phones.is_current(selection){break}},
             result=read(&fd,&mut buffer)=>{let n=result?;if n==0{break}bootstrap.feed(&buffer[..n],endpoint,identity,started.elapsed().as_millis() as u64).map_err(|e|format!("iAP2: {e:?}"))?;},

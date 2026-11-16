@@ -68,9 +68,9 @@ try{
  assert.equal(await b.evaluate("document.querySelector('#tesla-climate-on').disabled&&document.querySelector('#tesla-ultra-allow').disabled"),true,'Monitor temperatures never unlock control');
  for(const key of ['speed_kph','gear','power_kw'])state.vehicle.telemetry[key].sampled_ms=Date.now()-11000;
  state.vehicle.telemetry.climate.sampled_ms=null;await click('#tesla-refresh');
- await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-7').textContent.includes('过期')&&document.querySelector('#tesla-reading-10').textContent.includes('采样时间未知')"),'stale speed and unknown temperature sample hidden');
- assert.doesNotMatch(await b.evaluate("document.querySelector('#tesla-reading-7').textContent"),/97.4/);assert.match(await b.evaluate("document.querySelector('#tesla-reading-6').textContent"),/12345.6/,'drive fields expire independently');
- state.vehicle.values.speed_kph=0;state.vehicle.telemetry.speed_kph=reading(0);await click('#tesla-refresh');await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-7').textContent==='0.0 km/h'"),'real zero speed is displayed');
+ await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-7').textContent.includes('过期')&&document.querySelector('#tesla-reading-10').textContent.includes('采样时间未知')"),'stale speed and unknown temperature sample retain values and times');
+ assert.match(await b.evaluate("document.querySelector('#tesla-reading-7').textContent"),/97.4.*过期.*最后更新/);assert.match(await b.evaluate("document.querySelector('#tesla-reading-6').textContent"),/12345.6/,'drive fields expire independently');
+ state.vehicle.values.speed_kph=0;state.vehicle.telemetry.speed_kph=reading(0);await click('#tesla-refresh');await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-7').firstChild.textContent==='0.0 km/h'"),'real zero speed is displayed');
  monitorReadings();await click('#tesla-refresh');
  assert.equal(calls.filter(x=>x.method==='tesla_connect').length,connectsBeforePairing,'pair completion must not send another Connect');
  await click('#tesla-panel-pair');await b.wait(()=>b.evaluate("document.querySelector('#tesla-pair-done').textContent==='完成，查看车辆'"),'durable pairing result keeps the completion action');

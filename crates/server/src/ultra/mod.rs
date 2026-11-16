@@ -5,7 +5,7 @@ pub use crate::vehicle as feed;
 
 use f50_core::{bplist, crypto::{derive, ControlCipher}};
 use livi::vehicle_state::{Lane, VehicleState};
-use std::{collections::BTreeMap, io, net::IpAddr, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{collections::BTreeMap, io, net::IpAddr, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::{mpsc, oneshot, watch}};
 use f50_core::vehicle::ClimateCommand;
 
@@ -30,6 +30,7 @@ fn live_vehicle() -> VehicleState {
 
 pub struct Probe {
     state: Mutex<VehicleState>,
+    display_context: AtomicU64,
     outgoing: Mutex<BTreeMap<u8, mpsc::Sender<Vec<u8>>>>,
     feed:Arc<feed::Feed>,
     native: watch::Sender<Option<u64>>,
@@ -75,12 +76,14 @@ impl Probe {
         Self::with_feed(feed::Feed::new())
     }
     pub fn with_feed(feed:Arc<feed::Feed>)->Arc<Self>{
-        let mut state=live_vehicle();state.set_live_values(&feed.snapshot().values);
+        let mut state=live_vehicle();
         let snapshot = feed.snapshot();
-        let controlled = feed.climate();
-        state.set_live_climate(display_climate(&snapshot, &controlled));
+        let displayed=snapshot.carplay_values();
+        state.set_live_values(&displayed,snapshot.values.tires_kpa.map(|v|v.is_some()));
+        state.set_live_climate(displayed.climate.as_ref(),true);
+        state.set_live_readings(&snapshot);
         let (native, _) = watch::channel(None);
-        Arc::new(Self {state:Mutex::new(state),outgoing:Mutex::new(BTreeMap::new()),feed,native,native_defrost:Mutex::new(false),native_busy:Arc::new(AtomicBool::new(false)),native_read_busy:Arc::new(AtomicBool::new(false)),native_replies:Mutex::new(BTreeMap::new()),climate_feedback:Mutex::new((0,0,""))})
+        Arc::new(Self {state:Mutex::new(state),display_context:AtomicU64::new(snapshot.display_context),outgoing:Mutex::new(BTreeMap::new()),feed,native,native_defrost:Mutex::new(false),native_busy:Arc::new(AtomicBool::new(false)),native_read_busy:Arc::new(AtomicBool::new(false)),native_replies:Mutex::new(BTreeMap::new()),climate_feedback:Mutex::new((0,0,""))})
     }
     pub fn climate_control(&self) -> serde_json::Value {
         let snapshot = self.feed.climate();
@@ -111,14 +114,16 @@ impl Probe {
         Ok(())
     }
     fn refresh(&self)->io::Result<()> {
-        let mut state=self.state.lock().unwrap();let snapshot=self.feed.snapshot();let mut updates=state.set_live_values(&snapshot.values);
+        let mut state=self.state.lock().unwrap();let snapshot=self.feed.snapshot();let displayed=snapshot.carplay_values();let mut updates=state.set_live_values(&displayed,snapshot.values.tires_kpa.map(|v|v.is_some()));
         let climate = self.feed.climate();
         let revoked = self.native.borrow().is_some_and(|context| context != climate.context);
         if revoked { self.revoke_climate_control(); }
-        updates.extend(state.set_live_climate(display_climate(&snapshot, &climate)));
+        let new_vehicle=self.display_context.swap(snapshot.display_context,Ordering::AcqRel)!=snapshot.display_context;
+        updates.extend(state.set_live_climate(displayed.climate.as_ref(),new_vehicle));
+        updates.extend(state.set_live_readings(&snapshot));
         let valid=usize::from(snapshot.values.soc_pct.is_some())+usize::from(snapshot.values.range_km.is_some())+snapshot.values.tires_kpa.iter().filter(|v|v.is_some()).count()+usize::from(snapshot.values.odometer_km.is_some())+usize::from(snapshot.values.power_kw.is_some());
         let phase=match snapshot.phase {"connecting"=>"寻找车辆","authorizing"=>"验证车辆授权","not_authorized"=>"车辆尚未授权本机公钥","configuration_error"=>"配置或密钥不可用","private_bus_unavailable"=>"私有蓝牙服务不可用","ble_scan_failed"=>"未发现车辆或扫描不可用","ble_connect_failed"=>"车辆蓝牙连接失败","ble_gatt_failed"=>"车辆数据通道不可用","authorization_failed"=>"车辆授权验证失败","charge_read_failed"=>"电量与续航读取失败","tire_read_failed"=>"胎压读取失败","cleanup_failed"=>"数据通道释放未确认，已停止重试","read_attempts_exhausted"=>"读取次数已耗尽，请重试","stopped"=>"读取已停止",_=>"车辆未连接"};
-        let status=if !snapshot.enabled {"未配置车辆；没有实时读数".to_owned()}else if !snapshot.connected {format!("{phase}；旧读数已失效")}else{format!("已连接车辆；有效仪表读数 {valid}/8；{}；舱温来自共用传感器",match snapshot.phase {"charge_paused"=>"电量与续航暂不可用，退避后重试","tires_paused"=>"胎压暂不可用，退避后重试","drive_paused"=>"行驶数据暂不可用，退避后重试","climate_read_paused"=>"温度暂不可用，退避后重试","reads_degraded"=>"部分读数暂不可用，退避后重试","reads_paused"=>"读取暂不可用，退避后重试",_=>"缺失、采样年龄未知或过期值不可用"})};
+        let status=if !snapshot.connected {format!("{phase}；保留最后读数，更新时间见各项车辆信息")}else{format!("已连接车辆；新鲜仪表读数 {valid}/8；保留过期值，更新时间见各项车辆信息；舱温来自共用传感器")};
         updates.extend(state.set_data_status(&status));
         let outgoing=self.outgoing.lock().unwrap();
         for (lane,message) in updates {if let Some(sender)=outgoing.get(&if lane==Lane::High {0}else{1}).or_else(||outgoing.get(&1)).or_else(||outgoing.get(&0)) {sender.try_send(message).map_err(failure)?;}}
@@ -179,7 +184,7 @@ impl Probe {
     fn send(&self, lane: u8, message: Vec<u8>) -> io::Result<()> {
         self.outgoing.lock().unwrap().get(&lane).ok_or_else(||failure("Ultra reply channel missing"))?.try_send(message).map_err(failure)
     }
-    fn start_native(&self, context: u64, grant: watch::Receiver<Option<u64>>, command: Option<ClimateCommand>, request: Option<(i64, Vec<u8>)>) -> Option<NativePending> {
+    fn start_native(&self, context: u64, grant: watch::Receiver<Option<u64>>, command: Option<ClimateCommand>, request: Option<(i64, Vec<u8>)>, temperature_zones: [bool; 2]) -> Option<NativePending> {
         // One user write may wait behind one telemetry read. Separate ownership
         // keeps a background refresh from rejecting a temperature press.
         let busy = if command.is_some() { &self.native_busy } else {
@@ -187,7 +192,7 @@ impl Probe {
             &self.native_read_busy
         };
         if busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() { return None; }
-        match self.feed.request_climate(context,command,grant.clone()) {
+        match self.feed.request_climate(context,command,grant.clone(),temperature_zones) {
             Some(reply) => Some(NativePending { request,reply,context,deadline:tokio::time::Instant::now()+Duration::from_secs(45),grant,busy:busy.clone() }),
             None => { busy.store(false,Ordering::Release); None }
         }
@@ -199,8 +204,8 @@ impl Probe {
         // A Monitor measurement may be newer than the Driver readback. Use the
         // same snapshot that is shown when preserving an unchanged zone, while
         // still requiring fresh Driver authorization before constructing control.
-        let current = climate.current().and_then(|_| display_climate(&snapshot, &climate));
-        let Some((transaction, command, defrost_requested)) = VehicleState::live_climate_write(body,current) else { return Ok(None); };
+        let current = climate.current().and_then(|_| climate.displayed(&snapshot));
+        let Some((transaction, command, defrost_requested, zones)) = VehicleState::live_climate_write(body,current) else { return Ok(None); };
         let defrost_denied=defrost_requested&&!*self.native_defrost.lock().unwrap();
         if !defrost_denied && *grant.borrow() == Some(climate.context) && !grant.has_changed().unwrap_or(true) {
             if let Some(id) = transaction {
@@ -211,7 +216,7 @@ impl Probe {
                 }
                 if let (Ok(command),true) = (command,cache.len() < 256) {
                     drop(cache);
-                    if let Some(pending) = self.start_native(climate.context,grant,Some(command),Some((id,body.to_vec()))) {
+                    if let Some(pending) = self.start_native(climate.context,grant,Some(command),Some((id,body.to_vec())),zones) {
                         self.native_replies.lock().unwrap().insert(id,(climate.context,body.to_vec(),VehicleState::live_climate_response(body,false)));
                         return Ok(Some(Some(pending)));
                     }
@@ -225,6 +230,8 @@ impl Probe {
             else { "车辆未连接，操作未发送；当前为温控预设" }
         } else if *self.native.borrow() != Some(climate.context) {
             "温控未授权，请在车辆管理中允许本次会话"
+        } else if self.native_replies.lock().unwrap().len() >= 256 {
+            "本次会话温控事务已达上限，请重新连接 CarPlay 后授权"
         } else {
             "温控操作未执行，请检查车辆状态或等待当前操作完成"
         });
@@ -244,21 +251,12 @@ impl Probe {
         };
         if let Some((id,body)) = pending.request.take() {
             if !confirmed { self.climate_notice("车辆未确认本次温控操作，请检查连接后重试"); }
+            else if self.feed.climate().current().is_none() { self.climate_notice("车辆已确认温控命令，状态读回失败，请刷新核对"); }
             let response = VehicleState::live_climate_response(&body,confirmed);
             self.native_replies.lock().unwrap().insert(id,(pending.context,body,response.clone()));
             self.send(lane,response)?;
         }
         self.refresh()
-    }
-}
-
-// Displaying read-only Monitor data never grants Driver or native command access.
-fn display_climate<'a>(snapshot: &'a feed::Snapshot, controlled: &'a feed::ClimateSnapshot) -> Option<&'a f50_core::vehicle::ClimateState> {
-    let monitor = snapshot.values.climate.as_ref();
-    let driver = controlled.current();
-    match (monitor, driver) {
-        (Some(a), Some(b)) => Some(if a.sampled_ms > b.sampled_ms { a } else { b }),
-        (a, b) => a.or(b),
     }
 }
 
@@ -311,7 +309,7 @@ async fn duplex(socket: TcpStream, mut cipher: ControlCipher, probe: Arc<Probe>,
                 probe.refresh()?;
                 let climate=probe.feed.climate();
                 if pending.is_none() && reading.is_none() && *probe.native.borrow() == Some(climate.context) && climate.received_ms.is_none_or(|at| feed::now_ms().saturating_sub(at)>=10_000) {
-                    reading=probe.start_native(climate.context,probe.native.subscribe(),None,None);
+                    reading=probe.start_native(climate.context,probe.native.subscribe(),None,None,[false;2]);
                 }
             }
             result=async { match pending.as_mut() { Some(p)=>tokio::time::timeout_at(p.deadline,&mut p.reply).await.unwrap_or(Ok(false)), None=>std::future::pending().await } }=>{

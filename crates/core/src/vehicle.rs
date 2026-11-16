@@ -91,6 +91,9 @@ pub struct Telemetry {
     pub range_km: Option<Reading>,
     pub charging: Option<Reading<ChargingState>>,
     pub tires_kpa: [Option<Reading>; 4],
+    pub tire_hard_warning: [Option<Reading<bool>>; 4],
+    pub tire_soft_warning: [Option<Reading<bool>>; 4],
+    pub recommended_tires_kpa: [Option<Reading>; 2],
     pub speed_kph: Option<Reading>,
     pub power_kw: Option<Reading>,
     pub odometer_km: Option<Reading>,
@@ -139,17 +142,27 @@ impl Telemetry {
             }
             Update::Climate(climate) => self.climate = Some(climate),
             Update::Tires(mut tires) => {
-                for (new, old) in tires.iter_mut().zip(self.tires_kpa) {
+                for (new, old) in tires.pressures.iter_mut().zip(self.tires_kpa) {
                     if let (Some(new), Some(old)) = (new, old) {
                         if new.value == old.value && new.sampled_ms == old.sampled_ms {
                             new.sample_received_ms = old.sample_received_ms;
                         }
                     }
                 }
-                self.tires_kpa = tires;
+                self.tires_kpa = tires.pressures;
+                self.tire_hard_warning = tires.hard_warning;
+                self.tire_soft_warning = tires.soft_warning;
+                self.recommended_tires_kpa = tires.recommended_kpa;
             }
         }
     }
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TireReadings {
+    pub pressures: [Option<Reading>; 4],
+    pub hard_warning: [Option<Reading<bool>>; 4],
+    pub soft_warning: [Option<Reading<bool>>; 4],
+    pub recommended_kpa: [Option<Reading>; 2],
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Update {
@@ -158,7 +171,7 @@ pub enum Update {
         range_km: Option<Reading>,
         charging: Option<Reading<ChargingState>>,
     },
-    Tires([Option<Reading>; 4]),
+    Tires(TireReadings),
     Drive {
         speed_kph: Option<Reading>,
         power_kw: Option<Reading>,

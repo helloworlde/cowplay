@@ -1,2 +1,2 @@
-export const BUILD_ID = "cowplay-0.0.2-r39-native-size-20261115";
+export const BUILD_ID = "cowplay-0.0.2-r40-tesla-readings-20261116";
 export const PROTOCOL = 10;

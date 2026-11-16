@@ -2,6 +2,8 @@
 use f50_core::vehicle::{Category, ClimateCommand, ClimateState, Telemetry, Update, Values};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot, watch};
+mod readings;
+pub use readings::{DisplayReading,FIELDS,GROUPS};
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct ClimateSnapshot {
@@ -14,10 +16,17 @@ impl ClimateSnapshot {
     pub fn current(&self) -> Option<&ClimateState> {
         self.state.as_ref().filter(|s| self.authorized && self.received_ms.is_some_and(|at| s.fresh(at, now_ms())))
     }
+    pub fn displayed<'a>(&'a self, snapshot: &'a Snapshot) -> Option<&'a ClimateState> {
+        match (snapshot.values.climate.as_ref(), self.current()) {
+            (Some(a), Some(b)) => Some(if a.sampled_ms > b.sampled_ms || a.sampled_ms==b.sampled_ms && snapshot.telemetry.climate.is_some_and(|r|Some(r.received_ms)>self.received_ms) { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
 }
 pub struct ClimateRequest {
     pub context: u64,
     pub command: Option<ClimateCommand>,
+    pub temperature_zones: [bool; 2],
     pub grant: watch::Receiver<Option<u64>>,
     pub reply: oneshot::Sender<bool>,
 }
@@ -33,6 +42,11 @@ pub struct Snapshot {
     pub phase: &'static str,
     pub telemetry: Telemetry,
     pub values: Values,
+    #[serde(skip)]
+    pub display_context: u64,
+    pub last_readings: std::collections::BTreeMap<String,DisplayReading>,
+    #[serde(skip)]
+    last_charging: Option<f50_core::vehicle::Reading<f50_core::vehicle::ChargingState>>,
     pub updated_ms: u64,
 }
 struct State {
@@ -61,6 +75,9 @@ impl Feed {
             phase: "unconfigured",
             telemetry: Telemetry::default(),
             values: Values::default(),
+            display_context: 0,
+            last_readings: Default::default(),
+            last_charging: None,
             updated_ms: now_ms(),
         };
         let (changed, _) = watch::channel(snapshot.clone());
@@ -88,16 +105,19 @@ impl Feed {
             if s.authorized == authorized && s.state == state && s.received_ms == received_ms { return false; }
             s.authorized = authorized; s.state = state; s.received_ms = received_ms; true
         });
+        if let Some((value,at))=state.zip(received_ms) {
+            self.modify(|s|s.snapshot.remember_climate(f50_core::vehicle::Reading {value,received_ms:at,sample_received_ms:at,sampled_ms:value.sampled_ms,sampled_time_trusted:value.sampled_ms.is_some()}));
+        }
     }
     pub fn reset_climate(&self) {
         self.climate.send_modify(|s| *s = ClimateSnapshot { context: s.context.wrapping_add(1), ..Default::default() });
     }
     pub fn take_climate_requests(&self) -> Option<mpsc::Receiver<ClimateRequest>> { self.climate_receiver.lock().unwrap().take() }
-    pub fn request_climate(&self, context: u64, command: Option<ClimateCommand>, grant: watch::Receiver<Option<u64>>) -> Option<oneshot::Receiver<bool>> {
+    pub fn request_climate(&self, context: u64, command: Option<ClimateCommand>, grant: watch::Receiver<Option<u64>>, temperature_zones: [bool; 2]) -> Option<oneshot::Receiver<bool>> {
         let snapshot = self.climate();
         if snapshot.context != context || *grant.borrow() != Some(context) || grant.has_changed().unwrap_or(true) || !snapshot.authorized || (command.is_some() && snapshot.current().is_none()) { return None; }
         let (reply, receiver) = oneshot::channel();
-        self.climate_requests.try_send(ClimateRequest { context, command, grant, reply }).ok()?;
+        self.climate_requests.try_send(ClimateRequest { context, command, temperature_zones, grant, reply }).ok()?;
         Some(receiver)
     }
     pub fn snapshot(&self) -> Snapshot {
@@ -118,9 +138,15 @@ impl Feed {
     pub fn reset(&self) {
         self.modify(|s| {
             s.snapshot.telemetry = Telemetry::default();
+            s.snapshot.last_readings.clear();
+            s.snapshot.display_context=s.snapshot.display_context.wrapping_add(1);
+            s.snapshot.last_charging=None;
             s.paused = [false; 4];
             s.current = [false; 4];
         });
+    }
+    pub fn invalidate(&self) {
+        self.modify(|s| {s.snapshot.telemetry=Telemetry::default();s.paused=[false;4];s.current=[false;4];});
     }
     pub fn status(&self, enabled: bool, connected: bool, phase: &'static str) {
         self.modify(|s| {
@@ -138,6 +164,8 @@ impl Feed {
             s.current[index] = s.snapshot.connected;
             s.paused[index] = false;
             s.snapshot.telemetry.apply(update);
+            let telemetry=s.snapshot.telemetry.clone();
+            s.snapshot.remember(&telemetry);
             s.snapshot.phase = "reading";
         });
     }
@@ -148,7 +176,7 @@ impl Feed {
             s.paused[category.index()] = paused;
             match category {
                 Category::Charge => { s.snapshot.telemetry.soc_pct = None; s.snapshot.telemetry.range_km = None; s.snapshot.telemetry.charging = None; }
-                Category::Tires => { s.snapshot.telemetry.tires_kpa = [None;4]; }
+                Category::Tires => { s.snapshot.telemetry.tires_kpa = [None;4];s.snapshot.telemetry.tire_hard_warning=[None;4];s.snapshot.telemetry.tire_soft_warning=[None;4];s.snapshot.telemetry.recommended_tires_kpa=[None;2]; }
                 Category::Drive => { s.snapshot.telemetry.speed_kph = None; s.snapshot.telemetry.power_kw = None; s.snapshot.telemetry.odometer_km = None; s.snapshot.telemetry.gear = None; }
                 Category::Climate => { s.snapshot.telemetry.climate = None; }
             }
@@ -192,6 +220,8 @@ impl Feed {
             || state.snapshot.phase != before.phase
             || state.snapshot.values != before.values
             || state.snapshot.telemetry != before.telemetry
+            || state.snapshot.last_readings != before.last_readings
+            || state.snapshot.display_context != before.display_context
         {
             state.snapshot.updated_ms = now_ms();
             self.changed.send_replace(state.snapshot.clone());
@@ -221,7 +251,7 @@ mod tests {
             range_km: Some(reading(320.0)),
             charging: None,
         });
-        feed.apply(Update::Tires([Some(reading(250.0)); 4]));
+        feed.apply(Update::Tires(f50_core::vehicle::TireReadings{pressures:[Some(reading(250.0));4],..Default::default()}));
         let drive = || Update::Drive {speed_kph:Some(reading(0.0)),power_kw:Some(reading(-10.0)),odometer_km:Some(reading(12345.0)),gear:Some(reading(f50_core::vehicle::Gear::P))};
         // A typed gear reading shares the same timestamp policy as numeric readings.
         feed.apply(drive());
@@ -245,7 +275,7 @@ mod tests {
         feed.apply(drive());assert_eq!(feed.snapshot().values.power_kw,Some(-10.0));
         feed.read_failed(Category::Drive,true);
         assert_eq!(feed.snapshot().values.odometer_km,None);assert_eq!(feed.snapshot().values.soc_pct,Some(69.0));
-        feed.apply(Update::Tires([Some(reading(251.0)); 4]));
+        feed.apply(Update::Tires(f50_core::vehicle::TireReadings{pressures:[Some(reading(251.0));4],..Default::default()}));
         assert_eq!(feed.snapshot().values.tires_kpa, [Some(251.0); 4]);
         feed.reset();
         assert_eq!(feed.snapshot().telemetry, Telemetry::default());

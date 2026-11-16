@@ -1294,7 +1294,7 @@ async fn iap_tunnel(
     let start = Instant::now();
     let mut bootstrap = bounded(f50_core::bootstrap::Bootstrap::new(true, 0))?;
     let mut vehicle_updates=vehicle.subscribe();
-    let initial=vehicle.snapshot();bounded(bootstrap.set_vehicle(initial.enabled,initial.values,0))?;
+    let initial=vehicle.snapshot();bounded(bootstrap.set_vehicle(initial.enabled || !initial.last_readings.is_empty(),initial.carplay_values(),0))?;
     let mut decoder = f50_core::tunnel::Tunnel::new(key);
     let mut buffer = [0; 16384];
     loop {
@@ -1311,7 +1311,7 @@ async fn iap_tunnel(
             .map(|d| Duration::from_millis(d.saturating_sub(now)))
             .unwrap_or(Duration::from_secs(30));
         tokio::select! {
-         update=vehicle_updates.changed()=>{update.map_err(err)?;let snapshot=vehicle_updates.borrow_and_update().clone();bounded(bootstrap.set_vehicle(snapshot.enabled,snapshot.values,start.elapsed().as_millis() as u64))?;},
+         update=vehicle_updates.changed()=>{update.map_err(err)?;let snapshot=vehicle_updates.borrow_and_update().clone();bounded(bootstrap.set_vehicle(snapshot.enabled || !snapshot.last_readings.is_empty(),snapshot.carplay_values(),start.elapsed().as_millis() as u64))?;},
          n=socket.read(&mut buffer)=>{let n=n?;if n==0{return Err(err("iAP tunnel EOF"))}let now=start.elapsed().as_millis() as u64;bounded(decoder.feed(&buffer[..n],|bytes|{for part in bytes.chunks(65535){bootstrap.feed(part,endpoint,credentials.mfi.as_ref(),now).inspect_err(|e|crate::diag_echo!(Warn, "carplay", "tunnel_bootstrap={e:?} stage={}",bootstrap.stage()))?;}Ok(())}))?;},
          _=tokio::time::sleep(wait)=>{bounded(bootstrap.advance(start.elapsed().as_millis() as u64))?;}
         }

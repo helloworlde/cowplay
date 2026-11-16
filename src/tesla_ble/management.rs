@@ -329,16 +329,19 @@ impl Manager {
                 // A native write waits for the in-flight native read and cleanup.
                 request = climate_requests.recv(), if native.is_none() => {
                     let Some(request) = request else { break; };
-                    let command = request.command.map_or(Command::ClimateQuery, Command::ClimateCommand);
+                    let Ok(command) = self.native_command(&request) else { let _ = request.reply.send(false); continue; };
                     if !request.valid(self.feed.climate().context)
                         || active.as_ref().is_some_and(|a| a.operation != Operation::Poll)
                         || self.validate_command(&command).is_err()
                         || self.state.lock().unwrap().disconnected { let _ = request.reply.send(false); continue; }
                     if self.handoff_active(&mut active).await.is_err() { let _ = request.reply.send(false); continue; }
+                    let Ok(command) = self.native_command(&request) else {
+                        let _ = request.reply.send(false); self.resume(&mut active, &runner); continue;
+                    };
                     if !request.valid(self.feed.climate().context) || self.validate_command(&command).is_err() {
                         let _ = request.reply.send(false); self.resume(&mut active, &runner); continue;
                     }
-                    let operation = request.command.map_or(Operation::ClimateQuery, Operation::ClimateCommand);
+                    let operation = match command { Command::ClimateCommand(command) => Operation::ClimateCommand(command), _ => Operation::ClimateQuery };
                     self.start(operation, &mut active, &runner);
                     native = Some(request);
                 }
@@ -420,6 +423,7 @@ impl Manager {
                 {
                     s.climate = climate;
                     self.feed.reset_climate();
+                    if changed { self.feed.reset(); }
                 }
                 s.saved = saved;
                 s.fingerprint = fingerprint;
@@ -476,7 +480,7 @@ impl Manager {
             return;
         }
         let retained = self.sessions.retained();
-        if !retained { self.feed.reset(); }
+        if !retained { self.feed.invalidate(); }
         let pairing = matches!(operation, Operation::Pair | Operation::ClimatePair);
         s.phase = pairing.then_some("pairing");
         s.deadline = pairing.then(|| now_ms().saturating_add(PAIR_WINDOW.as_millis() as u64));
@@ -545,7 +549,13 @@ impl Manager {
     }
     pub(crate) fn cleanup_error(&self) -> std::result::Result<(), String> {
         self.feed.reset_climate();
-        self.state.lock().unwrap().cleanup_failed = true;
+        {
+            let mut s=self.state.lock().unwrap();
+            s.cleanup_failed=true;
+            s.climate.clear_reading();
+            s.climate.phase="failed";
+            if s.climate.last_command_status=="pending" {s.climate.last_command_status="unconfirmed";}
+        }
         self.phase("cleanup_failed", "failed");
         Err("Tesla连接清理未确认；已停止后续连接，请检查服务状态".into())
     }
@@ -600,7 +610,7 @@ impl Manager {
                 if success {
                     if let Some(state) = reading { s.climate.state = Some(state); s.climate.received_ms = Some(now_ms()); }
                     else { s.climate.clear_reading(); s.climate.phase = "readback_failed"; }
-                }
+                } else { s.climate.clear_reading(); }
             }
             Operation::ClimateQuery => {
                 if let Some(state) = reading {
@@ -672,8 +682,10 @@ impl Manager {
         if matches!(command, Command::Configure { .. } | Command::Connect | Command::Disconnect | Command::Pair | Command::Cancel | Command::ClimatePair) {
             self.feed.reset_climate();
         }
-        if matches!(operation, Some(Operation::ClimateCommand(_))) && self.state.lock().unwrap().climate.last_command_status != "confirmed" {
-            self.state.lock().unwrap().climate.last_command_status = "unconfirmed";
+        if matches!(operation, Some(Operation::ClimateCommand(_))) {
+            let mut s=self.state.lock().unwrap();
+            if s.climate.last_command_status != "confirmed" { s.climate.last_command_status = "unconfirmed"; }
+            s.climate.clear_reading();
         }
         match command {
             Command::Configure { vin, enabled } => {
@@ -690,6 +702,7 @@ impl Manager {
                 validate_vin(&vin)?;
                 private_directory(&self.directory)?;
                 let current = self.state.lock().unwrap().saved.clone();
+                let same_vehicle = current.as_ref().is_some_and(|s|s.vin==vin);
                 let previous = current.filter(|s| s.vin == vin).map(|s| s.private_key);
                 let key = previous.clone().unwrap_or_else(|| {
                     self.directory
@@ -736,7 +749,7 @@ impl Manager {
                     s.pairing = "idle";
                     s.deadline = None;
                 }
-                self.feed.reset();
+                if same_vehicle { self.feed.invalidate(); } else { self.feed.reset(); }
                 self.start(Operation::Poll, active, runner);
             }
             Command::Connect => {
@@ -832,6 +845,22 @@ impl Manager {
             }
         }
         Ok(())
+    }
+    fn native_command(&self, request: &f50_server::vehicle::ClimateRequest) -> std::result::Result<Command, String> {
+        let Some(mut command) = request.command else { return Ok(Command::ClimateQuery); };
+        if let ClimateCommand::SetTemperature { driver_celsius, passenger_celsius } = &mut command {
+            let climate = self.feed.climate();
+            let snapshot = self.feed.snapshot();
+            let current = climate.current().and_then(|_| climate.displayed(&snapshot))
+                .ok_or("空调数据未确认新鲜；请先刷新车辆数据")?;
+            if !request.temperature_zones[0] {
+                *driver_celsius = current.driver_temp_celsius.ok_or("驾驶位温度未知；请先刷新空调数据")?;
+            }
+            if !request.temperature_zones[1] {
+                *passenger_celsius = current.passenger_temp_celsius.ok_or("副驾温度未知；请先刷新空调数据")?;
+            }
+        }
+        Ok(Command::ClimateCommand(command))
     }
     fn validate_command(&self, command: &Command) -> std::result::Result<(), String> {
         if !matches!(

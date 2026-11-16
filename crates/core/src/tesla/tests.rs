@@ -106,7 +106,8 @@ fn only_read_queries_units_presence_and_per_wheel_times() {
         2000,
     )
     .unwrap();
-    if let Update::Tires(values) = update {
+    if let Update::Tires(tires) = update {
+        let values=tires.pressures;
         assert_eq!(values[0].unwrap().value, 250.0);
         assert_eq!(values[0].unwrap().sampled_ms, Some(1000));
         assert!(values[1].is_none());
@@ -181,6 +182,25 @@ fn old_or_unknown_tpms_measurement_time_is_not_relabelled_real_time() {
             "last-known sample remains available in diagnostic state"
         );
     }
+}
+
+#[test]
+fn tpms_warning_presence_cold_pressure_and_category_time_match_official_fields() {
+    let mut fields=Vec::new();
+    let mut at=Vec::new();proto::int(1,100,&mut at);proto::bytes(1,&at,&mut fields);
+    proto::fixed(2,2.5f32.to_bits(),&mut fields);
+    let mut sensor=Vec::new();proto::int(1,5,&mut sensor);proto::bytes(6,&sensor,&mut fields);
+    for (field,value) in [(10,1),(11,0),(14,0),(17,1)] {proto::int(field,value,&mut fields);}
+    proto::fixed(18,2.8f32.to_bits(),&mut fields);proto::fixed(19,2.9f32.to_bits(),&mut fields);
+    let Update::Tires(tires)=decode_state(Category::Tires,&proto::nested(2,&proto::nested(19,&fields)),101000).unwrap() else {panic!()};
+    assert_eq!(tires.pressures[0].unwrap().sampled_ms,Some(5000));
+    assert_eq!(tires.hard_warning[0].unwrap().value,true);
+    assert_eq!(tires.hard_warning[1].unwrap().value,false);
+    assert!(tires.hard_warning[2].is_none());
+    assert_eq!(tires.soft_warning[0].unwrap().value,false);
+    assert_eq!(tires.soft_warning[3].unwrap().value,true);
+    assert_eq!(tires.soft_warning[3].unwrap().sampled_ms,Some(100000));
+    for (r,expected) in tires.recommended_kpa.into_iter().zip([280.0,290.0]) {assert!((r.unwrap().value-expected).abs()<0.001);assert_eq!(r.unwrap().sampled_ms,Some(100000));}
 }
 
 #[test]

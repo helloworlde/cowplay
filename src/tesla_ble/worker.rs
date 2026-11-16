@@ -23,6 +23,7 @@ pub async fn supervise(
 }
 pub async fn supervise_on(settings_path: PathBuf, feed: Arc<Feed>, mut service_stop: watch::Receiver<bool>, bus: String, adapter: u16) {
     let mut retry = feed.retries();
+    let mut last_config = None;
     loop {
         if *service_stop.borrow() {
             break;
@@ -40,12 +41,16 @@ pub async fn supervise_on(settings_path: PathBuf, feed: Arc<Feed>, mut service_s
             });
         let config = match config {
             Ok(Some((config, true))) => {
-                feed.reset();
+                let identity=(config.vin.clone(),config.private_key.clone());
+                if last_config.as_ref()==Some(&identity) {feed.invalidate();} else {feed.reset();}
+                last_config=Some(identity);
                 feed.status(true, false, "connecting");
                 config
             }
-            Ok(Some((_, false))) => {
-                feed.reset();
+            Ok(Some((config, false))) => {
+                let identity=(config.vin.clone(),config.private_key.clone());
+                if last_config.as_ref()!=Some(&identity) {feed.reset();} else {feed.invalidate();}
+                last_config=Some(identity);
                 feed.status(false, false, "disabled");
                 tokio::select! {_=service_stop.changed()=>break,_=retry.changed()=>continue}
             }
@@ -431,7 +436,7 @@ mod tests {
     fn value(n: f64) -> Reading { let now=now_ms(); Reading { value:n,received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true } }
     fn update(category: Category) -> Update { match category {
         Category::Charge=>Update::Charge { soc_pct:Some(value(0.0)),range_km:Some(value(300.0)),charging:None },
-        Category::Tires=>Update::Tires([Some(value(250.0));4]),
+        Category::Tires=>Update::Tires(f50_core::vehicle::TireReadings{pressures:[Some(value(250.0));4],..Default::default()}),
         Category::Drive=>Update::Drive { speed_kph:Some(value(0.0)),power_kw:Some(value(-10.0)),odometer_km:Some(value(12345.0)),gear:None },
         Category::Climate=> { let now=now_ms(); Update::Climate(Reading { value:f50_core::vehicle::ClimateState { sampled_ms:Some(now),inside_temp_celsius:Some(24.0),..Default::default() },received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true }) },
     } }

@@ -34,7 +34,7 @@ fn unavailable_declared_measurements_are_invalid_not_unknown_characteristics() {
 }
 
 #[tokio::test]
-async fn core_monitor_readings_reach_native_read_only_gauges_and_expire_without_granting_control() {
+async fn core_monitor_readings_keep_history_and_times_without_granting_control() {
     use f50_core::vehicle::{ClimateState, Gear, Reading, Update};
     fn reading<T>(value:T)->Reading<T> {let now=feed::now_ms();Reading{value,received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true}}
     let feed=feed::Feed::new();feed.status(true,true,"reading");
@@ -61,7 +61,11 @@ async fn core_monitor_readings_reach_native_read_only_gauges_and_expire_without_
     probe.state.lock().unwrap().handle(Lane::High,&request("registerRequest",Value::Array(ids.map(Value::Int).to_vec())));
     feed.read_failed(f50_core::vehicle::Category::Drive,true);feed.read_failed(f50_core::vehicle::Category::Climate,true);probe.refresh().unwrap();
     let mut invalidated=Vec::new();while let Ok(message)=outgoing.try_recv(){let value=opened(&message);if let Some(v)=value.get("values").and_then(Value::as_dict){invalidated.extend(v.iter().cloned());}}
-    for id in ids {assert!(invalidated.contains(&(Value::Int(id),Value::Null)),"subscribed measurement {id} invalidated");}
+    for id in ids {assert!(!invalidated.contains(&(Value::Int(id),Value::Null)),"last measurement {id} must remain displayed");}
+    let retained=opened(&probe.state.lock().unwrap().handle(Lane::High,&read())[0].1);
+    for (id,value) in [(1798,Value::Int(161)),(1799,Value::Int(100)),(2818,Value::Real(-23.0)),(521,Value::Real(24.5))] {assert_eq!(iid(retained.get("values").unwrap(),id),Some(&value));}
+    let info=opened(&probe.state.lock().unwrap().handle(Lane::High,&request("readRequest",Value::Array(vec![Value::Int(8211),Value::Int(8219)])))[0].1);
+    for id in [8211,8219] {assert!(iid(info.get("values").unwrap(),id).unwrap().as_str().unwrap().contains("最后更新"));}
     assert!(feed.snapshot().values.speed_kph.is_none());assert!(feed.snapshot().values.climate.is_none());
 }
 
@@ -71,6 +75,57 @@ fn climate_reading(feed: &feed::Feed) {
         hvac_on: Some(false), driver_temp_celsius: Some(21.0), passenger_temp_celsius: Some(22.0),
         min_temp_celsius: Some(15.0), max_temp_celsius: Some(28.0), sampled_ms: Some(now), ..Default::default()
     }), Some(now));
+}
+
+#[tokio::test]
+async fn changing_vehicle_resets_native_presets_but_same_vehicle_disconnect_keeps_history() {
+    use f50_core::vehicle::{ClimateState,DefrostMode};
+    let feed=feed::Feed::new();feed.status(true,true,"reading");let now=feed::now_ms();
+    feed.publish_climate(true,Some(ClimateState{hvac_on:Some(true),defrost_mode:Some(DefrostMode::Max),driver_temp_celsius:Some(26.0),passenger_temp_celsius:Some(27.0),min_temp_celsius:Some(17.0),max_temp_celsius:Some(29.0),sampled_ms:Some(now),..Default::default()}),Some(now));
+    let probe=Probe::with_feed(feed.clone());let (sender,mut outgoing)=mpsc::channel(16);probe.outgoing.lock().unwrap().insert(0,sender);
+    probe.state.lock().unwrap().handle(Lane::High,&request("registerRequest",Value::Array([514,517,520,534].map(Value::Int).to_vec())));
+    let read=||request("readRequest",Value::Array([514,517,520,534].map(Value::Int).to_vec()));
+    feed.reset_climate();feed.invalidate();feed.status(true,false,"disconnected");probe.refresh().unwrap();
+    let retained=opened(&probe.state.lock().unwrap().handle(Lane::High,&read())[0].1);
+    assert_eq!(iid(retained.get("values").unwrap(),520),Some(&Value::Real(26.0)));
+    assert_eq!(iid(retained.get("values").unwrap(),534),Some(&Value::Real(27.0)));
+    while outgoing.try_recv().is_ok() {}
+    feed.reset();probe.refresh().unwrap();
+    assert!(feed.snapshot().last_readings.is_empty());assert!(feed.climate().current().is_none());
+    let reset=opened(&probe.state.lock().unwrap().handle(Lane::High,&read())[0].1);
+    for (id,value) in [(514,Value::Bool(false)),(517,Value::Bool(false)),(520,Value::Real(21.0)),(534,Value::Real(21.0))] {assert_eq!(iid(reset.get("values").unwrap(),id),Some(&value));}
+    let mut notified=Vec::new();while let Ok(message)=outgoing.try_recv() {if let Some(values)=opened(&message).get("values").and_then(Value::as_dict) {notified.extend(values.to_vec());}}
+    for (id,value) in [(514,Value::Bool(false)),(517,Value::Bool(false)),(520,Value::Real(21.0)),(534,Value::Real(21.0))] {assert!(notified.contains(&(Value::Int(id),value)),"the phone's existing subscriptions must receive reset values");}
+    let description=climate_description(&probe);
+    for id in [520,534] {
+        let characteristic=climate_characteristic(&description,id);
+        assert_eq!(characteristic.get("minimumValue"),Some(&Value::Real(16.0)));
+        assert_eq!(characteristic.get("maximumValue"),Some(&Value::Real(28.0)));
+    }
+}
+
+#[tokio::test]
+async fn stale_tire_pressure_remains_readable_without_false_active_sensor_notifications() {
+    use f50_core::vehicle::{Reading,TireReadings,Update};
+    let feed=feed::Feed::new();feed.status(true,true,"reading");let old=feed::now_ms()-300000;
+    feed.apply(Update::Tires(TireReadings{pressures:[Some(Reading{value:250.0,received_ms:old,sample_received_ms:old,sampled_ms:Some(old),sampled_time_trusted:true});4],..Default::default()}));
+    let probe=Probe::with_feed(feed.clone());let (sender,mut outgoing)=mpsc::channel(16);probe.outgoing.lock().unwrap().insert(0,sender);
+    let ids=[2050,2053,2055,2058,2060,2063,2065,2068,8203];
+    let registered=opened(&probe.state.lock().unwrap().handle(Lane::High,&request("registerRequest",Value::Array(ids.map(Value::Int).to_vec())))[0].1);
+    for n in 0..4 {
+        assert_eq!(iid(registered.get("values").unwrap(),2050+5*n),Some(&Value::Int(250)));
+        assert_eq!(iid(registered.get("values").unwrap(),2053+5*n),Some(&Value::Int(3)));
+    }
+    let text=iid(registered.get("values").unwrap(),8203).unwrap().as_str().unwrap();assert!(text.contains("最后更新")&&text.contains("已过期"));
+    feed.read_failed(f50_core::vehicle::Category::Tires,true);feed.status(true,false,"disconnected");
+    for _ in 0..2 {
+        probe.refresh().unwrap();
+        while let Ok(message)=outgoing.try_recv() {
+            let value=opened(&message);
+            for n in 0..4 {assert_ne!(value.get("values").and_then(|v|iid(v,2053+5*n)),Some(&Value::Int(1)),"historical pressure cannot briefly advertise an active sensor");}
+        }
+    }
+    assert_eq!(feed.snapshot().last_readings["tires_kpa_0"].reading.sampled_ms,Some(old));
 }
 
 #[tokio::test]
@@ -89,6 +144,7 @@ async fn native_single_zone_write_keeps_the_other_zone_from_the_same_fresh_measu
     assert_eq!(iid(response.get("values").unwrap(),534),Some(&Value::Real(25.0)));
     let pending=probe.native_write(0,&request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.0))]))).unwrap().unwrap().unwrap();
     let command=requests.try_recv().unwrap();
+    assert_eq!(command.temperature_zones,[true,false]);
     assert_eq!(command.command,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:25.0}),"an unchanged zone must not be restored to an older Driver reading");
     drop(pending);
 }
@@ -141,7 +197,9 @@ async fn native_maximum_defrost_uses_official_control_while_fan_auto_and_windows
         probe.state.lock().unwrap().handle(Lane::High,&request("registerRequest",Value::Array([525,530,541,545].map(Value::Int).to_vec())));
         feed.publish_climate(true,None,None);probe.refresh().unwrap();
         let mut lost=vec![];while let Ok(v)=outgoing.try_recv(){if let Some(v)=opened(&v).get("values").and_then(Value::as_dict){lost.extend(v.to_vec());}}
-        for id in [525,530,541,545] {assert!(lost.contains(&(Value::Int(id),Value::Null)),"measured field {id} expires, without a template fallback");}
+        for id in [525,530,541,545] {assert!(!lost.contains(&(Value::Int(id),Value::Null)),"historical field {id} keeps its real reading");}
+        let retained=opened(&probe.state.lock().unwrap().handle(Lane::High,&request("readRequest",Value::Array([525,530,541,545].map(Value::Int).to_vec())))[0].1);
+        for (id,value) in [(525,Value::Int(3)),(530,Value::Bool(true)),(541,Value::Int(1)),(545,Value::Int(0))] {assert_eq!(iid(retained.get("values").unwrap(),id),Some(&value));}
     }
 }
 
@@ -157,7 +215,7 @@ async fn maximum_defrost_requires_explicit_scope_and_reauthorization_retires_que
     let max=write(517,42);
     probe.set_climate_control(true,context).unwrap();
     assert_eq!(probe.climate_control()["max_defrost_allowed"],false);
-    let old_read=probe.start_native(context,probe.native.subscribe(),None,None).unwrap();
+    let old_read=probe.start_native(context,probe.native.subscribe(),None,None,[false;2]).unwrap();
     let old_request=requests.recv().await.unwrap();
     probe.set_climate_scope(true,context,true).unwrap();
     assert!(!old_request.valid(context));
@@ -304,6 +362,15 @@ fn native_climate_rejects_unknown_stale_missing_and_mixed_controls() {
     let write=|values| request("writeRequest",Value::Dict(values));
     let one=write(vec![(Value::Int(520),Value::Real(23.5))]);
     assert_eq!(VehicleState::live_climate_write(&one,Some(current)).unwrap().1,Ok(ClimateCommand::SetTemperature{driver_celsius:23.5,passenger_celsius:22.0}));
+    for (values,zones,expected) in [
+        (vec![(Value::Int(520),Value::Int(15))],[true,false],(15.0,22.0)),
+        (vec![(Value::Int(534),Value::Real(28.0))],[false,true],(21.0,28.0)),
+        (vec![(Value::Int(520),Value::Real(15.5)),(Value::Int(534),Value::Real(27.5))],[true,true],(15.5,27.5)),
+    ] {
+        let parsed=VehicleState::live_climate_write(&write(values),Some(current)).unwrap();
+        assert_eq!(parsed.1,Ok(ClimateCommand::SetTemperature{driver_celsius:expected.0,passenger_celsius:expected.1}));
+        assert_eq!(parsed.3,zones);
+    }
     assert!(VehicleState::live_climate_write(&one,None).unwrap().1.is_err());
     let missing=f50_core::vehicle::ClimateState{passenger_temp_celsius:None,..current.clone()};
     assert!(VehicleState::live_climate_write(&one,Some(&missing)).unwrap().1.is_err());
@@ -350,6 +417,50 @@ async fn native_grants_bind_verified_session_and_vehicle_and_cancelled_transacti
     assert!(hub.set_ultra_climate_control(true,session,feed.climate().context).is_err(),"a pausing phone cannot be reauthorized");
     hub.reset();assert!(probe.native.borrow().is_none(),"a retained old Probe has no grant");
     assert!(hub.set_ultra_climate_control(true,session,feed.climate().context).is_err());
+}
+
+#[tokio::test]
+async fn native_temperature_ack_without_readback_reports_unknown_measurements() {
+    let feed=feed::Feed::new();climate_reading(&feed);
+    let mut requests=feed.take_climate_requests().unwrap();
+    let probe=Probe::with_feed(feed.clone());let (tx,mut replies)=mpsc::channel(16);
+    probe.outgoing.lock().unwrap().insert(0,tx);
+    probe.set_climate_control(true,feed.climate().context).unwrap();
+    let body=request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.5))]));
+    let pending=probe.native_write(0,&body).unwrap().unwrap().unwrap();
+    let sent=requests.recv().await.unwrap();
+    feed.publish_climate(true,None,None);
+    sent.reply.send(true).unwrap();
+    probe.native_finished(0,pending,true).unwrap();
+    let response=opened(&replies.recv().await.unwrap());
+    assert_eq!(iid(response.get("errors").unwrap(),520),Some(&Value::Int(0)),"the ACK remains confirmed");
+    assert!(feed.climate().current().is_none(),"the requested temperature is not a measurement");
+    assert!(probe.climate_control()["feedback"]["message"].as_str().unwrap().contains("状态读回失败"));
+    assert!(requests.try_recv().is_err(),"missing readback never retries a control command");
+}
+
+#[tokio::test]
+async fn native_transaction_limit_reports_recovery_without_losing_replay_protection() {
+    let feed=feed::Feed::new();climate_reading(&feed);
+    let mut requests=feed.take_climate_requests().unwrap();
+    let probe=Probe::with_feed(feed.clone());let (tx,mut replies)=mpsc::channel(16);
+    probe.outgoing.lock().unwrap().insert(0,tx);
+    let context=feed.climate().context;probe.set_climate_control(true,context).unwrap();
+    let values=Value::Dict(vec![(Value::Int(520),Value::Real(23.5))]);
+    for id in 0..256 {
+        let body=request_id("writeRequest",values.clone(),id);
+        probe.native_replies.lock().unwrap().insert(id,(context,body.clone(),VehicleState::live_climate_response(&body,true)));
+    }
+    let body=request_id("writeRequest",values.clone(),256);
+    assert!(probe.native_write(0,&body).unwrap().unwrap().is_none());
+    let response=opened(&replies.recv().await.unwrap());
+    assert_ne!(iid(response.get("errors").unwrap(),520),Some(&Value::Int(0)));
+    assert!(probe.climate_control()["feedback"]["message"].as_str().unwrap().contains("已达上限"));
+    let replay=request_id("writeRequest",values,0);
+    assert!(probe.native_write(0,&replay).unwrap().unwrap().is_none());
+    let response=opened(&replies.recv().await.unwrap());
+    assert_eq!(iid(response.get("errors").unwrap(),520),Some(&Value::Int(0)));
+    assert!(requests.try_recv().is_err(),"neither new nor old transactions can retransmit after saturation");
 }
 
 #[tokio::test]
@@ -545,7 +656,7 @@ async fn encrypted_phone_reads_read_only_state_and_receives_live_cross_lane_upda
     let description = config.get("values").unwrap().get("accessories").unwrap().as_array().unwrap();
     assert!(description.len() > 2, "the phone must receive the actual vehicle service graph");
 
-    high.write_all(&high_cipher.encrypt(&package(ASYNC, COMMAND, 0, &request("registerRequest", Value::Array(vec![Value::Int(1538)]))).unwrap()).unwrap()).await.unwrap();
+    high.write_all(&high_cipher.encrypt(&package(ASYNC, COMMAND, 0, &request("registerRequest", Value::Array(vec![Value::Int(1538),Value::Int(8195)]))).unwrap()).unwrap()).await.unwrap();
     let registered = receive(&mut high, &mut high_cipher).await;
     assert_eq!(opened(&registered[32..]).get("command").and_then(Value::as_str), Some("registerResponse"));
     normal.write_all(&normal_cipher.encrypt(&package(ASYNC, COMMAND, 0, &request("writeRequest", Value::Dict(vec![(Value::Int(1538), Value::Int(99))]))).unwrap()).unwrap()).await.unwrap();
@@ -560,11 +671,13 @@ async fn encrypted_phone_reads_read_only_state_and_receives_live_cross_lane_upda
     assert_eq!(updated.get("command").and_then(Value::as_str), Some("updateNotify"));
     assert!(updated.get("values").unwrap().as_dict().unwrap().contains(&(Value::Int(1538), Value::Int(68))));
     feed.status(true,false,"disconnected");
-    let invalidated=receive(&mut high,&mut high_cipher).await;
-    assert!(opened(&invalidated[32..]).get("values").unwrap().as_dict().unwrap().contains(&(Value::Int(1538),Value::Null)),"loss of source invalidates the subscribed value");
+    loop {
+        let history=opened(&receive(&mut high,&mut high_cipher).await[32..]);
+        if history.get("values").and_then(|v|iid(v,8195)).and_then(Value::as_str).is_some_and(|s|s.contains("车辆未连接")) {break;}
+    }
     high.write_all(&high_cipher.encrypt(&package(ASYNC, COMMAND, 0, &request("readRequest",Value::Array(vec![Value::Int(1538)]))).unwrap()).unwrap()).await.unwrap();
-    let missing=receive(&mut high,&mut high_cipher).await;
-    assert!(opened(&missing[32..]).get("values").unwrap().as_dict().unwrap().contains(&(Value::Int(1538),Value::Null)));
+    let retained=receive(&mut high,&mut high_cipher).await;
+    assert_eq!(iid(opened(&retained[32..]).get("values").unwrap(),1538),Some(&Value::Int(68)));
     // Opening and revisiting climate without a vehicle must preserve both encrypted
     // channels, reject writes, and recover from an unavailable -> fresh -> lost feed.
     let climate_ids = [514, 519, 520, 533, 534];
@@ -606,21 +719,25 @@ async fn encrypted_phone_reads_read_only_state_and_receives_live_cross_lane_upda
 }
 
 #[tokio::test]
-async fn normal_only_lane_receives_updates_invalidation_and_recovery(){
+async fn normal_only_lane_keeps_values_and_reports_disconnection_and_recovery(){
     let feed=feed::Feed::new();feed.status(true,true,"reading");let probe=Probe::with_feed(feed.clone());
     let shared=[31;32];let seed=44;let salt=format!("DataStream-Salt{seed}");
     let read=derive(&shared,salt.as_bytes(),b"DataStream-Input-Encryption-Key").unwrap();
     let write=derive(&shared,salt.as_bytes(),b"DataStream-Output-Encryption-Key").unwrap();
     let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
     let task=tokio::spawn(stream(listener,addr.ip(),shared,seed,probe.clone(),1));let mut socket=TcpStream::connect(addr).await.unwrap();let mut cipher=ControlCipher::new(read,write);
-    socket.write_all(&cipher.encrypt(&package(ASYNC,COMMAND,0,&request("registerRequest",Value::Array(vec![Value::Int(1538)]))).unwrap()).unwrap()).await.unwrap();
+    socket.write_all(&cipher.encrypt(&package(ASYNC,COMMAND,0,&request("registerRequest",Value::Array(vec![Value::Int(1538),Value::Int(8195)]))).unwrap()).unwrap()).await.unwrap();
     let registered=receive(&mut socket,&mut cipher).await;assert_eq!(opened(&registered[32..]).get("command").and_then(Value::as_str),Some("registerResponse"));
     for (connected,pct) in [(true,Some(68.0)),(false,None),(true,Some(69.0))]{
         feed.status(true,connected,if connected {"reading"}else{"disconnected"});
         if let Some(value)=pct {let now=feed::now_ms();feed.apply(f50_core::vehicle::Update::Charge{soc_pct:Some(f50_core::vehicle::Reading{value,received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true}),range_km:None,charging:None});}
-        let update=receive(&mut socket,&mut cipher).await;
-        let expected=pct.map_or(Value::Null,|n|Value::Int(n as i64));
-        assert!(opened(&update[32..]).get("values").unwrap().as_dict().unwrap().contains(&(Value::Int(1538),expected)));
+        loop {
+            let update=opened(&receive(&mut socket,&mut cipher).await[32..]);
+            let values=update.get("values").unwrap();
+            if let Some(pct)=pct {
+                if let Some(value)=iid(values,1538) {assert_eq!(value,&Value::Int(pct as i64));break;}
+            } else if iid(values,8195).and_then(Value::as_str).is_some_and(|s|s.contains("车辆未连接")) {break;}
+        }
     }
     task.abort();assert!(task.await.unwrap_err().is_cancelled());
 }
@@ -633,7 +750,7 @@ async fn native_temperature_waits_behind_background_read_without_being_rejected(
     let probe=Probe::with_feed(feed.clone());let (tx,mut replies)=mpsc::channel(16);
     probe.outgoing.lock().unwrap().insert(0,tx);
     let context=feed.climate().context;probe.set_climate_control(true,context).unwrap();
-    let read=probe.start_native(context,probe.native.subscribe(),None,None).unwrap();
+    let read=probe.start_native(context,probe.native.subscribe(),None,None,[false;2]).unwrap();
     let reading=requests.recv().await.unwrap();
     let body=request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.0))]));
     let pending=probe.native_write(0,&body).unwrap().unwrap();

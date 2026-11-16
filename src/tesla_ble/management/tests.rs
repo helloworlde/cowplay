@@ -351,14 +351,14 @@ async fn native_commands_recheck_revocation_after_cleanup_and_cancel_without_ret
     manager.command(Command::ClimateQuery).await.unwrap();climate_ready(&manager).await;
     let context=feed.climate().context;grant.send_replace(Some(context));
     revoke_poll.store(true,Ordering::SeqCst);
-    let denied=feed.request_climate(context,Some(ClimateCommand::Power{on:true}),grant.subscribe()).unwrap();
+    let denied=feed.request_climate(context,Some(ClimateCommand::Power{on:true}),grant.subscribe(),[true;2]).unwrap();
     assert!(!tokio::time::timeout(Duration::from_secs(1),denied).await.unwrap().unwrap());assert_eq!(commands.load(Ordering::SeqCst),0,"revocation during Poll cleanup forbids sending");
-    let reply=feed.request_climate(context,Some(ClimateCommand::Power{on:true}),grant.subscribe()).unwrap();
+    let reply=feed.request_climate(context,Some(ClimateCommand::Power{on:true}),grant.subscribe(),[true;2]).unwrap();
     assert!(tokio::time::timeout(Duration::from_secs(1),reply).await.unwrap().unwrap());assert_eq!(commands.load(Ordering::SeqCst),1);
     assert_eq!(manager.status().climate.last_command_status,"confirmed");assert!(feed.climate().current().is_none(),"ACK cannot fabricate current state");
-    let query=feed.request_climate(context,None,grant.subscribe()).unwrap();assert!(tokio::time::timeout(Duration::from_secs(1),query).await.unwrap().unwrap());
+    let query=feed.request_climate(context,None,grant.subscribe(),[true;2]).unwrap();assert!(tokio::time::timeout(Duration::from_secs(1),query).await.unwrap().unwrap());
     assert_eq!(feed.climate().current().unwrap().driver_temp_celsius,Some(21.0));
-    let reply=feed.request_climate(context,Some(ClimateCommand::Power{on:false}),grant.subscribe()).unwrap();
+    let reply=feed.request_climate(context,Some(ClimateCommand::Power{on:false}),grant.subscribe(),[true;2]).unwrap();
     tokio::time::timeout(Duration::from_secs(1),async{while commands.load(Ordering::SeqCst)!=2{tokio::task::yield_now().await;}}).await.unwrap();
     drop(reply);
     tokio::time::timeout(Duration::from_secs(1),async{while closed.load(Ordering::SeqCst)!=1{tokio::task::yield_now().await;}}).await.unwrap();
@@ -722,7 +722,10 @@ async fn command_timeout_resync_and_missing_ack_remain_unconfirmed_without_resen
         .await
         .unwrap();
         assert_eq!(manager.status().climate.last_command_status, "unconfirmed");
-        assert_eq!(manager.status().climate.state, measured);
+        assert!(manager.status().climate.state.is_none());
+        assert!(manager.status().climate.received_ms.is_none());
+        assert!(manager.feed.climate().current().is_none());
+        assert_eq!(manager.feed.snapshot().last_readings["driver_temp_celsius"].reading.value.as_f64(),measured.and_then(|m|m.driver_temp_celsius).map(f64::from));
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
             commands.load(Ordering::SeqCst),
@@ -746,6 +749,8 @@ async fn command_timeout_resync_and_missing_ack_remain_unconfirmed_without_resen
     manager.command(Command::Cancel).await.unwrap();
     assert_eq!(manager.status().climate.last_command_status, "unconfirmed");
     assert_eq!(manager.status().climate.phase, "cancelled");
+    assert!(manager.status().climate.state.is_none());
+    assert!(manager.feed.climate().current().is_none());
     assert_eq!(commands.load(Ordering::SeqCst), 4);
     stop.send(true).unwrap();
     actor.await.unwrap();
@@ -857,7 +862,7 @@ async fn acknowledged_command_stays_confirmed_when_readback_is_cancelled() {
 
 #[tokio::test]
 async fn native_write_waits_for_read_cleanup_and_rechecks_queued_revocation() {
-    for revoke in [false,true] {
+    for (zones,revoke,max) in [([true,false],false,28.0),([false,true],false,28.0),([true,true],false,28.0),([true,false],true,28.0),([true,false],false,22.0)] {
         let dir=tempfile::tempdir().unwrap();let feed=Feed::new();let manager=Manager::new(dir.path(),feed.clone());
         let queries=Arc::new(AtomicUsize::new(0));let writes=Arc::new(AtomicUsize::new(0));
         let started=Arc::new(tokio::sync::Notify::new());let release=Arc::new(tokio::sync::Notify::new());
@@ -870,12 +875,13 @@ async fn native_write_waits_for_read_cleanup_and_rechecks_queued_revocation() {
                 Box::pin(async move {match operation {
                     Operation::ClimatePair=>Ok(Outcome::Done),
                     Operation::ClimateQuery=>{
-                        if queries.fetch_add(1,Ordering::SeqCst)>0 {started.notify_one();release.notified().await;cleaned.store(true,Ordering::SeqCst);}
-                        Ok(Outcome::Climate(Some(ClimateState{hvac_on:Some(false),driver_temp_celsius:Some(21.0),passenger_temp_celsius:Some(22.0),min_temp_celsius:Some(15.0),max_temp_celsius:Some(28.0),sampled_ms:Some(now_ms()),..Default::default()})))
+                        let refreshed=queries.fetch_add(1,Ordering::SeqCst)>0;
+                        if refreshed {started.notify_one();release.notified().await;cleaned.store(true,Ordering::SeqCst);}
+                        Ok(Outcome::Climate(Some(ClimateState{hvac_on:Some(false),driver_temp_celsius:Some(if refreshed {24.0} else {21.0}),passenger_temp_celsius:Some(if refreshed {25.0} else {22.0}),min_temp_celsius:Some(15.0),max_temp_celsius:Some(if refreshed {max} else {28.0}),sampled_ms:Some(now_ms()),..Default::default()})))
                     },
                     Operation::ClimateCommand(command)=>{
                         assert!(cleaned.load(Ordering::SeqCst),"write cannot start before read cleanup");
-                        assert_eq!(command,ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0});
+                        assert_eq!(command,ClimateCommand::SetTemperature{driver_celsius:if zones[0] {23.0} else {24.0},passenger_celsius:if zones[1] {22.0} else {25.0}},"unwritten zones must use the read completed after the request was queued");
                         writes.fetch_add(1,Ordering::SeqCst);Ok(Outcome::Climate(None))
                     },
                     _=>{let _=cancelled.changed().await;Ok(Outcome::Done)}
@@ -886,15 +892,116 @@ async fn native_write_waits_for_read_cleanup_and_rechecks_queued_revocation() {
         manager.command(Command::ClimatePair).await.unwrap();climate_ready(&manager).await;
         manager.command(Command::ClimateQuery).await.unwrap();climate_ready(&manager).await;
         let context=feed.climate().context;let (grant,_)=watch::channel(Some(context));
-        let read=feed.request_climate(context,None,grant.subscribe()).unwrap();
+        let read=feed.request_climate(context,None,grant.subscribe(),[true;2]).unwrap();
         tokio::time::timeout(Duration::from_secs(1),started.notified()).await.unwrap();
-        let write=feed.request_climate(context,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0}),grant.subscribe()).unwrap();
+        let write=feed.request_climate(context,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0}),grant.subscribe(),zones).unwrap();
         assert_eq!(writes.load(Ordering::SeqCst),0);
         if revoke {grant.send_replace(None);}
         release.notify_one();
         let _=tokio::time::timeout(Duration::from_secs(1),read).await.unwrap();
-        assert_eq!(tokio::time::timeout(Duration::from_secs(1),write).await.unwrap().unwrap(),!revoke);
-        assert_eq!(writes.load(Ordering::SeqCst),usize::from(!revoke),"revoked queued writes cannot run or retry");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1),write).await.unwrap().unwrap(),!revoke && max==28.0);
+        assert_eq!(writes.load(Ordering::SeqCst),usize::from(!revoke && max==28.0),"revoked queued writes cannot run or retry");
         stop.send(true).unwrap();actor.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn native_temperature_rechecks_the_other_zone_after_monitor_handoff() {
+    use f50_core::vehicle::{Reading,Update};
+    for zones in [[true,false],[false,true]] {
+        let dir=tempfile::tempdir().unwrap();let feed=Feed::new();let manager=Manager::new(dir.path(),feed.clone());
+        let updating=Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writes=Arc::new(AtomicUsize::new(0));let (stop,rx)=watch::channel(false);
+        let actor=tokio::spawn(manager.clone().run_with(rx,{
+            let updating=updating.clone();let writes=writes.clone();
+            move |operation,_,feed,mut cancelled| {
+                let updating=updating.clone();let writes=writes.clone();
+                Box::pin(async move {match operation {
+                    Operation::ClimatePair=>Ok(Outcome::Done),
+                    Operation::ClimateQuery=>Ok(Outcome::Climate(Some(ClimateState{driver_temp_celsius:Some(21.0),passenger_temp_celsius:Some(22.0),min_temp_celsius:Some(15.0),max_temp_celsius:Some(28.0),sampled_ms:Some(now_ms()-5000),..Default::default()}))),
+                    Operation::Poll=>{
+                        feed.status(true,true,"reading");let _=cancelled.changed().await;
+                        if updating.load(Ordering::SeqCst) {
+                            let now=now_ms();
+                            feed.apply(Update::Climate(Reading{value:ClimateState{driver_temp_celsius:Some(24.0),passenger_temp_celsius:Some(25.0),min_temp_celsius:Some(15.0),max_temp_celsius:Some(28.0),sampled_ms:Some(now),..Default::default()},received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true}));
+                        }
+                        Ok(Outcome::Done)
+                    },
+                    Operation::ClimateCommand(command)=>{
+                        assert_eq!(command,ClimateCommand::SetTemperature{driver_celsius:if zones[0] {23.0} else {24.0},passenger_celsius:if zones[1] {23.0} else {25.0}},"Monitor readings completed during handoff must preserve the other zone");
+                        writes.fetch_add(1,Ordering::SeqCst);Ok(Outcome::Climate(None))
+                    },
+                    _=>unreachable!(),
+                }})
+            }
+        }));
+        manager.command(configure("SYNTH000000000001",true)).await.unwrap();
+        manager.command(Command::ClimatePair).await.unwrap();climate_ready(&manager).await;
+        manager.command(Command::ClimateQuery).await.unwrap();climate_ready(&manager).await;
+        tokio::time::timeout(Duration::from_secs(1),async {while !feed.snapshot().connected {tokio::task::yield_now().await;}}).await.unwrap();
+        updating.store(true,Ordering::SeqCst);
+        let context=feed.climate().context;let (grant,_)=watch::channel(Some(context));
+        let reply=feed.request_climate(context,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:23.0}),grant.subscribe(),zones).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1),reply).await.unwrap().unwrap());
+        assert_eq!(writes.load(Ordering::SeqCst),1);
+        stop.send(true).unwrap();actor.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn uncertain_temperature_requires_readback_before_next_single_zone_write() {
+    let dir=tempfile::tempdir().unwrap();let feed=Feed::new();let manager=Manager::new(dir.path(),feed.clone());
+    let physical=Arc::new(Mutex::new((21.0f32,22.0f32)));let writes=Arc::new(AtomicUsize::new(0));
+    let (stop,rx)=watch::channel(false);
+    let actor=tokio::spawn(manager.clone().run_with(rx,{
+        let physical=physical.clone();let writes=writes.clone();
+        move |operation,_,_,mut cancelled| {
+            let physical=physical.clone();let writes=writes.clone();
+            Box::pin(async move {match operation {
+                Operation::ClimatePair=>Ok(Outcome::Done),
+                Operation::ClimateQuery=>{let (driver,passenger)=*physical.lock().unwrap();Ok(Outcome::Climate(Some(ClimateState{driver_temp_celsius:Some(driver),passenger_temp_celsius:Some(passenger),min_temp_celsius:Some(15.0),max_temp_celsius:Some(28.0),sampled_ms:Some(now_ms()),..Default::default()})))},
+                Operation::ClimateCommand(ClimateCommand::SetTemperature{driver_celsius,passenger_celsius})=>{
+                    *physical.lock().unwrap()=(driver_celsius,passenger_celsius);
+                    if writes.fetch_add(1,Ordering::SeqCst)==0 {Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())}
+                    else {Ok(Outcome::Climate(Some(ClimateState{driver_temp_celsius:Some(driver_celsius),passenger_temp_celsius:Some(passenger_celsius),min_temp_celsius:Some(15.0),max_temp_celsius:Some(28.0),sampled_ms:Some(now_ms()),..Default::default()})))}
+                },
+                _=>{let _=cancelled.changed().await;Ok(Outcome::Done)}
+            }})
+        }
+    }));
+    manager.command(configure("SYNTH000000000001",true)).await.unwrap();
+    manager.command(Command::ClimatePair).await.unwrap();climate_ready(&manager).await;
+    manager.command(Command::ClimateQuery).await.unwrap();climate_ready(&manager).await;
+    let context=feed.climate().context;let (grant,_)=watch::channel(Some(context));
+    let first=feed.request_climate(context,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0}),grant.subscribe(),[true,false]).unwrap();
+    assert!(!tokio::time::timeout(Duration::from_secs(1),first).await.unwrap().unwrap());
+    assert_eq!(*physical.lock().unwrap(),(23.0,22.0));
+    assert_eq!(manager.status().climate.last_command_status,"unconfirmed");
+    assert!(feed.climate().current().is_none());
+    let second=feed.request_climate(context,Some(ClimateCommand::SetTemperature{driver_celsius:21.0,passenger_celsius:24.0}),grant.subscribe(),[false,true]);
+    assert!(second.is_none(),"an uncertain command must invalidate control measurements");
+    assert_eq!(writes.load(Ordering::SeqCst),1);
+    manager.command(Command::ClimateQuery).await.unwrap();climate_ready(&manager).await;
+    let recovered=feed.request_climate(context,Some(ClimateCommand::SetTemperature{driver_celsius:21.0,passenger_celsius:24.0}),grant.subscribe(),[false,true]).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(1),recovered).await.unwrap().unwrap());
+    assert_eq!(*physical.lock().unwrap(),(23.0,24.0));
+    assert_eq!(writes.load(Ordering::SeqCst),2);
+    stop.send(true).unwrap();actor.await.unwrap();
+}
+
+#[test]
+fn cleanup_failure_invalidates_current_measurements_and_preserves_ack_and_history() {
+    for status in ["pending","confirmed"] {
+        let dir=tempfile::tempdir().unwrap();let feed=Feed::new();let manager=Manager::new(dir.path(),feed.clone());let now=now_ms();
+        let measured=ClimateState{driver_temp_celsius:Some(21.0),sampled_ms:Some(now),..Default::default()};
+        feed.publish_climate(true,Some(measured),Some(now));let history=feed.snapshot().last_readings;
+        {
+            let mut s=manager.state.lock().unwrap();s.climate.authorized=true;s.climate.state=Some(measured);s.climate.received_ms=Some(now);s.climate.phase="command_pending";s.climate.last_command_status=status;
+        }
+        assert!(manager.cleanup_error().is_err());
+        let climate=manager.status().climate;
+        assert!(climate.state.is_none());assert!(climate.received_ms.is_none());assert!(!climate.fresh);assert_eq!(climate.phase,"failed");
+        assert_eq!(climate.last_command_status,if status=="confirmed" {"confirmed"} else {"unconfirmed"});
+        assert_eq!(feed.snapshot().last_readings,history);assert!(feed.climate().current().is_none());
     }
 }

@@ -160,7 +160,7 @@
 | --- | --- | --- | --- | --- | --- |
 | A | 只读 Drive：总里程 D04、电机功率 D03；本机车速 D01／挡位 D02 | 核对字段、单位、负功率；分类失败隔离、时效、断连清失效；不声称原生 speed / gear | 已实现，开发版本 0.0.2-r24 | 见第 8 节 | 未运行 |
 | B | 持续只读温度及 HVAC 状态 C01–C05／C20，接回 VSP 当前舱温和 CSM 车外温度 | 复用 Monitor 读取；不把只读温度授予控制权；不伪造独立双区传感器 | 已实现，开发版本 0.0.2-r24；当前舱温仅发布驾驶位 current 特征 | 见第 8 节 | 未运行 |
-| C | 胎压完善 T01–T05 | 保留逐轮时间／未知；核实 warning enum 后再映射，推荐冷压留本机／信息行 | 未开始 | 未运行 | 未运行 |
+| C | 胎压完善 T01–T05 | 保留逐轮时间；hard / soft 原始警告及推荐冷压进入只读信息行，pressureState 枚举仍待核实 | 已补齐原始警告、推荐冷压和最后读数显示，见第 11 节 | 合成回归覆盖 | 未运行 |
 | D | CSM 充电状态 E03、接口 E04 | 核实充电枚举与接口类型，识别“无数据”和 false；不外推容量 | r25 已实现已确认子集，CCS / NACS 保留未知 | 见第 9 节 | 未运行 |
 | E | 有数据的只读扩展 C06–C10／C12，车辆信息 B01–B06，媒体 M01–M03 | 先明确 UI 承载与只读 ownership；逐项解决档位／语义／数据源问题 | r25 部分实现 C06、C07、C09、C10；其余继续保留 | 见第 9 节 | 未运行 |
 | F | 新原生控制、位置／路线、媒体控制、更多座位及资源等其余项目 | 必须先补齐可靠协议映射、交互、权限、车型能力与现场验证；不能为凑齐 UI 填模板值 | 未开始 | 未运行 | 未运行 |
@@ -761,3 +761,31 @@ VSP 对同一网络读取中合并的请求逐包发送排队回复，避免在�
 ### r29 的缺测表示兼容验证
 
 仅对已声明、车辆拥有、允许无效值且当前缺测的特征，read / register 返回 OPACK `null`，与既有失效通知一致；未知 IID 和手机拥有的未设置字段继续返回原错误。不写入缓存或 initialValue，也不把广播来源设为可用。此项偏离固定上游的缺测读取方式，必须与广播根因和真实广播后端分开验证；不能仅凭 Null 一致性回归就声称 Radio 已恢复。
+
+
+## 11. 协议核对与最后读数显示
+
+展示保留同一车辆最后收到的有效字段，并分别提供原始车辆采样时间、接收时间和过期／时钟未确认状态。分类失败、字段缺失、断连和同车重建链路不会清除历史；更换车辆时清除历史。历史只保存在进程内，不写入车辆身份、配对或配置文件。未收到的字段保持未知；后续部分回复不借用新包时间更新旧字段。
+
+控制继续检查独立 Driver 授权、当前 CarPlay 会话授权、车辆上下文、新鲜状态及有效温度范围。历史显示不授予控制权；ACK 不刷新测量时间。时间比较同时考虑接收先后，未来／未确认时钟不会阻挡后续正常读数，同秒旧 Driver 状态不会覆盖较新 Monitor 读数。
+
+| 协议核对 | 固定来源与实际编码 |
+| --- | --- |
+| 空调开关 | 官方 `VehicleAction.hvacAutoAction` 10，`power_on` 1 |
+| 双区温度 | 官方 `hvacTemperatureAdjustmentAction` 14，驾驶／副驾摄氏度 6／7；`level.TEMP_MAX` 与固定官方 Go 编码一致，不能仅因 Swift 省略该字段就改写 |
+| 最大除霜 | 官方 `hvacSetPreconditioningMaxAction` 12，`on` 1；不设置 manual override；normal 与 max 保持分开 |
+| 胎压 | `TirePressureState` 压力 2–5 为 bar，换算 kPa；逐轮 last-seen 6–9；分类 timestamp 1 单独用于 warning／推荐值，不替代轮胎采样时间 |
+| 胎压补齐 | hard warning 10–13、soft warning 14–17 保留独立可选布尔值；推荐前／后冷胎压 18／19 从 bar 换算 kPa；未上报与 false 分开 |
+
+`tesla-ble@d0605400` 的实际操作路径是 `ClimateView → sendClimateCommand → VehicleManager.sendAndRefresh → TeslaVehicleClient.send`，命令后刷新 climate。App 温度加减同步左右且固定裁到 15–28°C；CowPlay 使用车辆范围并保留未修改温区。App 最大除霜显式使用 `manualOverride=true`，CowPlay 维持 false；App 将 normal/max 合并显示，CowPlay 保留原模式。上述差异分别保留控制范围和原始语义，不因上层 App 投影而扩大命令权限。
+
+上述命令对应 [固定 Swift 库编码](https://github.com/helloworlde/swift-tesla-ble/blob/9a10b7c9633f211fbcbafe86ce6c5977ea000a53/Sources/TeslaBLE/Commands/Subcommands/ClimateEncoder.swift)、[固定官方命令实现](https://github.com/teslamotors/vehicle-command/blob/0a582da430c4aca6d397fb6cbed5b4d6bb380125/pkg/vehicle/climate.go)及 [固定官方车辆 schema](https://github.com/teslamotors/vehicle-command/blob/0a582da430c4aca6d397fb6cbed5b4d6bb380125/pkg/protocol/protobuf/vehicle.proto)。不新增未经核实的座椅档位、pressureState 高低压／严重程度或通用车辆写命令。
+
+| 提供路径 | 行为 |
+| --- | --- |
+| 原生 VSP 仪表 | 电量、额定续航、总里程、驱动功率、四轮胎压及已接入的温控读数保留最后值；失去新鲜胎压时传感器状态转为 waiting，压力值仍可读取／订阅 |
+| 原生 CarPlay 厂商设置 | 复用既有只读信息行类型，按九类承载全部 34 个已解码字段，每个字段附自己的最后更新时间及过期状态；车速、挡位、车外温度、温度范围、充电阶段／接口、风量／自动温控／除霜和胎压原始警告／推荐值也在此提供，不猜测专用仪表 IID |
+| 共用 iAP2 CSM | 电量、额定续航、车外温度和充电状态取展示快照；充电阶段和接口来自同一完整原始回包，不把历史接口拼接到新的未知连接。CSM 没有已核实的逐字段时间参数，时间通过 VSP 信息行提供；仍不使用虚构 connector 值清空旧显示 |
+| 网页与 LuCI | 同一字段保留数值、零值、false 与更新时间；过期、采样未知和断连时显示原因，已有草稿与控制校验保持独立 |
+
+本节只声明上述四类读取中已解码字段的承载；第 3、6 节中其余 BLE 模型与能力条目继续保留。字段已提供给协议不等于 iPhone 已完整绘制信息行，实际车型、原生布局、长文本展示及长期运行仍需现场验收。

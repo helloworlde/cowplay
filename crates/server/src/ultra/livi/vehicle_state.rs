@@ -421,10 +421,27 @@ impl VehicleState {
         }
         self.values.insert(1291,Value::str("Tesla BLE 数据"));
         self.values.insert(1292,Value::str("未连接车辆；没有实时读数"));
-        self.set_live_values(&f50_core::vehicle::Values::default());self.with_live_climate()
+        let services:Vec<_>=crate::vehicle::GROUPS.iter().enumerate().map(|(n,(label,_,_))| {
+            let mut service=info_line(8192+8*n as i64,label,label,"尚无读数","clock",n as i64+2);
+            service.characteristics[2].mutable=true;
+            service
+        }).collect();
+        self.values.extend(services.iter().flat_map(|s|&s.characteristics).filter_map(|c|c.initial.clone().map(|v|(c.iid,v))));
+        self.accessories.iter_mut().find(|a|a.name=="automaker settings").unwrap().services.extend(services);
+        self.set_live_values(&f50_core::vehicle::Values::default(),[false;4]);self.with_live_climate()
     }
     pub fn set_data_status(&mut self,text:&str)->Vec<(Lane,Vec<u8>)> {let mut changed=Vec::new();self.car_sets(1292,Value::str(text),&mut changed);update_notify(changed).into_iter().collect()}
-    pub fn set_live_values(&mut self,values:&f50_core::vehicle::Values)->Vec<(Lane,Vec<u8>)>{
+    pub fn set_live_readings(&mut self,snapshot:&crate::vehicle::Snapshot)->Vec<(Lane,Vec<u8>)> {
+        let mut changed=Vec::new();let now=crate::vehicle::now_ms();
+        for (n,(_,start,end)) in crate::vehicle::GROUPS.iter().enumerate() {
+            let text=crate::vehicle::FIELDS[*start..*end].iter().map(|(key,label,_,_)| {
+                format!("{label}：{}",snapshot.last_readings.get(*key).map_or_else(||"尚无读数".to_owned(),|r|r.text(snapshot.connected,now)))
+            }).collect::<Vec<_>>().join("\n");
+            self.car_sets(8195+8*n as i64,Value::str(&text),&mut changed);
+        }
+        update_notify(changed).into_iter().collect()
+    }
+    pub fn set_live_values(&mut self,values:&f50_core::vehicle::Values,current_tires:[bool;4])->Vec<(Lane,Vec<u8>)>{
         let mut gauges=serde_json::Map::new();
         if let Some(pct)=values.soc_pct {gauges.insert("fuelPct".into(),pct.into());}
         if let Some(km)=values.range_km {gauges.insert("rangeKm".into(),km.into());}
@@ -432,6 +449,7 @@ impl VehicleState {
         if let Some(kw)=values.power_kw {gauges.insert("powerKw".into(),kw.into());}
         let tires:serde_json::Map<_,_>=WHEELS.iter().zip(values.tires_kpa).filter_map(|((name,_),v)|v.map(|v|(name.to_string(),v.into()))).collect();
         gauges.insert("tirePressure".into(),tires.into());
+        gauges.insert("tireCurrent".into(),WHEELS.iter().zip(current_tires).map(|((key,_),current)|(key.to_string(),serde_json::Value::Bool(current))).collect::<serde_json::Map<_,_>>().into());
         let mut out=self.set_gauges(&gauges);let mut changed=Vec::new();let mut missing=Vec::new();
         if values.soc_pct.is_none(){missing.push(FUEL_LEVEL);}
         if values.range_km.is_none(){for d in [FUEL_RANGE,REMAINING_RANGE]{missing.extend([d.km,d.km+1]);if let Some(hidden)=d.hidden{self.car_sets(hidden,Value::Bool(true),&mut changed);}}}
@@ -1267,7 +1285,8 @@ impl VehicleState {
                 if let Some(kpa) = tires.get(*name).and_then(serde_json::Value::as_f64) {
                     let iid = tire_pressure_iid(n);
                     given.push((iid, kpa.max(0.0).into()));
-                    given.push((iid + 3, SENSOR_ACTIVE.into()));
+                    let current=gauges.get("tireCurrent").and_then(|v|v.get(*name)).and_then(serde_json::Value::as_bool).unwrap_or(true);
+                    given.push((iid + 3, if current {SENSOR_ACTIVE} else {SENSOR_WAITING}.into()));
                 }
             }
         }

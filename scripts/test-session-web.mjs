@@ -26,6 +26,9 @@ await b.wait(async()=>(await fixture({})).stateReads>reads,'same feedback polled
 assert.equal(await b.evaluate("document.querySelector('#climate-status').hidden"),true,'polling must not repeat old feedback');
 await fixture({ultra:{...ultra,climate_control:{available:true,allowed:false,feedback:{...feedback,sequence:2,message:'温控未授权，请在车辆管理中允许本次会话'}}}});
 await b.wait(()=>b.evaluate("!document.querySelector('#climate-status').hidden&&document.querySelector('#climate-status').textContent.includes('温控未授权')"),'new command permission feedback');
+await fixture({ultra:{...ultra,climate_control:{available:false,allowed:true,feedback:{...feedback,sequence:3,message:'车辆已确认温控命令，状态读回失败，请刷新核对'}}}});
+await b.wait(()=>b.evaluate("!document.querySelector('#climate-status').hidden&&document.querySelector('#climate-status').textContent.includes('已确认温控命令，状态读回失败')"),'confirmed command with failed readback feedback');
+checks.push('Ultra shows confirmed temperature command and failed readback separately');
 await fixture({ultra:{...ultra,channels:[false,false]}});
 await b.wait(()=>b.evaluate("document.querySelector('#climate-status').hidden"),'released Ultra channels clear status');
 await fixture({ultra:null,vehicle:null});checks.push('offline climate browsing stays quiet; attempted commands show transient touch-through feedback once');
