@@ -97,9 +97,14 @@ export const recentLinkError = (s: State) => s.link.error && s.now_ms - s.link.e
 /** The phone the receiver is calling (or just failed to reach, or used before a stop), else the default one. */
 export function targetPhone(s: State | null): Phone | undefined {
   const list = s?.phones ?? [];
-  if (s?.pairing.device && (pairingActive(s.pairing) || s.pairing.pairing_error || /^paired$/i.test(s.pairing.phase))) return list.find(x=>x.id===s.pairing.device);
+  if (s?.pairing.device && pairingActive(s.pairing)) return list.find(x=>x.id===s.pairing.device);
   const calling = !!s && (linkBusy(s) || !!recentLinkError(s) || !!s.stopped);
-  return list.find(x => x.current) ?? (calling ? list.find(x => x.selected) : undefined) ?? list.find(x => x.preferred) ?? list[0];
+  const selected = list.find(x => x.selected);
+  // A handoff can still report the old live session. Completed pairing records
+  // remain available for first connection, but cannot override a newer choice.
+  return (s?.handoff ? selected : undefined) ?? list.find(x => x.current) ?? (calling ? selected : undefined)
+    ?? (s && (s.pairing.pairing_error || /^paired$/i.test(s.pairing.phase)) ? list.find(x => x.id === s.pairing.device) : undefined)
+    ?? list.find(x => x.preferred) ?? list[0];
 }
 export type PairStage = 'start' | 'waiting' | 'code' | 'finishing' | 'connecting' | 'failed' | 'connected' | 'stopped';
 /** One reading of the pairing window for every page. After the bond, the window ends (Cancelled)

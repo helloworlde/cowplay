@@ -32,6 +32,7 @@ function authorizationChanged(): void {
   leaveSettings(true);
   cancelConfirmation(); authorization++; commandSequence++; pendingCommands.clear(); pendingSave = null; resetPictureDraft(); clearDiagnostics();
   app.state = null;
+  app.requestedPhone = null;
   app.stats = null; app.statsAt = 0; app.statsError = '';
   app.videoError = null;
   app.prefsSaving = false; app.prefsError = '';
@@ -232,7 +233,8 @@ setInterval(() => {
 // ---------------- stall detection and three-step recovery ----------------
 const frameProgress = new FrameProgress();
 let recoveryPhone: string | null = null;
-function resetRecovery(): void { app.stall = null; frameProgress.reset(); }
+let firstVideoSince: number | null = null;
+function resetRecovery(): void { app.stall = null; frameProgress.reset(); firstVideoSince = null; }
 function endStall(): void {
   if (!app.stall) return;
   const ms = Math.round(performance.now() - app.stall.since);
@@ -241,11 +243,23 @@ function endStall(): void {
 setInterval(() => {
   const s = app.state;
   // After a disconnect there is nothing to recover: never call a phone back from here.
-  if (!s || !app.channel || app.stopped || s.stopped || !s.hub.phone || !s.hub.video || player.isUnsupported) { frameProgress.reset(); return; }
+  if (!s || !app.channel || app.stopped || s.stopped || s.handoff || app.requestedPhone || !s.hub.phone || player.isUnsupported) { frameProgress.reset(); firstVideoSince = null; return; }
   const st = player.stats(), now = performance.now(), limit = s.policy.stall_ms, retries = s.policy.retries;
-  const blocked = frameProgress.blockedSince(Math.max(st.lastArrivalAt, player.configuredAt), st.lastPaintAt, now, limit);
+  const arrival = Math.max(st.lastArrivalAt, player.configuredAt);
+  // An authenticated session can stop before even declaring a video stream. There is
+  // no decoder input to time in that case; keep it in the same bounded recovery budget.
+  let blocked: number | null;
+  if (!arrival && !app.rendered) {
+    const waitingForVideo = s.hub.video || s.hub.protocol === 'IPHONE_RECORD_RECEIVED; WAITING_FOR_VIDEO';
+    if (!s.hub.verified || !waitingForVideo || s.link.carplay !== 'ok' || pendingCommands.size || document.visibilityState !== 'visible' || now - stateReceivedAt > 5000) { firstVideoSince = null; return; }
+    firstVideoSince ??= now;
+    blocked = now - firstVideoSince >= limit ? firstVideoSince : null;
+  } else {
+    firstVideoSince = null;
+    blocked = frameProgress.blockedSince(arrival, st.lastPaintAt, now, limit);
+  }
   if (blocked === null) return;
-  if (!app.stall) { app.stall = {since: blocked, attempts: 0, lastTry: 0, cause: app.rendered ? '收到新画面，但绘制没有推进' : '视频已配置，但首帧尚未成功绘制'}; snapshot(); }
+  if (!app.stall) { app.stall = {since: blocked, attempts: 0, lastTry: 0, cause: app.rendered ? '收到新画面，但绘制没有推进' : arrival ? '视频已配置，但首帧尚未成功绘制' : s.hub.video ? '接收端已有视频，但屏幕尚未收到视频配置' : 'CarPlay 已鉴权，但 iPhone 尚未发送视频'}; snapshot(); }
   const stall = app.stall;
   if (now - stall.lastTry >= limit) {
     if (stall.attempts >= retries) { render(); return; }
@@ -297,7 +311,7 @@ function reportCaps(): void {
 }
 
 // ---------------- state polling and the connect flow ----------------
-let pendingPoll: {authorization: number; epoch: number; promise: Promise<void>} | null = null, lastCall = 0, stateReadEpoch = 0;
+let pendingPoll: {authorization: number; epoch: number; promise: Promise<void>} | null = null, lastCall = 0, stateReadEpoch = 0, stateReceivedAt = 0;
 async function poll(): Promise<void> {
   if (!app.authorized) return;
   if (pendingPoll?.authorization === authorization && pendingPoll.epoch === stateReadEpoch) return pendingPoll.promise;
@@ -311,6 +325,11 @@ async function readState(generation: number, epoch: number): Promise<void> {
     const s = await getState();
     if (generation !== authorization || epoch !== stateReadEpoch || !app.authorized) return;
     const prev = app.state;
+    const selected=s.phones?.find(p=>p.selected)?.id, requested=app.requestedPhone;
+    if (requested && (s.stopped || targetPhone(s)?.id === requested.id ||
+        selected && selected !== requested.previousSelection ||
+        prev && (prev.pairing.generation !== s.pairing.generation ||
+          s.current_phone && s.session?.id !== prev.session?.id))) app.requestedPhone = null;
     // A reconnect may replace its session while consuming the same budget.
     // A different phone, a new pairing operation or an acknowledged stop must not inherit it.
     if (s.stopped || (s.current_phone && recoveryPhone && s.current_phone !== recoveryPhone) ||
@@ -319,6 +338,7 @@ async function readState(generation: number, epoch: number): Promise<void> {
     if (pendingSave?.prefs && pendingSave.authorization === authorization && pendingSave.client === s.me.id) s.me.prefs = pendingSave.prefs;
     if(diagnosticContext(prev)!==diagnosticContext(s))clearDiagnostics();
     app.state = s;
+    stateReceivedAt = performance.now();
     pairingAvailable = true;
     app.stateError=null;
     if (prev?.me.prefs.rail_side !== s.me.prefs.rail_side) { document.body.dataset.side = s.me.prefs.rail_side; relayout(); }
@@ -414,16 +434,27 @@ setInterval(() => {
   if (c?.deadline && Date.now() >= c.deadline && c.picked && !(st && (pairingActive(st.pairing) || st.stopped))) { void pickPhone(c.picked,true); return; }
 }, 250);
 
+function requestedPhone(id?:string):void {
+  stateReadEpoch++;
+  app.requestedPhone=id?{id,previousSelection:app.state?.phones?.find(p=>p.selected)?.id??null}:null;
+}
 async function pickPhone(id: string,automatic=false): Promise<void> {
   if(app.choose)app.choose.deadline=0;
   const cmd=app.state?.hub.phone?'switchPhone':'connect';
-  const accepted=()=>{resetRecovery();app.choose=null;app.chooseDone=true;app.stopped=false;app.connectingSince=Date.now();lastCall=Date.now();if(app.state)app.state.stopped=false;if(!socket){retry=0;connectSocket(false);}render();};
-  if(automatic){accepted();const owner=authorization;void sendCmd(cmd,id).then(()=>{if(owner===authorization&&app.authorized)return poll();}).catch(()=>{});return;}
+  const accepted=()=>{requestedPhone(id);resetRecovery();app.choose=null;app.chooseDone=true;app.stopped=false;app.connectingSince=Date.now();lastCall=Date.now();if(app.state)app.state.stopped=false;if(!socket){retry=0;connectSocket(false);}render();};
+  if(automatic){
+    const choice=app.choose,owner=authorization,sequence=++commandSequence;
+    const current=()=>owner===authorization&&app.authorized&&app.choose===choice&&sequence===commandSequence;
+    try{const result=await sendCmd(cmd,id,AbortSignal.timeout(15000));if(!current())return;if(result?.ok===false)throw new Error('操作未执行，请检查连接后重试');accepted();await poll();}
+    catch(e){if(current()){toast((e as Error).message);void poll();}}
+    return;
+  }
   await manualCommand(cmd,id,async current=>{accepted();await poll();if(!current())return;});
 }
 async function addPhone(): Promise<void> {
   await manualCommand('openPairWindow',undefined,()=>{
     resetRecovery();
+    app.requestedPhone=null;
     app.addPhone=true;app.addFrom=app.state?.pairing.generation??0;app.choose=null;app.openError=null;app.stopped=false;
     if(app.state)app.state.stopped=false;
     if(!socket){retry=0;connectSocket(false);}
@@ -443,7 +474,7 @@ const connectActions: ConnectActions = {
   pick: pickPhone,
   openChoose() { const s = app.state; app.choose = {manual: true, picked: phonesOf(s).find(p => p.current || p.preferred)?.id ?? null, deadline: 0}; render(); },
   // Retry the phone that was being called (e.g. a just-paired one), not whichever is preferred.
-  async retry() { await manualCommand(app.state?.hub.phone?'reconnect':'connect',targetPhone(app.state)?.id,()=>{resetRecovery();retry=0;app.channelError=null;if(!socket)connectSocket(false);app.connectingSince=Date.now();lastCall=Date.now();void poll();render();}); },
+  async retry() { const id=app.requestedPhone?.id??targetPhone(app.state)?.id;await manualCommand(app.state?.hub.phone?'reconnect':'connect',id,()=>{requestedPhone(id);resetRecovery();retry=0;app.channelError=null;if(!socket)connectSocket(false);app.connectingSince=Date.now();lastCall=Date.now();void poll();render();}); },
   stop: disconnect,
   takeoverNow,
   keep() {
@@ -617,6 +648,7 @@ function resetStop(): void { stopBtn.classList.remove('armed'); stopBtn.textCont
 async function disconnect(): Promise<void> {
   await manualCommand('disconnect',undefined,()=>{
     resetRecovery();
+    app.requestedPhone=null;
     stateReadEpoch++;
     if(app.state)app.state.stopped=true;
     app.stopped=true;app.sheet=false;invalidate('CarPlay 已断开');closeSocket();app.everRendered=false;exitFull();setView('connect');
@@ -677,6 +709,7 @@ const settingsActions: SettingsActions = {
   async cmd(cmd,id){
     return manualCommand(cmd,id,async current=>{
       if(cmd==='connect'||cmd==='switchPhone'){
+        requestedPhone(id);
         resetRecovery();
         app.stopped=false;app.connectingSince=Date.now();lastCall=Date.now();if(app.state)app.state.stopped=false;
         toast(cmd==='connect'?'已发送，正在呼叫这台 iPhone…':'已请求切换 iPhone，请等待连接完成');
@@ -737,6 +770,7 @@ async function checkAuthorization(owner:number):Promise<boolean> {
     app.setupRequired = !!status.setup_required; app.accessOpen = !status.required && !app.setupRequired;
     invalidate('这块屏幕的授权已失效'); closeSocket();
     app.authorized = false; authorizationChanged(); app.everRendered = false;
+    app.accessPending = false;
     clearTimeout(retryTimer); setView('connect'); render();
   } catch {
     if (owner === authorization) { app.stateError = '暂时无法核实授权，请检查网络后重试。'; render(); }
@@ -746,6 +780,7 @@ async function checkAuthorization(owner:number):Promise<boolean> {
 async function authorized(): Promise<void> {
   authorizationChanged();
   app.authorized = true;
+  app.accessPending = false;
   await poll();
 }
 async function boot(): Promise<void> {
@@ -758,10 +793,11 @@ async function boot(): Promise<void> {
     if (st.authorized) { await authorized(); return; }
     app.setupRequired = !!st.setup_required;
     app.accessOpen = !st.required && !app.setupRequired;
-    if (app.accessOpen) { const error = await connectActions.openAccess(); if (error) { $('token-msg').textContent = error; render(); } return; }
+    if (app.accessOpen) { const error = await connectActions.openAccess(); if (error) { app.accessPending=false; $('token-msg').textContent = error; render(); } return; }
+    app.accessPending = false;
     $('token-msg').textContent = app.setupRequired ? '可设置六位数字访问码，也可选择不设置。设置后，其他新设备也使用这个码。' : '输入首次设置的六位访问码。此浏览器验证一次后会记住授权。';
     if (st.locked_s) { $('token-msg').textContent = `错误次数太多，${Math.ceil(st.locked_s / 60)} 分钟后再试`; $('token-msg').className = 'err'; }
-  } catch { $('token-msg').textContent = '暂时连不上 CowPlay，稍后自动重试'; setTimeout(() => void boot(), 5000); }
+  } catch { app.stateError = '暂时连不上 CowPlay，稍后自动重试'; setTimeout(() => void boot(), 5000); }
   render();
 }
 window.addEventListener('pagehide', () => { closeSocket(); input.detach(); });

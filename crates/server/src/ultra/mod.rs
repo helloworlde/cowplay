@@ -1,6 +1,7 @@
 //! Ultra live vehicle state. All numeric readings originate from the shared authenticated feed.
 //! COWPLAY_ULTRA_PROBE=0 retains the existing runtime disable behavior.
 mod livi;
+mod trace;
 pub use crate::vehicle as feed;
 
 use f50_core::{bplist, crypto::{derive, ControlCipher}};
@@ -30,6 +31,7 @@ fn live_vehicle() -> VehicleState {
 
 pub struct Probe {
     state: Mutex<VehicleState>,
+    trace: trace::Trace,
     display_context: AtomicU64,
     outgoing: Mutex<BTreeMap<u8, mpsc::Sender<Vec<u8>>>>,
     feed:Arc<feed::Feed>,
@@ -83,7 +85,7 @@ impl Probe {
         state.set_live_climate(displayed.climate.as_ref(),true);
         state.set_live_readings(&snapshot);
         let (native, _) = watch::channel(None);
-        Arc::new(Self {state:Mutex::new(state),display_context:AtomicU64::new(snapshot.display_context),outgoing:Mutex::new(BTreeMap::new()),feed,native,native_defrost:Mutex::new(false),native_busy:Arc::new(AtomicBool::new(false)),native_read_busy:Arc::new(AtomicBool::new(false)),native_replies:Mutex::new(BTreeMap::new()),climate_feedback:Mutex::new((0,0,""))})
+        Arc::new(Self {state:Mutex::new(state),trace:trace::Trace::default(),display_context:AtomicU64::new(snapshot.display_context),outgoing:Mutex::new(BTreeMap::new()),feed,native,native_defrost:Mutex::new(false),native_busy:Arc::new(AtomicBool::new(false)),native_read_busy:Arc::new(AtomicBool::new(false)),native_replies:Mutex::new(BTreeMap::new()),climate_feedback:Mutex::new((0,0,""))})
     }
     pub fn climate_control(&self) -> serde_json::Value {
         let snapshot = self.feed.climate();
@@ -337,6 +339,7 @@ async fn duplex(socket: TcpStream, mut cipher: ControlCipher, probe: Arc<Probe>,
                     while let Ok(message)=outgoing.try_recv() {
                         let bytes=cipher.encrypt(&package(ASYNC,COMMAND,0,&message)?).map_err(failure)?;
                         tokio::time::timeout(Duration::from_secs(3),wr.write_all(&bytes)).await??;
+                        probe.trace.observe(false,lane,&message);
                     }
                     let kind = u32::from_be_bytes(plain[4..8].try_into().unwrap());
                     if kind == SYNC {
@@ -345,6 +348,7 @@ async fn duplex(socket: TcpStream, mut cipher: ControlCipher, probe: Arc<Probe>,
                         tokio::time::timeout(Duration::from_secs(3), wr.write_all(&ack)).await??;
                     }
                     if kind != REPLY {
+                        probe.trace.observe(true,lane,&plain[32..size]);
                         match probe.native_write(lane,&plain[32..size])? {
                             Some(Some(request)) => pending=Some(request),
                             Some(None) => {},
@@ -358,6 +362,7 @@ async fn duplex(socket: TcpStream, mut cipher: ControlCipher, probe: Arc<Probe>,
                     while let Ok(message)=outgoing.try_recv() {
                         let bytes=cipher.encrypt(&package(ASYNC,COMMAND,0,&message)?).map_err(failure)?;
                         tokio::time::timeout(Duration::from_secs(3),wr.write_all(&bytes)).await??;
+                        probe.trace.observe(false,lane,&message);
                     }
                 }
             }
@@ -365,6 +370,7 @@ async fn duplex(socket: TcpStream, mut cipher: ControlCipher, probe: Arc<Probe>,
                 let Some(message) = message else { return Ok(()); };
                 let bytes = cipher.encrypt(&package(ASYNC, COMMAND, 0, &message)?).map_err(failure)?;
                 tokio::time::timeout(Duration::from_secs(3), wr.write_all(&bytes)).await??;
+                probe.trace.observe(false,lane,&message);
             }
         }
     }

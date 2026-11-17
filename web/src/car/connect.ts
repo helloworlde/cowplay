@@ -31,7 +31,7 @@ const debug=new ConnectionDebug(()=>app.authorized?app.state?.me.id??'':'');
 
 export function scene(): Scene {
   const s = app.state;
-  if (!app.authorized) return 'token';
+  if (!app.authorized) return app.accessPending ? 'loading' : 'token';
   if (!s) return 'connecting';
   // An acknowledged stop wins over an older cached pairing snapshot.
   if (app.stopped || s.stopped) return 'stopped';
@@ -68,7 +68,7 @@ type StepView = {title: string; st: 'done' | 'active' | 'todo' | 'fail'};
 const STEP_NAMES = ['蓝牙', 'Wi‑Fi', 'CarPlay', '画面'];
 export function steps(): StepView[] {
   const s = app.state;
-  if (!s || (pairingFinishing(s.pairing) && !recentLinkError(s))) return STEP_NAMES.map((title, i) => ({title, st: i ? 'todo' : 'active'}));
+  if (!s || app.requestedPhone || (pairingFinishing(s.pairing) && !recentLinkError(s))) return STEP_NAMES.map((title, i) => ({title, st: i ? 'todo' : 'active'}));
   const l = s.link;
   const raw: ('ok' | 'active' | 'fail' | 'idle')[] = [
     s.hub.phone || l.bluetooth === 'ok' ? 'ok' : l.bluetooth,
@@ -96,6 +96,7 @@ function pipeFor(sc: Scene, name: string): HTMLElement[] {
   const s = app.state;
   const newName = s?.pairing.name ?? '新 iPhone';
   switch (sc) {
+    case 'loading': return [car('active', '连接中'), link('—', 'idle'), node('f50', 'CowPlay', receiverDevice(s), 'active'), link('—', 'idle'), node('phone', 'iPhone', '', 'idle')];
     case 'onboard': return [car(), link(rtt(), 'ok'), f50, link('未配对', 'idle'), node('phone', 'iPhone', '等待配对', 'idle')];
     case 'window': {
       const open = !!s && pairingWaiting(s.pairing);
@@ -118,7 +119,7 @@ function pipeFor(sc: Scene, name: string): HTMLElement[] {
       const st = steps(), active = st.findIndex(x => x.st !== 'done');
       const metric = ['正在呼叫…', '加入 Wi‑Fi…', '建立 CarPlay…', '等待画面…'][Math.max(0, active)] ?? '已连接';
       const err = !!s && !!recentLinkError(s);
-      const sub = s?.hub.phone ? 'CarPlay 已连接' : s?.link.bluetooth === 'ok' ? '蓝牙已认证' : '等待 iPhone';
+      const sub = app.requestedPhone ? '等待 iPhone' : s?.hub.phone ? 'CarPlay 已连接' : s?.link.bluetooth === 'ok' ? '蓝牙已认证' : '等待 iPhone';
       return [car(app.channel ? 'ok' : 'active', app.channel ? '已连接' : '连接中'), link(rtt(), app.channel ? 'ok' : 'active'), f50,
         link(err ? '未完成' : metric, err ? 'warn' : 'active'), node('phone', name, sub, err ? 'warn' : 'active')];
     }
@@ -164,6 +165,9 @@ export function renderConnect(a: ConnectActions): void {
   let t: [string, string, string, string];
   const body: HTMLElement[] = [];
   switch (sc) {
+    case 'loading':
+      t = ['正在连接', '正在连接 CowPlay', '正在确认已保存的访问授权…', '连接后自动继续'];
+      break;
     case 'onboard': {
       const p = s!.pairing;
       t = ['第一次使用', '配对你的 iPhone', '依次扫码；新浏览器需输入这台 CowPlay 的访问码。', 'iPhone 和 CowPlay 配对后，以后上车会自动连接'];
@@ -248,7 +252,7 @@ export function renderConnect(a: ConnectActions): void {
         : s ? recentLinkError(s) : null;
       t = e ? ['连接未完成', name, `${e.title.replace(/[。.]$/, '')}。${e.hint}`, '连上后自动进入 CarPlay']
         // The pipe already reports CarPlay as connected; the headline must agree while the first frame is pending.
-        : s?.hub.phone ? ['已连接', name, 'CarPlay 已建立，正在等待第一帧画面。', '画面出现后自动进入 CarPlay']
+        : s?.hub.phone && !app.requestedPhone ? ['已连接', name, 'CarPlay 已建立，正在等待第一帧画面。', '画面出现后自动进入 CarPlay']
         : ['正在连接', name, '保持 iPhone 的蓝牙和 Wi‑Fi 打开，通常 10 秒内出现画面。', '连上后自动进入 CarPlay'];
       if (e) eb.className = 'eyebrow orange';
       body.push(stepList());
@@ -260,7 +264,7 @@ export function renderConnect(a: ConnectActions): void {
   $('c-lead').textContent = t[2];
   $('c-foot').textContent = t[3];
   renderManagementEntry($('c-admin'), s?.network.management ?? s?.network.luci ?? null, s?.network.platform);
-  if (app.authorized && app.stateError) body.push(h('p',{class:'error',role:'alert'},app.stateError));
+  if ((app.authorized || sc === 'loading') && app.stateError) body.push(h('p',{class:'error',role:'alert'},app.stateError));
   if (app.authorized && s) body.push(debug.update(s,app.channel));
   body.push(h('a', {id: 'car-reset-page', href: '/car/reset', class: 'btn'}, '清理页面缓存并重新打开'));
   clear($('c-body'), ...body);

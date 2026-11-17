@@ -99,6 +99,7 @@ ci-browser:
 	python3 scripts/prepare-luci-test-runtime.py "$(LUCI_RUNTIME_DIR)"
 	node scripts/test-access-setup-web.mjs
 	node scripts/test-car-access-web.mjs
+	node scripts/test-car-startup-web.mjs
 	node scripts/test-car-cache-web.mjs
 	node scripts/test-tesla-navigation-web.mjs
 	node scripts/test-tesla-settings-web.mjs
@@ -106,6 +107,7 @@ ci-browser:
 	node scripts/test-luci-operation-ux.mjs
 	node scripts/test-tesla-management-web.mjs
 	node scripts/test-viewer-web.mjs
+	node scripts/test-viewer-no-video-web.mjs
 
 ci-build:
 	apk add --no-cache musl-dev openssl python3 coreutils util-linux curl
@@ -167,6 +169,7 @@ test-web: web
 	node scripts/test-viewer-ping.mjs
 	node scripts/test-pairing-web.mjs
 	node scripts/test-car-pairing-web.mjs
+	node scripts/test-car-startup-web.mjs
 	node scripts/test-car-cache-web.mjs
 	node scripts/test-connection-diagnostics-web.mjs
 	node scripts/test-confirmation-web.mjs
@@ -178,6 +181,7 @@ test-web: web
 	node scripts/test-tesla-settings-web.mjs
 	LUCI_RUNTIME_DIR="$(LUCI_RUNTIME_DIR)" node scripts/test-tesla-management-web.mjs
 	node scripts/test-viewer-web.mjs
+	node scripts/test-viewer-no-video-web.mjs
 
 test-luci: web
 	@[ -n "$(LUCI_RUNTIME_DIR)" ] || { echo 'set LUCI_RUNTIME_DIR to the official LuCI runtime' >&2; exit 1; }

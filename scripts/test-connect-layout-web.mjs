@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {start} from './lib/ui-browser.mjs';
 import {startFixture} from './lib/ui-fixture.mjs';
 const service=await startFixture(),b=await start(),checks=[],shots=[];
-const load=async(w,h,name)=>{await b.viewport(w,h);await b.goto(service.origin+'/car?layout='+name);await b.wait(()=>b.evaluate("document.querySelector('#c-title')?.textContent.length>0"),'connect content');};
+const load=async(w,h,name)=>{await b.viewport(w,h);await b.goto(service.origin+'/car?layout='+name);await b.wait(()=>b.evaluate("document.body.dataset.scene!=='loading'&&document.querySelector('#c-title')?.textContent.length>0"),'connect content');};
 try{
  for(const width of [390,320]){
   await service.fixture({mode:'onboard',auth:true,phase:'closed',open:false,code:null,stopped:false});await load(width,844,'onboard-'+width);

@@ -8,7 +8,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
 try {
   await b.call('Page.addScriptToEvaluateOnNewDocument',{source:"window.testClock=0;const originalNow=Date.now.bind(Date);Date.now=()=>originalNow()+window.testClock;"});
   await b.viewport(1280,720);
-  const load=async n=>{await b.goto(origin+'/car?scene='+n);await b.wait(()=>b.evaluate("!!document.querySelector('#c-title')?.textContent"),'scene ready');};
+  const load=async n=>{await b.goto(origin+'/car?scene='+n);await b.wait(()=>b.evaluate("!!document.querySelector('#c-title')?.textContent&&document.body.dataset.scene!=='loading'"),'scene ready');};
   const shot=async n=>shots.push(await b.shot(n));
   const click=async t=>{assert.ok(await b.evaluate(`(()=>{const e=[...document.querySelectorAll('#c-body button')].find(e=>e.textContent.trim()===${JSON.stringify(t)});if(!e)return false;e.click();return true})()`),t);};
   await fixture({mode:'onboard',auth:true});await load('onboard');
@@ -27,7 +27,7 @@ try {
   const before=(await fixture({})).cmds.filter(x=>x.cmd==='connect').length;await b.wait(async()=> (await fixture({})).cmds.filter(x=>x.cmd==='connect').length>before,'automatic phone search',7000);checks.push('waiting state keeps bounded retry without claiming phone absence');
   await fixture({auth:false,mode:'connecting'});await load('token');await b.wait(()=>b.evaluate("!document.querySelector('#token-layer').hidden"),'token keypad');assert.equal(await b.evaluate("document.querySelectorAll('#keys button').length"),12);await shot('car-token');checks.push('unauthorized screen shows one six-digit keypad');
   // The home page connects, switches and adds phones by itself (no settings detour).
-  const authed=()=>b.wait(()=>b.evaluate("document.body.dataset.scene!=='token'&&!!document.querySelector('#c-body')?.children.length"),'authorized home');
+  const authed=()=>b.wait(()=>b.evaluate("document.body.dataset.scene!=='token'&&document.body.dataset.scene!=='loading'&&!!document.querySelector('#c-body')?.children.length"),'authorized home');
   const NEAR=[{id:'/org/bluez/hci0/dev_00_11_22_33_44_99',name:'新的 iPhone',iphone:true,phone:true,rssi:-50},{id:'/org/bluez/hci0/dev_00_11_22_33_44_aa',name:'耳机',iphone:false,phone:false,rssi:-60}];
   await fixture({auth:true,mode:'connecting',phase:'Waiting',open:true,code:null,request:null,nearby:NEAR,device:null,stopped:false,clear:true});await load('window');
   await b.wait(()=>b.evaluate("document.querySelector('#c-title').textContent.includes('cowplay')&&document.querySelectorAll('#c-body .nearby-phone').length===1"),'window opened elsewhere offers nearby phones only');

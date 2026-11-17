@@ -4,7 +4,7 @@ import {targetPhone, type Diagnosis, type Phone, type Segments, type State, type
 export type View = 'connect' | 'session' | 'settings';
 export type Tab = 'pic' | 'audio' | 'display' | 'phones' | 'tesla' | 'devices' | 'diag' | 'about';
 /** window: waiting for a new iPhone · pair: compare digits · finishing: bond being saved. */
-export type Scene = 'token' | 'onboard' | 'window' | 'pair' | 'finishing' | 'connecting' | 'choose' | 'takeover' | 'notfound' | 'stopped';
+export type Scene = 'loading' | 'token' | 'onboard' | 'window' | 'pair' | 'finishing' | 'connecting' | 'choose' | 'takeover' | 'notfound' | 'stopped';
 
 export const app = {
   state: null as State | null,
@@ -16,6 +16,9 @@ export const app = {
   segmentsRunning: false,
   system: null as any,
   authorized: false,
+  accessPending: true,
+  /** An acknowledged phone choice, until the receiver reports that selection. */
+  requestedPhone: null as null | {id: string; previousSelection: string | null},
   view: 'connect' as View,
   tab: 'pic' as Tab,
   devTab: 'car' as 'car' | 'f50' | 'phone',
@@ -55,7 +58,7 @@ export const app = {
 };
 
 export function phonesOf(s: State | null): Phone[] { return s?.phones ?? []; }
-export function phoneName(s: State | null): string { return targetPhone(s)?.name ?? s?.pairing.name ?? (s?.pairing.device ? '新 iPhone' : 'iPhone'); }
+export function phoneName(s: State | null): string { return phonesOf(s).find(p => p.id === app.requestedPhone?.id)?.name ?? targetPhone(s)?.name ?? s?.pairing.name ?? (s?.pairing.device ? '新 iPhone' : 'iPhone'); }
 type Listener = () => void;
 const listeners: Listener[] = [];
 let queued = false;

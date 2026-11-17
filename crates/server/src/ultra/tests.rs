@@ -656,9 +656,14 @@ async fn encrypted_phone_reads_read_only_state_and_receives_live_cross_lane_upda
     let description = config.get("values").unwrap().get("accessories").unwrap().as_array().unwrap();
     assert!(description.len() > 2, "the phone must receive the actual vehicle service graph");
 
-    high.write_all(&high_cipher.encrypt(&package(ASYNC, COMMAND, 0, &request("registerRequest", Value::Array(vec![Value::Int(1538),Value::Int(8195)]))).unwrap()).unwrap()).await.unwrap();
+    let detail_ids:Vec<_>=(0..9).map(|n|8195+8*n).collect();
+    let registration=Value::Array(std::iter::once(1538).chain(detail_ids.iter().copied()).map(Value::Int).collect());
+    high.write_all(&high_cipher.encrypt(&package(ASYNC, COMMAND, 0, &request("registerRequest", registration)).unwrap()).unwrap()).await.unwrap();
     let registered = receive(&mut high, &mut high_cipher).await;
     assert_eq!(opened(&registered[32..]).get("command").and_then(Value::as_str), Some("registerResponse"));
+    let registered=opened(&registered[32..]);
+    for id in detail_ids {assert!(iid(registered.get("values").unwrap(),id).and_then(Value::as_str).is_some(),"each native detail must receive its initial String on the encrypted lane");}
+    assert!(registered.get("errors").is_none(),"all ten requested native values are available");
     normal.write_all(&normal_cipher.encrypt(&package(ASYNC, COMMAND, 0, &request("writeRequest", Value::Dict(vec![(Value::Int(1538), Value::Int(99))]))).unwrap()).unwrap()).await.unwrap();
     let written = receive(&mut normal, &mut normal_cipher).await;
     assert_eq!(opened(&written[32..]).get("command").and_then(Value::as_str), Some("writeResponse"));

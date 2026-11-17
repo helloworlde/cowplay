@@ -3,7 +3,7 @@ import {confirmation} from './lib/confirmation-contract.mjs';
 import assert from 'node:assert/strict';import {start} from './lib/ui-browser.mjs';import {startFixture} from './lib/ui-fixture.mjs';const service=await startFixture(),{origin,fixture}=service;
 const b=await start(),shots=[],checks=[];const delay=ms=>new Promise(r=>setTimeout(r,ms));
 try{
- let nav=0; const load=async(path,w,h)=>{path=path.replace(/(#|$)/, '?case='+ ++nav+'$1');await b.viewport(w,h);await b.goto(origin+path);await b.wait(()=>b.evaluate(path.startsWith('/car')?"(document.querySelector('#c-title')?.textContent.length>0||document.querySelector('#s-pane h1')?.textContent.length>0)":"document.documentElement.dataset.ready==='true'"),'app ready');await delay(150)};
+ let nav=0; const load=async(path,w,h)=>{path=path.replace(/(#|$)/, '?case='+ ++nav+'$1');await b.viewport(w,h);await b.goto(origin+path);await b.wait(()=>b.evaluate(path.startsWith('/car')?"((document.body.dataset.scene!=='loading'&&document.querySelector('#c-title')?.textContent.length>0)||document.querySelector('#s-pane h1')?.textContent.length>0)":"document.documentElement.dataset.ready==='true'"),'app ready');await delay(150)};
  const shot=async name=>shots.push(await b.shot(name));
  const click=async text=>{assert.equal(await b.evaluate(`(()=>{const e=[...document.querySelectorAll('button,a')].find(e=>e.offsetParent!==null&&(e.getAttribute('aria-label')??e.textContent.trim())===${JSON.stringify(text)});if(!e)return false;e.click();return true})()`),true,'control '+text);await delay(100)};
  const noOverflow=async()=>{assert.ok(await b.evaluate('document.documentElement.scrollWidth<=innerWidth'), 'no horizontal overflow')};
