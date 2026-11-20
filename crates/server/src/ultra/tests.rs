@@ -440,6 +440,27 @@ async fn native_temperature_ack_without_readback_reports_unknown_measurements() 
 }
 
 #[tokio::test]
+async fn native_incomplete_workflow_never_denies_an_ack_or_repeats_a_write() {
+    let feed=feed::Feed::new();climate_reading(&feed);
+    let mut requests=feed.take_climate_requests().unwrap();
+    let probe=Probe::with_feed(feed.clone());let (tx,mut replies)=mpsc::channel(16);
+    probe.outgoing.lock().unwrap().insert(0,tx);
+    probe.set_climate_control(true,feed.climate().context).unwrap();
+    let body=request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.5))]));
+    let pending=probe.native_write(0,&body).unwrap().unwrap().unwrap();
+    let sent=requests.recv().await.unwrap();
+    feed.reset_climate();
+    sent.reply.send(false).unwrap();
+    probe.native_finished(0,pending,false).unwrap();
+    let response=opened(&replies.recv().await.unwrap());
+    assert_ne!(iid(response.get("errors").unwrap(),520),Some(&Value::Int(0)));
+    let message=probe.climate_control()["feedback"]["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("命令可能已生效"));
+    assert!(!message.contains("车辆未确认"));
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn native_transaction_limit_reports_recovery_without_losing_replay_protection() {
     let feed=feed::Feed::new();climate_reading(&feed);
     let mut requests=feed.take_climate_requests().unwrap();

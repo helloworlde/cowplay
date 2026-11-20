@@ -204,9 +204,9 @@ impl Link {
         }
     }
     pub async fn send(&self, message: &[u8], stop: &mut watch::Receiver<bool>) -> Result<()> {
-        self.send_checked(message, stop, &|| Ok(())).await
+        self.send_checked(message, stop, &|| Ok(()), &|| {}).await
     }
-    pub(super) async fn send_checked(&self, message: &[u8], stop: &mut watch::Receiver<bool>, before_write: &(impl Fn() -> Result<()> + Sync)) -> Result<()> {
+    pub(super) async fn send_checked(&self, message: &[u8], stop: &mut watch::Receiver<bool>, before_write: &(impl Fn() -> Result<()> + Sync), sending: &(impl Fn() + Sync)) -> Result<()> {
         let tx = self
             .proxy(&self.tx, "org.bluez.GattCharacteristic1")
             .await?;
@@ -221,7 +221,7 @@ impl Link {
             }
             let options = HashMap::from([("type", Value::from("request"))]);
             let args = (bytes, options);
-            tokio::select! {biased;_=stop.changed()=>return Err("Tesla BLE write cancelled".into()),r=tx.call::<_,_,()>("WriteValue",&args)=>r?}
+            tokio::select! {biased;_=stop.changed()=>return Err("Tesla BLE write cancelled".into()),r=async { sending(); tx.call::<_,_,()>("WriteValue",&args).await }=>r?}
         }
         self.write_complete.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
@@ -307,8 +307,10 @@ mod tests {
         let mut link = Link::using_bus(bus, ":1.42".into(), "S0000000000000000C", &mut rx)
             .await
             .unwrap();
-        link.send(&[7; 67], &mut rx).await.unwrap();
+        let started = std::sync::atomic::AtomicUsize::new(0);
+        link.send_checked(&[7; 67], &mut rx, &|| Ok(()), &|| { started.fetch_add(1, Ordering::SeqCst); }).await.unwrap();
         let writes = remote.writes.lock().unwrap().clone();
+        assert_eq!(started.load(Ordering::SeqCst), writes.len());
         assert!(writes.iter().all(|w| w.len() <= 20));
         assert_eq!(
             writes.concat(),

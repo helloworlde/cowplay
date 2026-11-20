@@ -331,14 +331,15 @@ async fn native_commands_recheck_revocation_after_cleanup_and_cancel_without_ret
     let revoke_poll=Arc::new(AtomicBool::new(false));let (grant,_)=watch::channel(None);
     let (stop,rx)=watch::channel(false);
     let actor=tokio::spawn(manager.clone().run_with(rx,{
-        let commands=commands.clone();let closed=closed.clone();let revoke_poll=revoke_poll.clone();let grant=grant.clone();
+        let commands=commands.clone();let closed=closed.clone();let revoke_poll=revoke_poll.clone();let grant=grant.clone();let manager=manager.clone();
         move |operation,_,feed,mut cancel| {
-            let commands=commands.clone();let closed=closed.clone();let revoke_poll=revoke_poll.clone();let grant=grant.clone();
+            let commands=commands.clone();let closed=closed.clone();let revoke_poll=revoke_poll.clone();let grant=grant.clone();let manager=manager.clone();
             Box::pin(async move { match operation {
                 Operation::Poll=>{let _=cancel.changed().await;if revoke_poll.swap(false,Ordering::SeqCst){grant.send_replace(None);grant.send_replace(Some(feed.climate().context));}Ok(Outcome::Done)},
                 Operation::ClimatePair=>Ok(Outcome::Done),
                 Operation::ClimateQuery=>Ok(Outcome::Climate(Some(ClimateState{hvac_on:Some(false),driver_temp_celsius:Some(21.0),passenger_temp_celsius:Some(22.0),min_temp_celsius:Some(15.0),max_temp_celsius:Some(28.0),sampled_ms:Some(now_ms()),..Default::default()}))),
                 Operation::ClimateCommand(_)=>{
+                    manager.state.lock().unwrap().climate.last_command_status="pending";
                     let n=commands.fetch_add(1,Ordering::SeqCst);
                     if n>0 {let _=cancel.changed().await;closed.fetch_add(1,Ordering::SeqCst);return Err("synthetic cancelled command".into());}
                     Ok(Outcome::Climate(None))
@@ -653,6 +654,7 @@ async fn command_timeout_resync_and_missing_ack_remain_unconfirmed_without_resen
     let polls = Arc::new(AtomicUsize::new(0));
     let observed_commands = commands.clone();
     let observed_polls = polls.clone();
+    let observed_manager = manager.clone();
     let (stop, rx) = watch::channel(false);
     let actor = tokio::spawn(
         manager
@@ -660,6 +662,7 @@ async fn command_timeout_resync_and_missing_ack_remain_unconfirmed_without_resen
             .run_with(rx, move |operation, _, _, mut stop| {
                 let commands = observed_commands.clone();
                 let polls = observed_polls.clone();
+                let manager = observed_manager.clone();
                 Box::pin(async move {
                     match operation {
                         Operation::Poll => {
@@ -680,6 +683,7 @@ async fn command_timeout_resync_and_missing_ack_remain_unconfirmed_without_resen
                             ..Default::default()
                         }))),
                         Operation::ClimateCommand(_) => {
+                            manager.state.lock().unwrap().climate.last_command_status = "pending";
                             match commands.fetch_add(1, Ordering::SeqCst) {
                                 0 => Err(f50_core::tesla::Error::Resync.into()),
                                 1 => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
@@ -954,13 +958,14 @@ async fn uncertain_temperature_requires_readback_before_next_single_zone_write()
     let physical=Arc::new(Mutex::new((21.0f32,22.0f32)));let writes=Arc::new(AtomicUsize::new(0));
     let (stop,rx)=watch::channel(false);
     let actor=tokio::spawn(manager.clone().run_with(rx,{
-        let physical=physical.clone();let writes=writes.clone();
+        let physical=physical.clone();let writes=writes.clone();let manager=manager.clone();
         move |operation,_,_,mut cancelled| {
-            let physical=physical.clone();let writes=writes.clone();
+            let physical=physical.clone();let writes=writes.clone();let manager=manager.clone();
             Box::pin(async move {match operation {
                 Operation::ClimatePair=>Ok(Outcome::Done),
                 Operation::ClimateQuery=>{let (driver,passenger)=*physical.lock().unwrap();Ok(Outcome::Climate(Some(ClimateState{driver_temp_celsius:Some(driver),passenger_temp_celsius:Some(passenger),min_temp_celsius:Some(15.0),max_temp_celsius:Some(28.0),sampled_ms:Some(now_ms()),..Default::default()})))},
                 Operation::ClimateCommand(ClimateCommand::SetTemperature{driver_celsius,passenger_celsius})=>{
+                    manager.state.lock().unwrap().climate.last_command_status="pending";
                     *physical.lock().unwrap()=(driver_celsius,passenger_celsius);
                     if writes.fetch_add(1,Ordering::SeqCst)==0 {Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())}
                     else {Ok(Outcome::Climate(Some(ClimateState{driver_temp_celsius:Some(driver_celsius),passenger_temp_celsius:Some(passenger_celsius),min_temp_celsius:Some(15.0),max_temp_celsius:Some(28.0),sampled_ms:Some(now_ms()),..Default::default()})))}
@@ -987,6 +992,30 @@ async fn uncertain_temperature_requires_readback_before_next_single_zone_write()
     assert_eq!(*physical.lock().unwrap(),(23.0,24.0));
     assert_eq!(writes.load(Ordering::SeqCst),2);
     stop.send(true).unwrap();actor.await.unwrap();
+}
+
+#[test]
+fn control_outcomes_preserve_send_evidence_and_official_possible_success_fault() {
+    use f50_core::tesla::Error;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Manager::new(dir.path(), Feed::new());
+    for (before, error, expected) in [
+        ("not_sent", Error::NotAuthorized, "not_sent"),
+        ("pending", Error::Rejected, "rejected"),
+        ("pending", Error::VehicleFault(7), "rejected"),
+        ("pending", Error::VehicleFault(25), "unconfirmed"),
+        ("pending", Error::Authentication, "unconfirmed"),
+        ("pending", Error::Expired, "unconfirmed"),
+        ("confirmed", Error::Malformed, "confirmed"),
+    ] {
+        manager.state.lock().unwrap().climate.last_command_status = before;
+        manager.completed(Operation::ClimateCommand(ClimateCommand::Power { on: true }), Err(error.into()));
+        let status = manager.status().climate;
+        assert_eq!(status.last_command_status, expected, "{error:?}");
+        assert!(status.error_code.is_some());
+        assert_eq!(status.vehicle_fault, match error { Error::VehicleFault(code) => Some(code), _ => None });
+        assert!(status.state.is_none());
+    }
 }
 
 #[test]

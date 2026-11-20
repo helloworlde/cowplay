@@ -49,8 +49,8 @@ fn response(payload: &[u8]) -> Result<Message<'_>> {
     let response = Message::parse(payload)?;
     if response
         .nested(1)?
-        .ok_or(Error::Malformed)?
-        .int(1)?
+        .and_then(|s| s.int(1).transpose())
+        .transpose()?
         .unwrap_or(0)
         != 0
     {

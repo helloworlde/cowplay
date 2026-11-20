@@ -252,7 +252,7 @@ impl Probe {
             confirmed
         };
         if let Some((id,body)) = pending.request.take() {
-            if !confirmed { self.climate_notice("车辆未确认本次温控操作，请检查连接后重试"); }
+            if !confirmed { self.climate_notice("本次温控流程未完成；命令可能已生效，请在车辆管理中核对确认与读回状态"); }
             else if self.feed.climate().current().is_none() { self.climate_notice("车辆已确认温控命令，状态读回失败，请刷新核对"); }
             let response = VehicleState::live_climate_response(&body,confirmed);
             self.native_replies.lock().unwrap().insert(id,(pending.context,body,response.clone()));

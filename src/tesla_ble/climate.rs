@@ -6,6 +6,8 @@ use tokio::sync::watch;
 pub(super) struct Reading {
     pub(super) state: Option<ClimateState>,
     pub(super) authorization_lost: bool,
+    pub(super) error_code: Option<&'static str>,
+    pub(super) vehicle_fault: Option<u32>,
     reusable: bool,
 }
 pub(super) async fn run_shared(
@@ -16,6 +18,7 @@ pub(super) async fn run_shared(
     command: Option<ClimateCommand>,
     authorized: impl Fn() + Send,
     before_command: impl Fn() -> Result<()> + Send + Sync,
+    sending: impl Fn() + Send + Sync,
     acknowledged: impl Fn() + Send,
     authorization_lost: impl Fn() + Send,
     store: Arc<Store>,
@@ -29,7 +32,7 @@ pub(super) async fn run_shared(
         authorized();
         let (link, client, _) = session.parts(index);
         if let Some(command) = command {
-            send_control(link, client, command, &mut stop, &before_command).await?;
+            send_control(link, client, command, &mut stop, &before_command, &sending).await?;
             acknowledged();
         }
         // A successful ACK is not a measurement. Independently fetch actual state;
@@ -71,6 +74,8 @@ pub(super) async fn run_shared(
             Ok(state) => Ok(Reading {
                 state: Some(state),
                 authorization_lost: false,
+                error_code: None,
+                vehicle_fault: None,
                 reusable: true,
             }),
             Err(error) if command.is_some() => {
@@ -79,12 +84,15 @@ pub(super) async fn run_shared(
                     Some(ProtocolError::NotAuthorized | ProtocolError::Authentication)
                 );
                 let reusable = super::worker::temporary_read_error(error.as_ref());
+                let (code, fault) = failure_reason(error.as_ref());
                 if lost {
                     authorization_lost();
                 }
                 Ok(Reading {
                     state: None,
                     authorization_lost: lost,
+                    error_code: Some(code),
+                    vehicle_fault: fault,
                     reusable,
                 })
             }
@@ -104,13 +112,14 @@ async fn send_control(
     command: ClimateCommand,
     stop: &mut watch::Receiver<bool>,
     before_command: &(impl Fn() -> Result<()> + Sync),
+    sending: &(impl Fn() + Sync),
 ) -> Result<()> {
     if *stop.borrow() {
         return Err("Tesla climate cancelled before command".into());
     }
     before_command()?;
     // A control operation is transmitted exactly once, including on resync.
-    link.send_checked(&client.climate_command(command)?, stop, before_command)
+    link.send_checked(&client.climate_command(command)?, stop, before_command, sending)
         .await?;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -120,6 +129,25 @@ async fn send_control(
         }
     })
     .await?
+}
+
+pub(super) fn failure_reason(error: &(dyn std::error::Error + Send + Sync + 'static)) -> (&'static str, Option<u32>) {
+    if let Some(error) = error.downcast_ref::<ProtocolError>() {
+        return match error {
+            ProtocolError::VehicleFault(code) => ("vehicle_fault", Some(*code)),
+            ProtocolError::NotAuthorized => ("not_authorized", None),
+            ProtocolError::Authentication => ("authentication_failed", None),
+            ProtocolError::Malformed => ("malformed_response", None),
+            ProtocolError::Rejected => ("vehicle_rejected", None),
+            ProtocolError::Resync => ("session_resync", None),
+            ProtocolError::Expired => ("timeout", None),
+            _ => ("protocol_error", None),
+        };
+    }
+    if let Some(error) = error.downcast_ref::<super::transport::Failure>() { return (error.stage, None); }
+    if error.is::<tokio::time::error::Elapsed>() || error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) { return ("timeout", None); }
+    if error.is::<zbus::Error>() { return ("dbus_failed", None); }
+    ("transport_or_cancelled", None)
 }
 #[cfg(test)]
 mod tests {
@@ -164,6 +192,7 @@ mod tests {
             },
             &mut cancelled,
             &guard,
+            &|| panic!("expired control must not start transmission"),
         )
         .await
         .unwrap_err();

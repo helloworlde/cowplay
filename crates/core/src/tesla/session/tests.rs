@@ -79,10 +79,11 @@ fn reply_envelope(c: &Client) -> Vec<u8> {
     out
 }
 pub fn synthetic_response(c: &Client, plain: &[u8]) -> Vec<u8> {
+    response_with_status(c, plain, 1, 0, 0)
+}
+fn response_with_status(c: &Client, plain: &[u8], counter: u32, operation: u64, fault: u32) -> Vec<u8> {
     let p = c.pending.as_ref().unwrap();
-    let counter = 1u32;
     let flags = 0u32;
-    let fault = 0u32;
     let aad = Sha256::digest(metadata(&[
         (0, &[9]),
         (1, &[c.domain]),
@@ -95,12 +96,83 @@ pub fn synthetic_response(c: &Client, plain: &[u8]) -> Vec<u8> {
     let (body, tag) = seal(&c.session.as_ref().unwrap().key[..], [9; 12], &aad, plain).unwrap();
     let mut signature = Vec::new();
     proto::bytes(1, &[9; 12], &mut signature);
-    proto::int(2, 1, &mut signature);
+    proto::int(2, u64::from(counter), &mut signature);
     proto::bytes(3, &tag, &mut signature);
     let mut out = reply_envelope(c);
     proto::bytes(10, &body, &mut out);
     proto::bytes(13, &proto::nested(9, &signature), &mut out);
+    let mut status = Vec::new();
+    proto::int(1, operation, &mut status);
+    proto::int(2, u64::from(fault), &mut status);
+    if operation != 0 || fault != 0 { proto::bytes(12, &status, &mut out); }
     out
+}
+
+#[test]
+fn authenticated_default_success_ack_and_climate_data_follow_official_protobuf_defaults() {
+    for command in [ClimateCommand::Power { on: false }, ClimateCommand::SetTemperature { driver_celsius: 21.5, passenger_celsius: 22.0 }, ClimateCommand::MaxDefrost { on: true }] {
+        for body in [Vec::new(), proto::nested(1, &[])] {
+            let mut c = synthetic_session();
+            c.climate_command(command).unwrap();
+            let ack = synthetic_response(&c, &body);
+            assert!(c.accept_climate_ack(&ack).unwrap());
+            assert!(!c.accept_climate_ack(&ack).unwrap());
+        }
+    }
+    let mut c = synthetic_session();
+    c.climate_query().unwrap();
+    let mut fields = Vec::new();
+    proto::fixed(103, 21.5f32.to_bits(), &mut fields);
+    let reply = synthetic_response(&c, &proto::nested(2, &proto::nested(4, &fields)));
+    assert_eq!(c.accept_climate_response(&reply).unwrap().unwrap().driver_temp_celsius, Some(21.5));
+    for body in [Vec::new(), proto::nested(1, &[]), proto::nested(2, &[])] {
+        let mut c = synthetic_session();
+        c.climate_query().unwrap();
+        let reply = synthetic_response(&c, &body);
+        assert_eq!(c.accept_climate_response(&reply), Err(Error::Malformed));
+    }
+}
+
+#[test]
+fn authenticated_duplicate_wait_is_ignored_until_current_terminal_response() {
+    for control in [false, true] {
+        let mut c = synthetic_session();
+        if control { c.climate_command(ClimateCommand::Power { on: true }).unwrap(); }
+        else { c.climate_query().unwrap(); }
+        let waiting = response_with_status(&c, &[], 3, 1, 0);
+        let older = response_with_status(&c, &[], 2, 1, 0);
+        for reply in [&waiting, &waiting, &older] {
+            if control { assert!(!c.accept_climate_ack(reply).unwrap()); }
+            else { assert!(c.accept_climate_response(reply).unwrap().is_none()); }
+            assert!(c.pending.is_some());
+        }
+        let body = if control { proto::nested(1, &[]) } else { proto::nested(2, &proto::nested(4, &[])) };
+        let terminal = response_with_status(&c, &body, 4, 0, 0);
+        if control { assert!(c.accept_climate_ack(&terminal).unwrap()); }
+        else { assert!(c.accept_climate_response(&terminal).unwrap().is_some()); }
+        assert!(c.pending.is_none());
+    }
+}
+
+#[test]
+fn authenticated_fault_takes_priority_over_wait_and_bad_duplicate_tags_still_fail() {
+    for fault in [7, 25] {
+        let mut c = synthetic_session();
+        c.climate_command(ClimateCommand::Power { on: true }).unwrap();
+        let reply = response_with_status(&c, &[], 1, 1, fault);
+        assert_eq!(c.accept_climate_ack(&reply), Err(Error::VehicleFault(fault)));
+        assert!(c.pending.is_none());
+    }
+    let mut c = synthetic_session();
+    c.climate_query().unwrap();
+    let waiting = response_with_status(&c, &[], 1, 1, 0);
+    assert!(c.accept_climate_response(&waiting).unwrap().is_none());
+    let mut bad = waiting;
+    // The encrypted body is empty; corrupt the response tag inside signature_data.
+    let tag = Message::parse(&bad).unwrap().nested(13).unwrap().unwrap().nested(9).unwrap().unwrap().bytes(3).unwrap().unwrap();
+    let index = tag.as_ptr() as usize - bad.as_ptr() as usize;
+    bad[index] ^= 1;
+    assert_eq!(c.accept_climate_response(&bad), Err(Error::Authentication));
 }
 #[test]
 fn encrypted_read_response_is_correlated_authenticated_and_consumed_once() {
@@ -303,7 +375,6 @@ fn climate_commands_require_authenticated_application_success_and_retire_on_time
     assert!(!c.accept_climate_ack(&ack).unwrap());
     for (body, error) in [
         (proto::nested(1, &[8, 1]), Error::Rejected),
-        (Vec::new(), Error::Malformed),
     ] {
         let mut c = synthetic_session();
         c.climate_command(ClimateCommand::Power { on: true })
