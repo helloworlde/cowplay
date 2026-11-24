@@ -25,6 +25,7 @@ pub struct Link {
     frames: Frames,
     ready: VecDeque<Vec<u8>>,
     connected: bool,
+    connect_pending: bool,
     notifying: bool,
     stage: &'static str,
     write_complete: std::sync::atomic::AtomicBool,
@@ -70,7 +71,7 @@ impl Link {
         let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(owner.as_str())?.build();
         let signals = zbus::MessageStream::for_match_rule(rule, &bus, Some(128)).await?;
         Ok(Self { bus, owner, adapter: format!("/org/bluez/hci{adapter}"), device: String::new(), rx: String::new(), tx: String::new(), signals,
-            frames: Frames::default(), ready: VecDeque::new(), connected: false, notifying: false, stage: "ble_scan_failed",
+            frames: Frames::default(), ready: VecDeque::new(), connected: false, connect_pending: false, notifying: false, stage: "ble_scan_failed",
             write_complete: std::sync::atomic::AtomicBool::new(true), closed: false })
     }
     #[cfg(test)]
@@ -161,18 +162,60 @@ impl Link {
         if *stop.borrow() {
             return Err("Tesla BLE cancelled before connect".into());
         }
-        self.connected = true; // Own the pending attempt even if Connect's reply is lost.
-        let target = self.proxy(&self.device, "org.bluez.Device1").await?;
-        tokio::select! {biased;_=stop.changed()=>return Err("Tesla BLE connect cancelled".into()),r=target.call::<_,_,()>("Connect",&())=>r?};
+        let target = Proxy::new(&self.bus, self.owner.as_str(), self.device.as_str(), "org.bluez.Device1").await?;
+        let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let setup_deadline = connect_deadline + Duration::from_secs(10);
+        let connect = tokio::time::timeout_at(connect_deadline, async {
+            self.connected = true;
+            self.connect_pending = true;
+            target.call_with_flags::<_, _, ()>("Connect", Default::default(), &()).await
+        });
+        match tokio::select! { biased;
+            _ = stop.changed() => return Err("Tesla BLE connect cancelled".into()),
+            result = connect => result,
+        } {
+            Ok(Ok(Some(()))) => self.connect_pending = false,
+            Ok(Ok(None)) => return Err(zbus::Error::InvalidReply.into()),
+            Ok(Err(error)) => {
+                drop(target);
+                if let zbus::Error::MethodError(name, _, _) = &error {
+                    self.connect_pending = false;
+                    if matches!(name.as_str(), "org.bluez.Error.AlreadyConnected" | "org.bluez.Error.InProgress") {
+                        self.connected = false;
+                    }
+                }
+                return Err(error.into());
+            }
+            Err(error) => {
+                // A lost reply does not invalidate an established link whose services are still resolving.
+                let connected = tokio::select! { biased;
+                    _ = stop.changed() => return Err("Tesla BLE connect cancelled".into()),
+                    connected = target.get_property::<bool>("Connected") => connected.unwrap_or(false),
+                };
+                if !connected { return Err(error.into()); }
+            }
+        }
         drop(target);
         self.stage = "ble_gatt_failed";
-        tokio::time::timeout(Duration::from_secs(10),async{
+        let gatt_deadline = setup_deadline.min(tokio::time::Instant::now() + Duration::from_secs(10));
+        tokio::time::timeout_at(gatt_deadline,async{
             loop {
-                if *stop.borrow(){return Err::<(),Box<dyn std::error::Error+Send+Sync>>("Tesla BLE services cancelled".into());}
-                if self.proxy(&self.device,"org.bluez.Device1").await?.get_property::<bool>("ServicesResolved").await?{return Ok(());}
-                tokio::select!{_=stop.changed()=>return Err("Tesla BLE services cancelled".into()),_=tokio::time::sleep(Duration::from_millis(50))=>{}}
+                tokio::select! { biased;
+                    _ = stop.changed() => return Err::<(), Box<dyn std::error::Error + Send + Sync>>("Tesla BLE services cancelled".into()),
+                    ready = async {
+                        let device = self.proxy(&self.device, "org.bluez.Device1").await?;
+                        let resolved = device.get_property::<bool>("ServicesResolved").await?;
+                        let connected = device.get_property::<bool>("Connected").await?;
+                        Ok::<_, zbus::Error>(connected && resolved)
+                    } => if ready? { return Ok(()); },
+                }
+                tokio::select! { biased;
+                    _ = stop.changed() => return Err("Tesla BLE services cancelled".into()),
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+                }
             }
         }).await??;
+        self.connect_pending = false;
         let paths =
             super::gatt::characteristics(&objects(&self.bus, &self.owner).await?, &self.device)?;
         self.rx = paths.rx;
@@ -267,29 +310,31 @@ impl Link {
             }
         }
     }
+    async fn disconnected(&self) -> bool {
+        match self.proxy(&self.device, "org.bluez.Device1").await {
+            Ok(device) => device.get_property::<bool>("Connected").await.ok() == Some(false),
+            Err(_) => false,
+        }
+    }
     pub async fn close(&mut self) -> Result<()> {
         if self.closed { return Ok(()); }
         let mut failed = false;
-        let disconnected = if self.device.is_empty() { false } else {
-            match self.proxy(&self.device, "org.bluez.Device1").await {
-                Ok(device) => device.get_property::<bool>("Connected").await.ok() == Some(false),
-                Err(_) => false,
-            }
-        };
-        if self.notifying {
-            self.notifying = false;
-            if !disconnected {
-                failed |= async { self.proxy(&self.rx, "org.bluez.GattCharacteristic1").await?.call::<_,_,()>("StopNotify", &()).await }.await.is_err();
-            }
+        let disconnected = self.connected && self.disconnected().await;
+        if self.notifying && !disconnected {
+            failed = async { self.proxy(&self.rx, "org.bluez.GattCharacteristic1").await?.call::<_,_,()>("StopNotify", &()).await }.await.is_err();
         }
-        if self.connected {
-            self.connected = false;
-            if !disconnected {
-                failed |= async { self.proxy(&self.device, "org.bluez.Device1").await?.call::<_,_,()>("Disconnect", &()).await }.await.is_err();
+        if self.connected && (!disconnected || self.connect_pending) {
+            let result = async { self.proxy(&self.device, "org.bluez.Device1").await?.call::<_,_,()>("Disconnect", &()).await }.await;
+            if result.is_ok() {
+                self.connect_pending = false;
             }
+            failed |= result.is_err();
         }
+        if failed && !self.connect_pending && self.disconnected().await { failed = false; }
         failed |= self.bus.clone().close().await.is_err();
         if failed { return Err(Box::new(Failure { stage: "cleanup_failed", cleanup_uncertain: true })); }
+        self.notifying = false;
+        self.connected = false;
         self.closed = true;
         Ok(())
     }

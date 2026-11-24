@@ -242,6 +242,7 @@ async fn read_session(session: &mut super::session::Session, config: &Config, fe
             session.sleep_check = tokio::time::Instant::now() + Duration::from_secs(30);
         }
         if session.asleep == Some(true) {
+                session.health.silent_reads = 0;
                 feed.status(true, true, "vehicle_asleep");
                 tokio::select! { biased; _=stop.changed()=>return Ok(()), _=tokio::time::sleep_until(session.sleep_check)=>{} }
                 continue;
@@ -256,8 +257,7 @@ async fn read_session(session: &mut super::session::Session, config: &Config, fe
         feed.status(true, true, "reading");
         let (link, client, health) = session.parts(index);
         let mut source = AuthenticatedReads { link, client, io_stop };
-        poll_round(&mut source, feed, stop, phase, health).await?;
-        *failures = 0;
+        if poll_round(&mut source, feed, stop, phase, health).await? { *failures = 0; }
         session.next_poll = tokio::time::Instant::now()+Duration::from_secs(5);
         if *stop.borrow() { return Ok(()); }
     }
@@ -310,36 +310,60 @@ impl ReadSource for AuthenticatedReads<'_> {
     }
 }
 #[derive(Default)]
-pub(super) struct ReadHealth { pub(super) failures: [u8; 4], pub(super) retry_at: [Option<tokio::time::Instant>; 4] }
+pub(super) struct ReadHealth {
+    pub(super) failures: [u8; 4],
+    pub(super) retry_at: [Option<tokio::time::Instant>; 4],
+    silent_reads: usize,
+}
 fn reconnect_delay(failures: u32) -> Duration { Duration::from_secs((2u64 << failures.saturating_sub(1).min(9)).min(900)) }
 fn category_delay(failures: u8) -> Duration { Duration::from_secs((5u64 << failures.saturating_sub(3).min(6)).min(300)) }
 pub(super) fn temporary_read_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     matches!(error.downcast_ref::<ProtocolError>(), Some(ProtocolError::VehicleFault(1 | 2 | 11)))
-        || error.is::<tokio::time::error::Elapsed>()
+        || read_timed_out(error)
+}
+fn read_timed_out(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error.is::<tokio::time::error::Elapsed>()
         || error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
 }
-async fn poll_round(source: &mut impl ReadSource, feed: &Feed, stop: &mut watch::Receiver<bool>, phase: &mut &'static str, health: &mut ReadHealth) -> Result<()> {
+async fn poll_round(source: &mut impl ReadSource, feed: &Feed, stop: &mut watch::Receiver<bool>, phase: &mut &'static str, health: &mut ReadHealth) -> Result<bool> {
     poll_round_at(source, feed, stop, phase, health, tokio::time::Instant::now()).await
 }
-async fn poll_round_at(source: &mut impl ReadSource, feed: &Feed, stop: &mut watch::Receiver<bool>, phase: &mut &'static str, health: &mut ReadHealth, now: tokio::time::Instant) -> Result<()> {
+async fn poll_round_at(source: &mut impl ReadSource, feed: &Feed, stop: &mut watch::Receiver<bool>, phase: &mut &'static str, health: &mut ReadHealth, now: tokio::time::Instant) -> Result<bool> {
+    let mut answered = false;
     for (index, category) in Category::ALL.into_iter().enumerate() {
-        if *stop.borrow() { return Ok(()); }
+        if *stop.borrow() { break; }
         if health.retry_at[index].is_some_and(|at| at > now) { continue; }
         *phase = match category { Category::Charge => "charge_read_failed", Category::Tires => "tire_read_failed", Category::Drive => "drive_read_failed", Category::Climate => "climate_read_failed" };
         match source.query(category, stop).await {
-            Ok(update) => { health.failures[index] = 0; health.retry_at[index] = None; feed.apply(update); }
+            Ok(update) => {
+                answered = true;
+                health.silent_reads = 0;
+                health.failures[index] = 0;
+                health.retry_at[index] = None;
+                feed.apply(update);
+            }
             // An unsupported/new read category or its access restriction must not
             // tear down otherwise useful Monitor telemetry on older firmware.
             Err(error) if temporary_read_error(error.as_ref()) || matches!(category, Category::Drive | Category::Climate) && matches!(error.downcast_ref::<ProtocolError>(), Some(ProtocolError::Rejected | ProtocolError::VehicleFault(7 | 8 | 9))) => {
+                if read_timed_out(error.as_ref()) {
+                    health.silent_reads = health.silent_reads.saturating_add(1);
+                } else {
+                    answered = true;
+                    health.silent_reads = 0;
+                }
                 health.failures[index] = health.failures[index].saturating_add(1);
                 let paused = health.failures[index] >= 3;
                 feed.read_failed(category, paused);
                 health.retry_at[index] = paused.then(|| now + category_delay(health.failures[index]));
+                if health.silent_reads >= Category::ALL.len() {
+                    *phase = "ble_gatt_failed";
+                    return Err("Tesla BLE data channel stopped responding".into());
+                }
             }
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    Ok(answered)
 }
 
 #[cfg(test)]
@@ -430,6 +454,32 @@ mod tests {
         let (_cancel,mut stop)=watch::channel(false); let mut phase="reading";
         poll_round(&mut source,&feed,&mut stop,&mut phase,&mut ReadHealth::default()).await.unwrap();
         assert_eq!(source.calls, Category::ALL);
+    }
+
+    #[tokio::test]
+    async fn consecutive_timeouts_reopen_silent_gatt_but_a_vehicle_reply_breaks_the_streak() {
+        for responds in [false, true] {
+            let mut source = Replies::default();
+            for replies in &mut source.replies {
+                replies.push_back(Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()));
+            }
+            if responds {
+                source.replies[Category::Tires.index()][0] = Err(ProtocolError::VehicleFault(1).into());
+            }
+            let feed = Feed::new();
+            let (_cancel, mut stop) = watch::channel(false);
+            let mut phase = "reading";
+            let mut health = ReadHealth::default();
+            let result = poll_round(&mut source, &feed, &mut stop, &mut phase, &mut health).await;
+            assert_eq!(source.calls, Category::ALL);
+            if responds {
+                assert!(result.unwrap());
+                assert_eq!(health.silent_reads, 2);
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "Tesla BLE data channel stopped responding");
+                assert_eq!(phase, "ble_gatt_failed");
+            }
+        }
     }
 
     #[derive(Default)] struct Replies { replies: [VecDeque<Result<Update>>;4], calls: Vec<Category> }

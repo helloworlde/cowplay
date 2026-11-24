@@ -2070,7 +2070,7 @@ mod wire_tests {
         h.vehicle.publish_climate(true,Some(f50_core::vehicle::ClimateState{sampled_ms:Some(now),..Default::default()}),Some(now));
         let mut vehicle_requests=h.vehicle.take_climate_requests().unwrap();
         let (vehicle_grant,_)=tokio::sync::watch::channel(Some(h.vehicle.climate().context));
-        let _readback=h.vehicle.request_climate(h.vehicle.climate().context,Some(f50_core::vehicle::ClimateCommand::Power{on:true}),vehicle_grant.subscribe(),[false;2]).unwrap();
+        let _readback=h.vehicle.request_climate(&h.vehicle.climate(),Some(f50_core::vehicle::ClimateCommand::Power{on:true}),vehicle_grant.subscribe(),[false;2]).unwrap();
         let delayed_vehicle=vehicle_requests.recv().await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

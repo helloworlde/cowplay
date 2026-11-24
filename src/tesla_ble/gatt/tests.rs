@@ -18,6 +18,8 @@ pub(in crate::tesla_ble) struct Remote {
     fail_connect: AtomicBool,
     fail_cleanup: AtomicBool,
     hang_connect: AtomicBool,
+    drop_during_cleanup: AtomicBool,
+    delay_services: AtomicBool,
     pub(in crate::tesla_ble) writes: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 struct Device(Arc<Remote>);
@@ -38,7 +40,7 @@ impl Device {
                 "org.bluez.Device1",
                 HashMap::from([
                     ("Connected", Value::from(true)),
-                    ("ServicesResolved", Value::from(true)),
+                    ("ServicesResolved", Value::from(!self.0.delay_services.load(Ordering::SeqCst))),
                 ]),
                 Vec::<String>::new(),
             ),
@@ -46,6 +48,10 @@ impl Device {
         .await?;
         if self.0.hang_connect.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        if self.0.delay_services.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10_300)).await;
+            self.0.delay_services.store(false, Ordering::SeqCst);
         }
         if self.0.fail_connect.load(Ordering::SeqCst) {
             return Err(zbus::fdo::Error::Failed(
@@ -56,6 +62,9 @@ impl Device {
     }
     fn disconnect(&self) -> zbus::fdo::Result<()> {
         self.0.disconnects.fetch_add(1, Ordering::SeqCst);
+        if self.0.drop_during_cleanup.load(Ordering::SeqCst) && !self.0.connected.load(Ordering::SeqCst) {
+            return Err(zbus::fdo::Error::Failed("synthetic link already disconnected".into()));
+        }
         if self.0.fail_cleanup.load(Ordering::SeqCst) {
             return Err(zbus::fdo::Error::Failed(
                 "synthetic disconnect failure".into(),
@@ -70,7 +79,7 @@ impl Device {
     }
     #[zbus(property)]
     fn services_resolved(&self) -> bool {
-        self.0.connected.load(Ordering::SeqCst)
+        self.0.connected.load(Ordering::SeqCst) && !self.0.delay_services.load(Ordering::SeqCst)
     }
     #[zbus(property, name = "UUIDs")]
     fn uuids(&self) -> Vec<String> {
@@ -145,8 +154,13 @@ impl Characteristic {
         }
         Ok(())
     }
-    fn stop_notify(&self) {
+    fn stop_notify(&self) -> zbus::fdo::Result<()> {
         self.0.unsubscribes.fetch_add(1, Ordering::SeqCst);
+        if self.0.drop_during_cleanup.load(Ordering::SeqCst) {
+            self.0.connected.store(false, Ordering::SeqCst);
+            return Err(zbus::fdo::Error::Failed("synthetic link dropped before unsubscribe".into()));
+        }
+        Ok(())
     }
 }
 pub(in crate::tesla_ble) async fn fixture() -> (Connection, Connection, Arc<Remote>) {
@@ -179,6 +193,51 @@ pub(in crate::tesla_ble) async fn fixture() -> (Connection, Connection, Arc<Remo
         .build();
     let (server, client) = tokio::try_join!(server, client).unwrap();
     (server, client, remote)
+}
+
+#[tokio::test]
+async fn production_connect_outlives_the_property_query_deadline() {
+    let (_server, bus, remote) = fixture().await;
+    let (_stop, mut cancelled) = watch::channel(false);
+    remote.hang_connect.store(true, Ordering::SeqCst);
+    let mut link = super::super::transport::Link::using_bus(bus, OWNER.into(), "S0000000000000000C", &mut cancelled).await.unwrap();
+    assert!(remote.connected.load(Ordering::SeqCst));
+    assert_eq!(remote.subscribes.load(Ordering::SeqCst), 1);
+    assert_eq!(remote.disconnects.load(Ordering::SeqCst), 0);
+    link.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn established_link_waits_for_services_after_connect_reply_deadline() {
+    let (_server, bus, remote) = fixture().await;
+    let (_stop, mut cancelled) = watch::channel(false);
+    remote.delay_services.store(true, Ordering::SeqCst);
+    let mut link = super::super::transport::Link::using_bus(bus, OWNER.into(), "S0000000000000000C", &mut cancelled).await.unwrap();
+    assert!(remote.connected.load(Ordering::SeqCst));
+    assert_eq!(remote.subscribes.load(Ordering::SeqCst), 1);
+    assert_eq!(remote.disconnects.load(Ordering::SeqCst), 0);
+    link.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn production_cleanup_rechecks_whether_the_link_dropped() {
+    for dropped in [true, false] {
+        let (_server, bus, remote) = fixture().await;
+        let (_stop, mut cancelled) = watch::channel(false);
+        let mut link = super::super::transport::Link::using_bus(bus, OWNER.into(), "S0000000000000000C", &mut cancelled).await.unwrap();
+        remote.drop_during_cleanup.store(dropped, Ordering::SeqCst);
+        remote.fail_cleanup.store(true, Ordering::SeqCst);
+        let result = link.close().await;
+        if dropped {
+            assert!(!remote.connected.load(Ordering::SeqCst));
+            result.unwrap();
+        } else {
+            assert!(remote.connected.load(Ordering::SeqCst));
+            assert_eq!(result.unwrap_err().to_string(), "Tesla BLE cleanup_failed");
+        }
+        assert_eq!(remote.unsubscribes.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.disconnects.load(Ordering::SeqCst), 1);
+    }
 }
 #[tokio::test]
 async fn gatt_discovers_subscribes_reassembles_and_cleans_up() {

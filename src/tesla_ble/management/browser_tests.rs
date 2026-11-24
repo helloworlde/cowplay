@@ -34,7 +34,7 @@ async fn browser_uses_real_tesla_api_persistence_and_pairing_lifecycle() {
     let cache_requests = Arc::new(AtomicUsize::new(0));
     let actor = {
         let (starts, active, closes, enrollments, authorized, outcomes) = (starts.clone(), active.clone(), closes.clone(), enrollments.clone(), authorized.clone(), outcomes.clone());
-        tokio::spawn(admin.tesla.clone().run_with(stopped, move |operation, config, feed, mut cancelled| {
+        tokio::spawn(admin.tesla.clone().run_with(stopped, move |operation, config, feed, mut cancelled, _| {
             let (starts, active, closes, enrollments, authorized) = (starts.clone(), active.clone(), closes.clone(), enrollments.clone(), authorized.clone());
             let mut outcome = outcomes.subscribe();
             Box::pin(async move {

@@ -8,7 +8,11 @@ pub(super) struct Reading {
     pub(super) authorization_lost: bool,
     pub(super) error_code: Option<&'static str>,
     pub(super) vehicle_fault: Option<u32>,
-    reusable: bool,
+    pub(super) reusable: bool,
+}
+pub(super) struct Report {
+    pub(super) result: Result<Reading>,
+    pub(super) cleanup_failed: bool,
 }
 pub(super) async fn run_shared(
     config: Config,
@@ -19,10 +23,10 @@ pub(super) async fn run_shared(
     authorized: impl Fn() + Send,
     before_command: impl Fn() -> Result<()> + Send + Sync,
     sending: impl Fn() + Send + Sync,
-    acknowledged: impl Fn() + Send,
+    acknowledged: impl FnOnce() + Send,
     authorization_lost: impl Fn() + Send,
     store: Arc<Store>,
-) -> Result<Reading> {
+) -> Result<Report> {
     let mut session = store.take(&config, bus, adapter, &mut stop).await?;
     let result = async {
         let index = session.authenticate(&config, false, &mut stop).await?;
@@ -100,10 +104,12 @@ pub(super) async fn run_shared(
         }
     }
     .await;
-    // Failed control/authentication or partial traffic is never a retained session.
-    let retain = result.as_ref().is_ok_and(|r| r.reusable);
-    session.finish(Some(&store), retain).await?;
-    result
+    let retain = match &result {
+        Ok(reading) => reading.reusable,
+        Err(error) => command.is_none() && super::worker::temporary_read_error(error.as_ref()),
+    };
+    let cleanup_failed = session.finish(Some(&store), retain).await.is_err();
+    Ok(Report { result, cleanup_failed })
 }
 
 async fn send_control(

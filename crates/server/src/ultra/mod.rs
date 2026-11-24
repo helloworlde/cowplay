@@ -3,11 +3,12 @@
 mod livi;
 mod trace;
 pub use crate::vehicle as feed;
+use feed::{ClimateReply, ClimateResponse};
 
 use f50_core::{bplist, crypto::{derive, ControlCipher}};
 use livi::vehicle_state::{Lane, VehicleState};
-use std::{collections::BTreeMap, io, net::IpAddr, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Duration};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::{mpsc, oneshot, watch}};
+use std::{collections::BTreeMap, future::{Future, poll_fn}, io, net::IpAddr, pin::Pin, sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering}}, task::Poll, time::Duration};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::{mpsc, watch}};
 use f50_core::vehicle::ClimateCommand;
 
 pub const FEATURE: &str = "vehicleStateProtocol";
@@ -36,22 +37,61 @@ pub struct Probe {
     outgoing: Mutex<BTreeMap<u8, mpsc::Sender<Vec<u8>>>>,
     feed:Arc<feed::Feed>,
     native: watch::Sender<Option<u64>>,
-    native_defrost: Mutex<bool>,
-    native_busy: Arc<AtomicBool>,
-    native_read_busy: Arc<AtomicBool>,
-    native_replies: Mutex<BTreeMap<i64, (u64, Vec<u8>, Vec<u8>)>>,
+    native_scope: Mutex<NativeScope>,
+    native_busy: Arc<AtomicUsize>,
+    native_read_busy: Arc<AtomicUsize>,
+    native_replies: Arc<Mutex<BTreeMap<i64, NativeTransaction>>>,
     climate_feedback: Mutex<(u64, u64, &'static str)>,
 }
+#[derive(Default)]
+struct NativeScope {
+    authorization_epoch: u64,
+    max_defrost: bool,
+}
+struct NativeTransaction {
+    context: u64,
+    body: Vec<u8>,
+    grant: watch::Receiver<Option<u64>>,
+    original_lane: u8,
+    response: Option<Vec<u8>>,
+    waiters: [Option<mpsc::Sender<Vec<u8>>>; 2],
+}
 struct NativePending {
-    request: Option<(i64, Vec<u8>)>,
-    reply: oneshot::Receiver<bool>,
+    request: Option<i64>,
+    replies: Arc<Mutex<BTreeMap<i64, NativeTransaction>>>,
+    result: ClimateResponse,
+    acknowledged: bool,
     context: u64,
     deadline: tokio::time::Instant,
     grant: watch::Receiver<Option<u64>>,
-    busy: Arc<AtomicBool>,
+    busy: Arc<AtomicUsize>,
+}
+impl NativePending {
+    fn current(&self, context: u64) -> bool {
+        self.context == context && *self.grant.borrow() == Some(context) && !self.grant.has_changed().unwrap_or(true)
+    }
+
+    fn missing_reply(&self) -> ClimateReply {
+        if self.request.is_none() { ClimateReply::Read(false) }
+        else if self.result.sent.load(Ordering::Acquire) { ClimateReply::Unconfirmed }
+        else { ClimateReply::NotSent }
+    }
 }
 impl Drop for NativePending {
-    fn drop(&mut self) { self.busy.store(false, Ordering::Release); }
+    fn drop(&mut self) {
+        if let Some(id) = self.request {
+            if let Some(transaction) = self.replies.lock().unwrap().get_mut(&id).filter(|transaction| transaction.response.is_none()) {
+                let response = VehicleState::live_climate_response(&transaction.body, false);
+                transaction.response = Some(response.clone());
+                for (lane, waiter) in std::mem::take(&mut transaction.waiters).into_iter().enumerate() {
+                    if let Some(waiter) = waiter.filter(|_| lane != usize::from(transaction.original_lane)) {
+                        let _ = waiter.try_send(response.clone());
+                    }
+                }
+            }
+        }
+        self.busy.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct Registration {
@@ -85,19 +125,20 @@ impl Probe {
         state.set_live_climate(displayed.climate.as_ref(),true);
         state.set_live_readings(&snapshot);
         let (native, _) = watch::channel(None);
-        Arc::new(Self {state:Mutex::new(state),trace:trace::Trace::default(),display_context:AtomicU64::new(snapshot.display_context),outgoing:Mutex::new(BTreeMap::new()),feed,native,native_defrost:Mutex::new(false),native_busy:Arc::new(AtomicBool::new(false)),native_read_busy:Arc::new(AtomicBool::new(false)),native_replies:Mutex::new(BTreeMap::new()),climate_feedback:Mutex::new((0,0,""))})
+        Arc::new(Self {state:Mutex::new(state),trace:trace::Trace::default(),display_context:AtomicU64::new(snapshot.display_context),outgoing:Mutex::new(BTreeMap::new()),feed,native,native_scope:Mutex::default(),native_busy:Arc::default(),native_read_busy:Arc::default(),native_replies:Arc::default(),climate_feedback:Mutex::new((0,0,""))})
     }
     pub fn climate_control(&self) -> serde_json::Value {
         let snapshot = self.feed.climate();
         let (sequence, at_ms, message) = *self.climate_feedback.lock().unwrap();
-        let allowed=*self.native.borrow()==Some(snapshot.context);
-        serde_json::json!({"context":snapshot.context,"available":snapshot.current().is_some(),"allowed":allowed,"max_defrost_allowed":allowed&&*self.native_defrost.lock().unwrap(),"feedback":{"sequence":sequence,"at_ms":at_ms,"age_ms":feed::now_ms().saturating_sub(at_ms),"message":message}})
+        let scope = self.native_scope.lock().unwrap();
+        let allowed = snapshot.authorized && scope.authorization_epoch == snapshot.authorization_epoch && *self.native.borrow() == Some(snapshot.context);
+        serde_json::json!({"context":snapshot.context,"available":snapshot.current().is_some(),"allowed":allowed,"max_defrost_allowed":allowed&&scope.max_defrost,"feedback":{"sequence":sequence,"at_ms":at_ms,"age_ms":feed::now_ms().saturating_sub(at_ms),"message":message}})
     }
     fn climate_notice(&self, message: &'static str) {
         let mut feedback = self.climate_feedback.lock().unwrap();
         *feedback = (feedback.0.wrapping_add(1), feed::now_ms(), message);
     }
-    pub fn revoke_climate_control(&self) { let mut scope=self.native_defrost.lock().unwrap();self.native.send_replace(None);*scope=false; }
+    pub fn revoke_climate_control(&self) { let mut scope=self.native_scope.lock().unwrap();self.native.send_replace(None);scope.max_defrost=false; }
     pub fn set_climate_control(&self, enabled: bool, context: u64) -> Result<(), &'static str> {
         self.set_climate_scope(enabled,context,false)
     }
@@ -109,17 +150,25 @@ impl Probe {
         }
         // Reauthorization first retires every queued grant receiver, including
         // a pending maximum-defrost request. Old clients keep their old scope.
-        let mut scope=self.native_defrost.lock().unwrap();
+        let mut scope=self.native_scope.lock().unwrap();
         self.native.send_replace(None);
-        *scope=enabled&&max_defrost;
+        scope.authorization_epoch = snapshot.authorization_epoch;
+        scope.max_defrost=enabled&&max_defrost;
         if enabled {self.native.send_replace(Some(snapshot.context));}
         Ok(())
     }
     fn refresh(&self)->io::Result<()> {
         let mut state=self.state.lock().unwrap();let snapshot=self.feed.snapshot();let displayed=snapshot.carplay_values();let mut updates=state.set_live_values(&displayed,snapshot.values.tires_kpa.map(|v|v.is_some()));
-        let climate = self.feed.climate();
-        let revoked = self.native.borrow().is_some_and(|context| context != climate.context);
-        if revoked { self.revoke_climate_control(); }
+        {
+            let mut scope = self.native_scope.lock().unwrap();
+            let climate = self.feed.climate();
+            let revoke = self.native.borrow().is_some_and(|context| context != climate.context
+                || scope.authorization_epoch != climate.authorization_epoch && self.native_busy.load(Ordering::Acquire) == 0);
+            if revoke {
+                self.native.send_replace(None);
+                scope.max_defrost = false;
+            }
+        }
         let new_vehicle=self.display_context.swap(snapshot.display_context,Ordering::AcqRel)!=snapshot.display_context;
         updates.extend(state.set_live_climate(displayed.climate.as_ref(),new_vehicle));
         updates.extend(state.set_live_readings(&snapshot));
@@ -186,17 +235,21 @@ impl Probe {
     fn send(&self, lane: u8, message: Vec<u8>) -> io::Result<()> {
         self.outgoing.lock().unwrap().get(&lane).ok_or_else(||failure("Ultra reply channel missing"))?.try_send(message).map_err(failure)
     }
-    fn start_native(&self, context: u64, grant: watch::Receiver<Option<u64>>, command: Option<ClimateCommand>, request: Option<(i64, Vec<u8>)>, temperature_zones: [bool; 2]) -> Option<NativePending> {
-        // One user write may wait behind one telemetry read. Separate ownership
-        // keeps a background refresh from rejecting a temperature press.
-        let busy = if command.is_some() { &self.native_busy } else {
-            if self.native_busy.load(Ordering::Acquire) { return None; }
-            &self.native_read_busy
+    fn start_native(&self, context: u64, grant: watch::Receiver<Option<u64>>, command: Option<ClimateCommand>, request: Option<i64>, temperature_zones: [bool; 2]) -> Option<NativePending> {
+        let climate = self.feed.climate();
+        if climate.context != context || self.native_scope.lock().unwrap().authorization_epoch != climate.authorization_epoch { return None; }
+        let (busy, limit) = match command {
+            Some(ClimateCommand::SetTemperature { .. }) => (&self.native_busy, 2),
+            Some(_) => (&self.native_busy, 1),
+            None => {
+                if self.native_busy.load(Ordering::Acquire) != 0 { return None; }
+                (&self.native_read_busy, 1)
+            }
         };
-        if busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() { return None; }
-        match self.feed.request_climate(context,command,grant.clone(),temperature_zones) {
-            Some(reply) => Some(NativePending { request,reply,context,deadline:tokio::time::Instant::now()+Duration::from_secs(45),grant,busy:busy.clone() }),
-            None => { busy.store(false,Ordering::Release); None }
+        busy.try_update(Ordering::AcqRel, Ordering::Acquire, |count| (count < limit).then_some(count + 1)).ok()?;
+        match self.feed.request_climate(&climate,command,grant.clone(),temperature_zones) {
+            Some(result) => Some(NativePending { request,replies:self.native_replies.clone(),result,acknowledged:false,context,deadline:tokio::time::Instant::now()+Duration::from_secs(45),grant,busy:busy.clone() }),
+            None => { busy.fetch_sub(1,Ordering::AcqRel); None }
         }
     }
     fn native_write(&self, lane: u8, body: &[u8]) -> io::Result<Option<Option<NativePending>>> {
@@ -208,18 +261,34 @@ impl Probe {
         // still requiring fresh Driver authorization before constructing control.
         let current = climate.current().and_then(|_| climate.displayed(&snapshot));
         let Some((transaction, command, defrost_requested, zones)) = VehicleState::live_climate_write(body,current) else { return Ok(None); };
-        let defrost_denied=defrost_requested&&!*self.native_defrost.lock().unwrap();
+        let (defrost_denied, authorized) = {
+            let scope = self.native_scope.lock().unwrap();
+            (defrost_requested && !scope.max_defrost, climate.authorized && scope.authorization_epoch == climate.authorization_epoch)
+        };
         if !defrost_denied && *grant.borrow() == Some(climate.context) && !grant.has_changed().unwrap_or(true) {
             if let Some(id) = transaction {
-                let cache = self.native_replies.lock().unwrap();
-                if let Some((context,prior,response)) = cache.get(&id) {
-                    self.send(lane,if *context==climate.context && prior==body { response.clone() } else { VehicleState::live_climate_response(body,false) })?;
+                let mut cache = self.native_replies.lock().unwrap();
+                let sender = self.outgoing.lock().unwrap().get(&lane).cloned().ok_or_else(|| failure("Ultra reply channel missing"))?;
+                if let Some(transaction) = cache.get_mut(&id) {
+                    let response = if transaction.context != climate.context || transaction.body != body
+                        || transaction.grant.has_changed().unwrap_or(true)
+                    {
+                        VehicleState::live_climate_response(body, false)
+                    } else if let Some(response) = &transaction.response {
+                        if authorized { response.clone() } else { VehicleState::live_climate_response(body, false) }
+                    } else {
+                        transaction.waiters[usize::from(lane)] = Some(sender);
+                        return Ok(Some(None));
+                    };
+                    drop(cache);
+                    sender.try_send(response).map_err(failure)?;
                     return Ok(Some(None));
                 }
                 if let (Ok(command),true) = (command,cache.len() < 256) {
-                    drop(cache);
-                    if let Some(pending) = self.start_native(climate.context,grant,Some(command),Some((id,body.to_vec())),zones) {
-                        self.native_replies.lock().unwrap().insert(id,(climate.context,body.to_vec(),VehicleState::live_climate_response(body,false)));
+                    if let Some(pending) = self.start_native(climate.context,grant.clone(),Some(command),Some(id),zones) {
+                        let mut waiters = [None, None];
+                        waiters[usize::from(lane)] = Some(sender);
+                        cache.insert(id, NativeTransaction { context: climate.context, body: body.to_vec(), grant, original_lane: lane, response: None, waiters });
                         return Ok(Some(Some(pending)));
                     }
                 }
@@ -230,7 +299,7 @@ impl Probe {
         } else if climate.current().is_none() {
             if self.feed.snapshot().connected { "温控状态不可用，请读取车辆状态后重试" }
             else { "车辆未连接，操作未发送；当前为温控预设" }
-        } else if *self.native.borrow() != Some(climate.context) {
+        } else if !authorized || *self.native.borrow() != Some(climate.context) {
             "温控未授权，请在车辆管理中允许本次会话"
         } else if self.native_replies.lock().unwrap().len() >= 256 {
             "本次会话温控事务已达上限，请重新连接 CarPlay 后授权"
@@ -240,24 +309,69 @@ impl Probe {
         self.send(lane,VehicleState::live_climate_response(body,false))?;
         Ok(Some(None))
     }
-    fn native_finished(&self, lane: u8, mut pending: NativePending, confirmed: bool) -> io::Result<()> {
-        let confirmed = {
-            let mut scope=self.native_defrost.lock().unwrap();
-            let current = *pending.grant.borrow() == Some(pending.context) && !pending.grant.has_changed().unwrap_or(true) && pending.context == self.feed.climate().context;
-            let confirmed = confirmed && current;
-            // An old background read must not revoke a newer authorization.
-            if pending.request.is_none() && current && (!confirmed || self.feed.climate().current().is_none()) {
-                self.native.send_replace(None);*scope=false;
+    async fn wait_native(&self, lane: u8, mut pending: NativePending) -> io::Result<()> {
+        let mut deadline = pending.deadline;
+        if let (Some(id), Some(ack)) = (pending.request, pending.result.acknowledged.take()) {
+            tokio::select! { biased;
+                ack = ack => {
+                    if ack.is_ok() && pending.current(self.feed.climate().context) {
+                        self.send_native_response(lane, id, true)?;
+                        pending.acknowledged = true;
+                        self.climate_notice("车辆已确认温控命令，正在读取车辆状态");
+                        deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+                    }
+                }
+                reply = tokio::time::timeout_at(deadline, &mut pending.result.reply) => {
+                    let reply = reply.ok().and_then(Result::ok).unwrap_or_else(|| pending.missing_reply());
+                    return self.native_finished(lane, pending, reply);
+                }
             }
-            confirmed
-        };
-        if let Some((id,body)) = pending.request.take() {
-            if !confirmed { self.climate_notice("本次温控流程未完成；命令可能已生效，请在车辆管理中核对确认与读回状态"); }
-            else if self.feed.climate().current().is_none() { self.climate_notice("车辆已确认温控命令，状态读回失败，请刷新核对"); }
-            let response = VehicleState::live_climate_response(&body,confirmed);
-            self.native_replies.lock().unwrap().insert(id,(pending.context,body,response.clone()));
-            self.send(lane,response)?;
         }
+        let reply = tokio::time::timeout_at(deadline, &mut pending.result.reply).await
+            .ok().and_then(Result::ok).unwrap_or_else(|| pending.missing_reply());
+        self.native_finished(lane, pending, reply)
+    }
+
+    fn send_native_response(&self, lane: u8, id: i64, confirmed: bool) -> io::Result<()> {
+        let (response, waiters) = {
+            let mut cache = self.native_replies.lock().unwrap();
+            let transaction = cache.get_mut(&id).ok_or_else(|| failure("Ultra climate transaction missing"))?;
+            if transaction.response.is_some() { return Ok(()); }
+            let response = VehicleState::live_climate_response(&transaction.body, confirmed);
+            transaction.response = Some(response.clone());
+            (response, std::mem::take(&mut transaction.waiters))
+        };
+        let mut origin = Ok(());
+        for (target, waiter) in waiters.into_iter().enumerate() {
+            if let Some(waiter) = waiter {
+                let sent = waiter.try_send(response.clone());
+                if target == usize::from(lane) { origin = sent.map_err(failure); }
+            }
+        }
+        origin
+    }
+
+    fn native_finished(&self, lane: u8, mut pending: NativePending, reply: ClimateReply) -> io::Result<()> {
+        if let Some(id) = pending.request {
+            let current = pending.current(self.feed.climate().context);
+            let reply = if current || reply == ClimateReply::NotSent { reply } else { ClimateReply::Unconfirmed };
+            let (confirmed, message) = match reply {
+                ClimateReply::Confirmed { readback: true } => (true, "车辆已确认温控命令，已读取车辆状态"),
+                ClimateReply::Confirmed { readback: false } => (true, "车辆已确认温控命令，状态读回失败，请刷新核对"),
+                _ if pending.acknowledged => (true, "车辆已确认温控命令，状态读回未完成，请刷新核对"),
+                ClimateReply::NotSent => (false, "温控命令未发送，请检查连接、授权或车辆状态"),
+                ClimateReply::Rejected => (false, "车辆已明确拒绝本次温控命令"),
+                _ => (false, "本次温控流程未完成；命令可能已生效，请在车辆管理中核对确认与读回状态"),
+            };
+            if !pending.acknowledged {
+                self.send_native_response(lane, id, confirmed)?;
+            }
+            if current || !pending.acknowledged {
+                self.climate_notice(message);
+            }
+            pending.request = None;
+        }
+        drop(pending);
         self.refresh()
     }
 }
@@ -278,6 +392,7 @@ fn package(kind: u32, message_type: u32, token: u64, body: &[u8]) -> io::Result<
 }
 
 pub async fn stream(listener: TcpListener, peer: IpAddr, shared: [u8;32], seed: u64, probe: Arc<Probe>, lane: u8) -> io::Result<()> {
+    if lane > 1 { return Err(failure("invalid Ultra lane")); }
     let salt = format!("DataStream-Salt{seed}");
     let read = derive(&shared, salt.as_bytes(), b"DataStream-Output-Encryption-Key").map_err(failure)?;
     let write = derive(&shared, salt.as_bytes(), b"DataStream-Input-Encryption-Key").map_err(failure)?;
@@ -285,7 +400,11 @@ pub async fn stream(listener: TcpListener, peer: IpAddr, shared: [u8;32], seed: 
     if address.ip() != peer { return Err(failure("Ultra peer mismatch")); }
     socket.set_nodelay(true)?;
     let (tx, rx) = mpsc::channel(16);
-    probe.outgoing.lock().unwrap().insert(lane, tx.clone());
+    {
+        let mut outgoing = probe.outgoing.lock().unwrap();
+        if outgoing.contains_key(&lane) { probe.revoke_climate_control(); }
+        outgoing.insert(lane, tx.clone());
+    }
     let _registration = Registration { probe: probe.clone(), lane, sender: tx };
     crate::diag::diag().event("ok", "ultra", format!("车辆状态通道 {lane} 已连接；有效值来自Tesla BLE"));
     duplex(socket, ControlCipher::new(read, write), probe.clone(), lane, rx).await
@@ -300,8 +419,7 @@ async fn duplex(socket: TcpStream, mut cipher: ControlCipher, probe: Arc<Probe>,
     let mut climate_updates=probe.feed.subscribe_climate();
     let mut refresh = tokio::time::interval(Duration::from_secs(5));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut pending: Option<NativePending> = None;
-    let mut reading: Option<NativePending> = None;
+    let mut pending: Vec<Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>> = Vec::with_capacity(3);
     probe.refresh()?;
     loop {
         tokio::select! {
@@ -310,15 +428,22 @@ async fn duplex(socket: TcpStream, mut cipher: ControlCipher, probe: Arc<Probe>,
             _=refresh.tick()=>{
                 probe.refresh()?;
                 let climate=probe.feed.climate();
-                if pending.is_none() && reading.is_none() && *probe.native.borrow() == Some(climate.context) && climate.received_ms.is_none_or(|at| feed::now_ms().saturating_sub(at)>=10_000) {
-                    reading=probe.start_native(climate.context,probe.native.subscribe(),None,None,[false;2]);
+                if pending.is_empty() && *probe.native.borrow() == Some(climate.context) && climate.received_ms.is_none_or(|at| feed::now_ms().saturating_sub(at)>=10_000) {
+                    if let Some(reading) = probe.start_native(climate.context,probe.native.subscribe(),None,None,[false;2]) {
+                        pending.push(Box::pin(probe.wait_native(lane, reading)));
+                    }
                 }
             }
-            result=async { match pending.as_mut() { Some(p)=>tokio::time::timeout_at(p.deadline,&mut p.reply).await.unwrap_or(Ok(false)), None=>std::future::pending().await } }=>{
-                probe.native_finished(lane,pending.take().unwrap(),result.unwrap_or(false))?;
-            }
-            result=async { match reading.as_mut() { Some(p)=>tokio::time::timeout_at(p.deadline,&mut p.reply).await.unwrap_or(Ok(false)), None=>std::future::pending().await } }=>{
-                probe.native_finished(lane,reading.take().unwrap(),result.unwrap_or(false))?;
+            (index, result) = poll_fn(|cx| {
+                for (index, task) in pending.iter_mut().enumerate() {
+                    if let Poll::Ready(result) = task.as_mut().poll(cx) {
+                        return Poll::Ready((index, result));
+                    }
+                }
+                Poll::Pending
+            }), if !pending.is_empty() => {
+                drop(pending.swap_remove(index));
+                result?;
             }
             received = rd.read(&mut read) => {
                 let n = received?;
@@ -350,7 +475,7 @@ async fn duplex(socket: TcpStream, mut cipher: ControlCipher, probe: Arc<Probe>,
                     if kind != REPLY {
                         probe.trace.observe(true,lane,&plain[32..size]);
                         match probe.native_write(lane,&plain[32..size])? {
-                            Some(Some(request)) => pending=Some(request),
+                            Some(Some(request)) => pending.push(Box::pin(probe.wait_native(lane, request))),
                             Some(None) => {},
                             None => probe.handle(lane,&plain[32..size])?,
                         }

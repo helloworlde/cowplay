@@ -10,8 +10,8 @@ struct Observed {
 }
 fn runner(
     observed: Arc<Observed>,
-) -> impl Fn(Operation, Config, Arc<Feed>, watch::Receiver<bool>) -> Job {
-    move |_, _, feed, mut stop| {
+) -> impl Fn(Operation, Config, Arc<Feed>, watch::Receiver<bool>, Option<ClimateDispatch>) -> Job {
+    move |_, _, feed, mut stop, _| {
         let observed = observed.clone();
         Box::pin(async move {
             let (_server, bus, remote) = crate::tesla_ble::gatt::tests::fixture().await;
@@ -107,7 +107,7 @@ async fn successful_vehicle_pairing_resumes_reading_without_a_service_restart() 
     let (paired,gate)=watch::channel(false);
     let reads=Arc::new(AtomicUsize::new(0));
     let reading=reads.clone();
-    let actor=tokio::spawn(manager.clone().run_with(rx,move|operation,_,feed,mut cancel|{
+    let actor=tokio::spawn(manager.clone().run_with(rx,move|operation,_,feed,mut cancel, _|{
         let mut gate=gate.clone();let reads=reading.clone();
         Box::pin(async move {
             if operation==Operation::Pair {
@@ -259,7 +259,7 @@ async fn legacy_identity_is_reused_and_configuration_never_accepts_a_key_path() 
     assert!(manager.status().key_ready);
     assert!(manager.status().enabled);
     let (stop, rx) = watch::channel(false);
-    let actor = tokio::spawn(manager.clone().run_with(rx, |_, _, _, mut stop| {
+    let actor = tokio::spawn(manager.clone().run_with(rx, |_, _, _, mut stop, _| {
         Box::pin(async move {
             let _ = stop.changed().await;
             Ok(Outcome::Done)
@@ -295,7 +295,7 @@ async fn uncertain_cleanup_blocks_pairing_and_followup_connections() {
     let dir = tempfile::tempdir().unwrap();
     let manager = Manager::new(dir.path(), Feed::new());
     let (stop, rx) = watch::channel(false);
-    let actor = tokio::spawn(manager.clone().run_with(rx, |_, _, feed, mut stop| {
+    let actor = tokio::spawn(manager.clone().run_with(rx, |_, _, feed, mut stop, _| {
         Box::pin(async move {
             let _ = stop.changed().await;
             feed.status(true, false, "cleanup_failed");
@@ -332,7 +332,7 @@ async fn native_commands_recheck_revocation_after_cleanup_and_cancel_without_ret
     let (stop,rx)=watch::channel(false);
     let actor=tokio::spawn(manager.clone().run_with(rx,{
         let commands=commands.clone();let closed=closed.clone();let revoke_poll=revoke_poll.clone();let grant=grant.clone();let manager=manager.clone();
-        move |operation,_,feed,mut cancel| {
+        move |operation,_,feed,mut cancel, _| {
             let commands=commands.clone();let closed=closed.clone();let revoke_poll=revoke_poll.clone();let grant=grant.clone();let manager=manager.clone();
             Box::pin(async move { match operation {
                 Operation::Poll=>{let _=cancel.changed().await;if revoke_poll.swap(false,Ordering::SeqCst){grant.send_replace(None);grant.send_replace(Some(feed.climate().context));}Ok(Outcome::Done)},
@@ -352,14 +352,14 @@ async fn native_commands_recheck_revocation_after_cleanup_and_cancel_without_ret
     manager.command(Command::ClimateQuery).await.unwrap();climate_ready(&manager).await;
     let context=feed.climate().context;grant.send_replace(Some(context));
     revoke_poll.store(true,Ordering::SeqCst);
-    let denied=feed.request_climate(context,Some(ClimateCommand::Power{on:true}),grant.subscribe(),[true;2]).unwrap();
-    assert!(!tokio::time::timeout(Duration::from_secs(1),denied).await.unwrap().unwrap());assert_eq!(commands.load(Ordering::SeqCst),0,"revocation during Poll cleanup forbids sending");
-    let reply=feed.request_climate(context,Some(ClimateCommand::Power{on:true}),grant.subscribe(),[true;2]).unwrap();
-    assert!(tokio::time::timeout(Duration::from_secs(1),reply).await.unwrap().unwrap());assert_eq!(commands.load(Ordering::SeqCst),1);
+    let denied=feed.request_climate(&feed.climate(),Some(ClimateCommand::Power{on:true}),grant.subscribe(),[true;2]).unwrap().reply;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),denied).await.unwrap().unwrap(),ClimateReply::NotSent);assert_eq!(commands.load(Ordering::SeqCst),0,"revocation during Poll cleanup forbids sending");
+    let reply=feed.request_climate(&feed.climate(),Some(ClimateCommand::Power{on:true}),grant.subscribe(),[true;2]).unwrap().reply;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),reply).await.unwrap().unwrap(),ClimateReply::Confirmed { readback: false });assert_eq!(commands.load(Ordering::SeqCst),1);
     assert_eq!(manager.status().climate.last_command_status,"confirmed");assert!(feed.climate().current().is_none(),"ACK cannot fabricate current state");
-    let query=feed.request_climate(context,None,grant.subscribe(),[true;2]).unwrap();assert!(tokio::time::timeout(Duration::from_secs(1),query).await.unwrap().unwrap());
+    let query=feed.request_climate(&feed.climate(),None,grant.subscribe(),[true;2]).unwrap().reply;assert_eq!(tokio::time::timeout(Duration::from_secs(1),query).await.unwrap().unwrap(),ClimateReply::Read(true));
     assert_eq!(feed.climate().current().unwrap().driver_temp_celsius,Some(21.0));
-    let reply=feed.request_climate(context,Some(ClimateCommand::Power{on:false}),grant.subscribe(),[true;2]).unwrap();
+    let reply=feed.request_climate(&feed.climate(),Some(ClimateCommand::Power{on:false}),grant.subscribe(),[true;2]).unwrap().reply;
     tokio::time::timeout(Duration::from_secs(1),async{while commands.load(Ordering::SeqCst)!=2{tokio::task::yield_now().await;}}).await.unwrap();
     drop(reply);
     tokio::time::timeout(Duration::from_secs(1),async{while closed.load(Ordering::SeqCst)!=1{tokio::task::yield_now().await;}}).await.unwrap();
@@ -381,7 +381,7 @@ async fn driver_authorization_is_separate_and_ack_never_changes_measured_tempera
     let actor = tokio::spawn(
         manager
             .clone()
-            .run_with(rx, move |operation, _, _, mut stop| {
+            .run_with(rx, move |operation, _, _, mut stop, _| {
                 let commands = observed.clone();
                 Box::pin(async move {
                     match operation {
@@ -550,7 +550,7 @@ async fn aborting_service_actor_cannot_detach_a_noncooperative_child_or_write_la
     let observed_start = started.clone();
     let observed_drop = dropped.clone();
     let (_stop, rx) = watch::channel(false);
-    let actor = tokio::spawn(manager.clone().run_with(rx, move |_, _, feed, _| {
+    let actor = tokio::spawn(manager.clone().run_with(rx, move |_, _, feed, _, _| {
         let started = observed_start.clone();
         let dropped = observed_drop.clone();
         Box::pin(async move {
@@ -590,7 +590,7 @@ async fn external_reload_cannot_carry_driver_authority_or_freshness_to_a_differe
     let dir = tempfile::tempdir().unwrap();
     let manager = Manager::new(dir.path(), Feed::new());
     let (stop, rx) = watch::channel(false);
-    let actor = tokio::spawn(manager.clone().run_with(rx, |_, _, _, mut stop| {
+    let actor = tokio::spawn(manager.clone().run_with(rx, |_, _, _, mut stop, _| {
         Box::pin(async move {
             if !*stop.borrow() {
                 let _ = stop.changed().await;
@@ -659,7 +659,7 @@ async fn command_timeout_resync_and_missing_ack_remain_unconfirmed_without_resen
     let actor = tokio::spawn(
         manager
             .clone()
-            .run_with(rx, move |operation, _, _, mut stop| {
+            .run_with(rx, move |operation, _, _, mut stop, _| {
                 let commands = observed_commands.clone();
                 let polls = observed_polls.clone();
                 let manager = observed_manager.clone();
@@ -812,7 +812,7 @@ async fn managed_settings_keep_cli_monitor_identity_and_legacy_supervisor_honors
 async fn successful_pairing_starts_reading_and_repeated_connect_is_single_flight() {
     let dir=tempfile::tempdir().unwrap();let manager=Manager::new(dir.path(),Feed::new());
     let polls=Arc::new(AtomicUsize::new(0));let p=polls.clone();let (stop,rx)=watch::channel(false);
-    let actor=tokio::spawn(manager.clone().run_with(rx,move |operation,_,feed,mut cancelled|{
+    let actor=tokio::spawn(manager.clone().run_with(rx,move |operation,_,feed,mut cancelled, _|{
         let polls=p.clone();Box::pin(async move {
             if operation==Operation::Pair { return Ok(Outcome::Done); }
             assert!(operation==Operation::Poll);polls.fetch_add(1,Ordering::SeqCst);feed.status(true,true,"reading");
@@ -834,7 +834,7 @@ async fn successful_pairing_starts_reading_and_repeated_connect_is_single_flight
 async fn explicit_retry_interrupts_passive_failure_backoff() {
     let dir=tempfile::tempdir().unwrap();let manager=Manager::new(dir.path(),Feed::new());
     let polls=Arc::new(AtomicUsize::new(0));let p=polls.clone();let (stop,rx)=watch::channel(false);
-    let actor=tokio::spawn(manager.clone().run_with(rx,move |_,_,feed,mut cancelled|{
+    let actor=tokio::spawn(manager.clone().run_with(rx,move |_,_,feed,mut cancelled, _|{
         let polls=p.clone();Box::pin(async move { polls.fetch_add(1,Ordering::SeqCst);feed.status(true,false,"ble_scan_failed");let _=cancelled.changed().await;Ok(Outcome::Done) })
     }));
     manager.command(configure("SYNTH000000000001",true)).await.unwrap();
@@ -848,7 +848,7 @@ async fn explicit_retry_interrupts_passive_failure_backoff() {
 async fn acknowledged_command_stays_confirmed_when_readback_is_cancelled() {
     let dir=tempfile::tempdir().unwrap();let manager=Manager::new(dir.path(),Feed::new());
     let observer=manager.clone();let (stop,rx)=watch::channel(false);
-    let actor=tokio::spawn(manager.clone().run_with(rx,move |operation,_,_,mut cancelled|{
+    let actor=tokio::spawn(manager.clone().run_with(rx,move |operation,_,_,mut cancelled, _|{
         let manager=observer.clone();Box::pin(async move { match operation {
             Operation::ClimatePair=>Ok(Outcome::Done),
             Operation::ClimateQuery=>Ok(Outcome::Climate(Some(ClimateState{sampled_ms:Some(now_ms()),..Default::default()}))),
@@ -874,7 +874,7 @@ async fn native_write_waits_for_read_cleanup_and_rechecks_queued_revocation() {
         let (stop,rx)=watch::channel(false);
         let actor=tokio::spawn(manager.clone().run_with(rx,{
             let queries=queries.clone();let writes=writes.clone();let started=started.clone();let release=release.clone();let cleaned=cleaned.clone();
-            move |operation,_,_,mut cancelled| {
+            move |operation,_,_,mut cancelled, _| {
                 let queries=queries.clone();let writes=writes.clone();let started=started.clone();let release=release.clone();let cleaned=cleaned.clone();
                 Box::pin(async move {match operation {
                     Operation::ClimatePair=>Ok(Outcome::Done),
@@ -896,14 +896,15 @@ async fn native_write_waits_for_read_cleanup_and_rechecks_queued_revocation() {
         manager.command(Command::ClimatePair).await.unwrap();climate_ready(&manager).await;
         manager.command(Command::ClimateQuery).await.unwrap();climate_ready(&manager).await;
         let context=feed.climate().context;let (grant,_)=watch::channel(Some(context));
-        let read=feed.request_climate(context,None,grant.subscribe(),[true;2]).unwrap();
+        let read=feed.request_climate(&feed.climate(),None,grant.subscribe(),[true;2]).unwrap().reply;
         tokio::time::timeout(Duration::from_secs(1),started.notified()).await.unwrap();
-        let write=feed.request_climate(context,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0}),grant.subscribe(),zones).unwrap();
+        let write=feed.request_climate(&feed.climate(),Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0}),grant.subscribe(),zones).unwrap().reply;
         assert_eq!(writes.load(Ordering::SeqCst),0);
         if revoke {grant.send_replace(None);}
         release.notify_one();
         let _=tokio::time::timeout(Duration::from_secs(1),read).await.unwrap();
-        assert_eq!(tokio::time::timeout(Duration::from_secs(1),write).await.unwrap().unwrap(),!revoke && max==28.0);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1),write).await.unwrap().unwrap(),
+            if !revoke && max == 28.0 { ClimateReply::Confirmed { readback: false } } else { ClimateReply::NotSent });
         assert_eq!(writes.load(Ordering::SeqCst),usize::from(!revoke && max==28.0),"revoked queued writes cannot run or retry");
         stop.send(true).unwrap();actor.await.unwrap();
     }
@@ -918,7 +919,7 @@ async fn native_temperature_rechecks_the_other_zone_after_monitor_handoff() {
         let writes=Arc::new(AtomicUsize::new(0));let (stop,rx)=watch::channel(false);
         let actor=tokio::spawn(manager.clone().run_with(rx,{
             let updating=updating.clone();let writes=writes.clone();
-            move |operation,_,feed,mut cancelled| {
+            move |operation,_,feed,mut cancelled, _| {
                 let updating=updating.clone();let writes=writes.clone();
                 Box::pin(async move {match operation {
                     Operation::ClimatePair=>Ok(Outcome::Done),
@@ -945,8 +946,8 @@ async fn native_temperature_rechecks_the_other_zone_after_monitor_handoff() {
         tokio::time::timeout(Duration::from_secs(1),async {while !feed.snapshot().connected {tokio::task::yield_now().await;}}).await.unwrap();
         updating.store(true,Ordering::SeqCst);
         let context=feed.climate().context;let (grant,_)=watch::channel(Some(context));
-        let reply=feed.request_climate(context,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:23.0}),grant.subscribe(),zones).unwrap();
-        assert!(tokio::time::timeout(Duration::from_secs(1),reply).await.unwrap().unwrap());
+        let reply=feed.request_climate(&feed.climate(),Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:23.0}),grant.subscribe(),zones).unwrap().reply;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1),reply).await.unwrap().unwrap(),ClimateReply::Confirmed { readback: false });
         assert_eq!(writes.load(Ordering::SeqCst),1);
         stop.send(true).unwrap();actor.await.unwrap();
     }
@@ -959,7 +960,7 @@ async fn uncertain_temperature_requires_readback_before_next_single_zone_write()
     let (stop,rx)=watch::channel(false);
     let actor=tokio::spawn(manager.clone().run_with(rx,{
         let physical=physical.clone();let writes=writes.clone();let manager=manager.clone();
-        move |operation,_,_,mut cancelled| {
+        move |operation,_,_,mut cancelled, _| {
             let physical=physical.clone();let writes=writes.clone();let manager=manager.clone();
             Box::pin(async move {match operation {
                 Operation::ClimatePair=>Ok(Outcome::Done),
@@ -978,17 +979,17 @@ async fn uncertain_temperature_requires_readback_before_next_single_zone_write()
     manager.command(Command::ClimatePair).await.unwrap();climate_ready(&manager).await;
     manager.command(Command::ClimateQuery).await.unwrap();climate_ready(&manager).await;
     let context=feed.climate().context;let (grant,_)=watch::channel(Some(context));
-    let first=feed.request_climate(context,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0}),grant.subscribe(),[true,false]).unwrap();
-    assert!(!tokio::time::timeout(Duration::from_secs(1),first).await.unwrap().unwrap());
+    let first=feed.request_climate(&feed.climate(),Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0}),grant.subscribe(),[true,false]).unwrap().reply;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),first).await.unwrap().unwrap(),ClimateReply::Unconfirmed);
     assert_eq!(*physical.lock().unwrap(),(23.0,22.0));
     assert_eq!(manager.status().climate.last_command_status,"unconfirmed");
     assert!(feed.climate().current().is_none());
-    let second=feed.request_climate(context,Some(ClimateCommand::SetTemperature{driver_celsius:21.0,passenger_celsius:24.0}),grant.subscribe(),[false,true]);
+    let second=feed.request_climate(&feed.climate(),Some(ClimateCommand::SetTemperature{driver_celsius:21.0,passenger_celsius:24.0}),grant.subscribe(),[false,true]);
     assert!(second.is_none(),"an uncertain command must invalidate control measurements");
     assert_eq!(writes.load(Ordering::SeqCst),1);
     manager.command(Command::ClimateQuery).await.unwrap();climate_ready(&manager).await;
-    let recovered=feed.request_climate(context,Some(ClimateCommand::SetTemperature{driver_celsius:21.0,passenger_celsius:24.0}),grant.subscribe(),[false,true]).unwrap();
-    assert!(tokio::time::timeout(Duration::from_secs(1),recovered).await.unwrap().unwrap());
+    let recovered=feed.request_climate(&feed.climate(),Some(ClimateCommand::SetTemperature{driver_celsius:21.0,passenger_celsius:24.0}),grant.subscribe(),[false,true]).unwrap().reply;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),recovered).await.unwrap().unwrap(),ClimateReply::Confirmed { readback: true });
     assert_eq!(*physical.lock().unwrap(),(23.0,24.0));
     assert_eq!(writes.load(Ordering::SeqCst),2);
     stop.send(true).unwrap();actor.await.unwrap();
@@ -1009,7 +1010,7 @@ fn control_outcomes_preserve_send_evidence_and_official_possible_success_fault()
         ("confirmed", Error::Malformed, "confirmed"),
     ] {
         manager.state.lock().unwrap().climate.last_command_status = before;
-        manager.completed(Operation::ClimateCommand(ClimateCommand::Power { on: true }), Err(error.into()));
+        manager.completed(Operation::ClimateCommand(ClimateCommand::Power { on: true }), Err(error.into())).unwrap();
         let status = manager.status().climate;
         assert_eq!(status.last_command_status, expected, "{error:?}");
         assert!(status.error_code.is_some());
@@ -1024,10 +1025,21 @@ fn cleanup_failure_invalidates_current_measurements_and_preserves_ack_and_histor
         let dir=tempfile::tempdir().unwrap();let feed=Feed::new();let manager=Manager::new(dir.path(),feed.clone());let now=now_ms();
         let measured=ClimateState{driver_temp_celsius:Some(21.0),sampled_ms:Some(now),..Default::default()};
         feed.publish_climate(true,Some(measured),Some(now));let history=feed.snapshot().last_readings;
+        let snapshot = feed.climate();
+        let (grant, _) = watch::channel(Some(snapshot.context));
+        let mut requests = feed.take_climate_requests().unwrap();
+        let command = ClimateCommand::Power { on: true };
+        let mut response = feed.request_climate(&snapshot, Some(command), grant.subscribe(), [false; 2]).unwrap().reply;
+        let request = requests.try_recv().unwrap();
         {
             let mut s=manager.state.lock().unwrap();s.climate.authorized=true;s.climate.state=Some(measured);s.climate.received_ms=Some(now);s.climate.phase="command_pending";s.climate.last_command_status=status;
         }
         assert!(manager.cleanup_error().is_err());
+        manager.reply_native(request);
+        assert_eq!(response.try_recv().unwrap(), if status == "confirmed" {
+            ClimateReply::Confirmed { readback: false }
+        } else { ClimateReply::Unconfirmed });
+        assert!(feed.request_climate(&snapshot, Some(command), grant.subscribe(), [false; 2]).is_none());
         let climate=manager.status().climate;
         assert!(climate.state.is_none());assert!(climate.received_ms.is_none());assert!(!climate.fresh);assert_eq!(climate.phase,"failed");
         assert_eq!(climate.last_command_status,if status=="confirmed" {"confirmed"} else {"unconfirmed"});

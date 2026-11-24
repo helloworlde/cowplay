@@ -5,6 +5,7 @@ use cowplay::tesla_ble::{
     management::{Command, Manager},
 };
 use f50_core::tesla::{Client, Identity};
+use f50_server::vehicle::ClimateReply;
 use p256::{PublicKey, SecretKey};
 use ring::{aead, hmac};
 use sha2::{Digest, Sha256};
@@ -198,9 +199,13 @@ struct Peer {
     hold_charge: AtomicBool,
     charge_held: AtomicBool,
     release_charge: tokio::sync::Notify,
+    hold_driver_read: AtomicBool,
+    driver_read_held: AtomicBool,
+    release_driver_read: tokio::sync::Notify,
     reject_control: AtomicBool,
     fail_driver_read: AtomicBool,
     drop_control_ack: AtomicBool,
+    drop_during_cleanup: AtomicBool,
 }
 impl Peer {
     fn response(&self, wire: &[u8]) -> Option<Vec<u8>> {
@@ -334,7 +339,12 @@ impl Peer {
                 join(vec![b(1,&[]),b(2,&b(5,&join(vec![b(1,&b(5,&[])),f(106,60.5f32.to_bits()),i(103,(-23i64) as u64),i(105,1_234_500),b(4,&stamp())])))])
             } else if get.has(3) {
                 assert!(role==3||role==5,"climate reads use Monitor or explicitly enrolled Driver");
-                if role==5 {self.monitor_climate.fetch_add(1,Ordering::SeqCst);} else {self.climate.fetch_add(1,Ordering::SeqCst);}
+                if role==5 {self.monitor_climate.fetch_add(1,Ordering::SeqCst);} else {
+                    self.climate.fetch_add(1,Ordering::SeqCst);
+                    if self.hold_driver_read.swap(false, Ordering::SeqCst) {
+                        self.driver_read_held.store(true, Ordering::SeqCst);
+                    }
+                }
                 if role==3 && self.fail_driver_read.swap(false,Ordering::SeqCst) { b(1,&i(1,1)) } else {
                 let (driver, passenger) = *self.temperatures.lock().unwrap();
                 join(vec![
@@ -484,9 +494,13 @@ impl Device {
         self.0.connected.store(true, Ordering::SeqCst);
         self.0.connects.fetch_add(1, Ordering::SeqCst);
     }
-    fn disconnect(&self) {
+    fn disconnect(&self) -> zbus::fdo::Result<()> {
+        if self.0.drop_during_cleanup.load(Ordering::SeqCst) && !self.0.connected.load(Ordering::SeqCst) {
+            return Err(zbus::fdo::Error::Failed("synthetic link already disconnected".into()));
+        }
         self.0.connected.store(false, Ordering::SeqCst);
         self.0.disconnects.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 struct Service;
@@ -527,7 +541,13 @@ impl Characteristic {
     fn start_notify(&self) {
         self.0.subscribes.fetch_add(1, Ordering::SeqCst);
     }
-    fn stop_notify(&self) {}
+    fn stop_notify(&self) -> zbus::fdo::Result<()> {
+        if self.0.drop_during_cleanup.load(Ordering::SeqCst) {
+            self.0.connected.store(false, Ordering::SeqCst);
+            return Err(zbus::fdo::Error::Failed("synthetic link dropped before unsubscribe".into()));
+        }
+        Ok(())
+    }
     async fn write_value(
         &self,
         bytes: Vec<u8>,
@@ -546,6 +566,10 @@ impl Characteristic {
                 if self.0.charge_held.load(Ordering::SeqCst) {
                     self.0.release_charge.notified().await;
                     self.0.charge_held.store(false, Ordering::SeqCst);
+                }
+                if self.0.driver_read_held.load(Ordering::SeqCst) {
+                    self.0.release_driver_read.notified().await;
+                    self.0.driver_read_held.store(false, Ordering::SeqCst);
                 }
                 for chunk in Frames::chunks(&response, 20).unwrap() {
                     c.emit_signal(
@@ -741,10 +765,10 @@ async fn main() {
         ([true, true], (15.0, 28.0), (15.0, 28.0)),
     ] {
         let before = peer.controls.load(Ordering::SeqCst);
-        let reply = feed.request_climate(context, Some(f50_core::tesla::ClimateCommand::SetTemperature {
+        let reply = feed.request_climate(&feed.climate(), Some(f50_core::tesla::ClimateCommand::SetTemperature {
             driver_celsius: requested.0, passenger_celsius: requested.1,
-        }), grant.subscribe(), zones).unwrap();
-        assert!(tokio::time::timeout(Duration::from_secs(8), reply).await.unwrap().unwrap());
+        }), grant.subscribe(), zones).unwrap().reply;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(8), reply).await.unwrap().unwrap(), ClimateReply::Confirmed { readback: true });
         let state = manager.status().climate;
         assert_eq!(state.last_command_status, "confirmed");
         assert!(state.fresh);
@@ -754,10 +778,31 @@ async fn main() {
         assert_eq!(peer.controls.load(Ordering::SeqCst), before + 1, "a temperature command is transmitted once");
     }
     let before = peer.controls.load(Ordering::SeqCst);
-    let invalid = feed.request_climate(context, Some(f50_core::tesla::ClimateCommand::SetTemperature {
+    peer.hold_driver_read.store(true, Ordering::SeqCst);
+    let snapshot = feed.climate();
+    let mut first = feed.request_climate(&snapshot, Some(f50_core::tesla::ClimateCommand::SetTemperature {
+        driver_celsius: 23.5, passenger_celsius: 28.0,
+    }), grant.subscribe(), [true, false]).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), first.acknowledged.take().unwrap()).await.unwrap().unwrap();
+    wait("Driver readback paused after ACK", || peer.driver_read_held.load(Ordering::SeqCst)).await;
+    assert!(matches!(first.reply.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    let second = feed.request_climate(&snapshot, Some(f50_core::tesla::ClimateCommand::SetTemperature {
+        driver_celsius: 15.0, passenger_celsius: 24.5,
+    }), grant.subscribe(), [false, true]).unwrap();
+    assert!(!second.sent.load(Ordering::Acquire), "queued command must wait for the previous readback");
+    assert_eq!(peer.controls.load(Ordering::SeqCst), before + 1);
+    peer.release_driver_read.notify_one();
+    for reply in [first.reply, second.reply] {
+        assert_eq!(tokio::time::timeout(Duration::from_secs(8), reply).await.unwrap().unwrap(), ClimateReply::Confirmed { readback: true });
+    }
+    assert_eq!(*peer.temperatures.lock().unwrap(), (23.5, 24.5));
+    assert_eq!(peer.controls.load(Ordering::SeqCst), before + 2, "two distinct requests each send once");
+
+    let before = peer.controls.load(Ordering::SeqCst);
+    let invalid = feed.request_climate(&feed.climate(), Some(f50_core::tesla::ClimateCommand::SetTemperature {
         driver_celsius: 14.5, passenger_celsius: 22.0,
-    }), grant.subscribe(), [true; 2]).unwrap();
-    assert!(!tokio::time::timeout(Duration::from_secs(8), invalid).await.unwrap().unwrap());
+    }), grant.subscribe(), [true; 2]).unwrap().reply;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(8), invalid).await.unwrap().unwrap(), ClimateReply::NotSent);
     assert_eq!(peer.controls.load(Ordering::SeqCst), before, "out-of-range temperature never reaches GATT");
     assert!(peer.climate.load(Ordering::SeqCst) >= 2);
     let charge = peer.charge.load(Ordering::SeqCst);
@@ -802,6 +847,47 @@ async fn main() {
     manager.command(Command::ClimateQuery).await.unwrap();
     wait("Driver read after reconnect",||manager.status().climate.fresh).await;
     assert_eq!(peer.controls.load(Ordering::SeqCst),writes+2,"reconnect and readback never replay a control");
+
+    wait("current Driver state published after reconnect", || feed.climate().current().is_some()).await;
+    let snapshot = feed.climate();
+    let (grant, _) = tokio::sync::watch::channel(Some(snapshot.context));
+    let connects = peer.connects.load(Ordering::SeqCst);
+    peer.fail_driver_read.store(true, Ordering::SeqCst);
+    peer.drop_during_cleanup.store(true, Ordering::SeqCst);
+    let reply = feed.request_climate(&snapshot, Some(f50_core::tesla::ClimateCommand::SetTemperature {
+        driver_celsius: 23.5, passenger_celsius: 24.0,
+    }), grant.subscribe(), [true; 2]).unwrap().reply;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(8), reply).await.unwrap().unwrap(), ClimateReply::Confirmed { readback: false });
+    peer.drop_during_cleanup.store(false, Ordering::SeqCst);
+    assert_eq!(*peer.temperatures.lock().unwrap(), (23.5, 24.0));
+    assert_eq!(peer.controls.load(Ordering::SeqCst), writes+3);
+    wait("dropped link during cleanup permits monitor recovery", || {
+        peer.connects.load(Ordering::SeqCst) > connects && feed.snapshot().values.soc_pct == Some(68.0)
+    }).await;
+
+    manager.command(Command::ClimateQuery).await.unwrap();
+    wait("fresh Driver state before queued write recovery", || feed.climate().current().is_some()).await;
+    let snapshot = feed.climate();
+    let controls_before = peer.controls.load(Ordering::SeqCst);
+    let reads_before = peer.climate.load(Ordering::SeqCst);
+    peer.hold_driver_read.store(true, Ordering::SeqCst);
+    peer.fail_driver_read.store(true, Ordering::SeqCst);
+    let mut first = feed.request_climate(&snapshot, Some(f50_core::tesla::ClimateCommand::SetTemperature {
+        driver_celsius: 21.5, passenger_celsius: 24.0,
+    }), grant.subscribe(), [true, false]).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), first.acknowledged.take().unwrap()).await.unwrap().unwrap();
+    wait("failed readback is in flight", || peer.driver_read_held.load(Ordering::SeqCst)).await;
+    let second = feed.request_climate(&snapshot, Some(f50_core::tesla::ClimateCommand::SetTemperature {
+        driver_celsius: 23.5, passenger_celsius: 25.0,
+    }), grant.subscribe(), [false, true]).unwrap();
+    assert!(!second.sent.load(Ordering::Acquire));
+    peer.release_driver_read.notify_one();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(8), first.reply).await.unwrap().unwrap(), ClimateReply::Confirmed { readback: false });
+    assert_eq!(tokio::time::timeout(Duration::from_secs(8), second.reply).await.unwrap().unwrap(), ClimateReply::Confirmed { readback: true });
+    assert_eq!(peer.climate.load(Ordering::SeqCst), reads_before + 3, "failed readback, one preflight query, then second readback");
+    assert_eq!(peer.controls.load(Ordering::SeqCst), controls_before + 2);
+    assert_eq!(*peer.temperatures.lock().unwrap(), (21.5, 25.0));
+
     let disconnects=peer.disconnects.load(Ordering::SeqCst);
     stop.send(true).unwrap();
     actor.await.unwrap();
@@ -815,6 +901,6 @@ async fn main() {
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled(),"unexpected synthetic peer failures must fail the integration test");
     println!(
-        "PRODUCTION_TESLA_SESSION_PASSED monitor, Driver enrollment/authentication, default-success power/defrost/temperature ACKs and real readback, explicit rejection, failed readback, lost ACK, reconnect without write replay, shared GATT handoff, explicit cleanup"
+        "PRODUCTION_TESLA_SESSION_PASSED monitor, Driver authorization, early ACK, queued temperature uses fresh state after failed readback, explicit rejection, lost ACK, reconnect without replay, shared GATT handoff, and recovery after link drops during cleanup"
     );
 }
