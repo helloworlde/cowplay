@@ -154,26 +154,30 @@ impl Link {
         self.device = scan?;
         cleanup?;
         self.stage = "ble_connect_failed";
-        let target = self.proxy(&self.device, "org.bluez.Device1").await?;
+        let target = Proxy::new(&self.bus, self.owner.as_str(), self.device.as_str(), "org.bluez.Device1").await?;
         if target.get_property::<bool>("Connected").await? {
             return Err("Tesla BLE target already owned by another connection".into());
         }
-        drop(target);
-        if *stop.borrow() {
+        if *stop.borrow() || stop.has_changed().is_err() {
             return Err("Tesla BLE cancelled before connect".into());
         }
-        let target = Proxy::new(&self.bus, self.owner.as_str(), self.device.as_str(), "org.bluez.Device1").await?;
         let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let setup_deadline = connect_deadline + Duration::from_secs(10);
-        let connect = tokio::time::timeout_at(connect_deadline, async {
-            self.connected = true;
-            self.connect_pending = true;
-            target.call_with_flags::<_, _, ()>("Connect", Default::default(), &()).await
-        });
-        match tokio::select! { biased;
-            _ = stop.changed() => return Err("Tesla BLE connect cancelled".into()),
-            result = connect => result,
-        } {
+        self.connected = true;
+        self.connect_pending = true;
+        let reply = {
+            let connect = tokio::time::timeout_at(connect_deadline,
+                target.call_with_flags::<_, _, ()>("Connect", Default::default(), &()));
+            tokio::pin!(connect);
+            tokio::select! { biased;
+                result = &mut connect => result,
+                // Allow an in-flight ownership conflict to arrive before cleanup.
+                // Cancellation keeps the shorter D-Bus query budget and the original deadline.
+                _ = stop.changed() => tokio::time::timeout(
+                    self.bus.method_timeout().unwrap_or(Duration::from_secs(3)), connect).await?,
+            }
+        };
+        match reply {
             Ok(Ok(Some(()))) => self.connect_pending = false,
             Ok(Ok(None)) => return Err(zbus::Error::InvalidReply.into()),
             Ok(Err(error)) => {
@@ -188,6 +192,7 @@ impl Link {
             }
             Err(error) => {
                 // A lost reply does not invalidate an established link whose services are still resolving.
+                if *stop.borrow() { return Err(error.into()); }
                 let connected = tokio::select! { biased;
                     _ = stop.changed() => return Err("Tesla BLE connect cancelled".into()),
                     connected = target.get_property::<bool>("Connected") => connected.unwrap_or(false),
@@ -196,6 +201,7 @@ impl Link {
             }
         }
         drop(target);
+        if *stop.borrow() { return Err("Tesla BLE connect cancelled".into()); }
         self.stage = "ble_gatt_failed";
         let gatt_deadline = setup_deadline.min(tokio::time::Instant::now() + Duration::from_secs(10));
         tokio::time::timeout_at(gatt_deadline,async{

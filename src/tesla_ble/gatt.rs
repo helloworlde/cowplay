@@ -128,23 +128,20 @@ async fn observe_on(
     if !uuids.iter().any(|u| u.eq_ignore_ascii_case(SERVICE)) {
         return Err("target does not advertise Tesla service".into());
     }
-    if *stop.borrow() {
+    if *stop.borrow() || stop.has_changed().is_err() {
         return Err("Tesla GATT probe cancelled before device connection".into());
     }
     let mut notify: Option<Proxy<'_>> = None;
     let mut phase = "connect";
-    let mut disconnect_on_exit = false;
+    let mut disconnect_on_exit = true;
     let run = async {
-        tokio::select! {biased;
-            _=stop.changed()=>return Err("Tesla GATT probe cancelled during connection".into()),
-            result=async {
-                // A lost reply may leave our attempt pending. An explicit ownership conflict
-                // means another client won the race after the Connected property check.
-                disconnect_on_exit = true;
-                let result = target.call::<_,_,()>("Connect", &()).await;
-                if result.as_ref().is_err_and(connection_owned_elsewhere) { disconnect_on_exit = false; }
-                result
-            }=>result?,
+        // This call has the bus method deadline. Once sent, process its reply even if
+        // cancelled: a competing caller can acquire the link after our property check.
+        let result = target.call::<_,_,()>("Connect", &()).await;
+        if result.as_ref().is_err_and(connection_owned_elsewhere) { disconnect_on_exit = false; }
+        result?;
+        if *stop.borrow() || stop.has_changed().is_err() {
+            return Err("Tesla GATT probe cancelled during connection".into());
         }
         phase = "discovery";
         tokio::time::timeout(Duration::from_secs(10),async {

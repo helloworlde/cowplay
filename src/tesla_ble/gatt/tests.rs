@@ -17,6 +17,9 @@ pub(in crate::tesla_ble) struct Remote {
     fail_subscribe: AtomicBool,
     fail_connect: AtomicBool,
     competing_connection: std::sync::Mutex<Option<ConnectError>>,
+    hold_competing_reply: AtomicBool,
+    competing_request: tokio::sync::Notify,
+    release_competing_reply: tokio::sync::Notify,
     fail_cleanup: AtomicBool,
     hang_connect: AtomicBool,
     drop_during_cleanup: AtomicBool,
@@ -39,7 +42,12 @@ impl Device {
     }
     async fn connect(&self, #[zbus(connection)] c: &Connection) -> std::result::Result<(), ConnectError> {
         self.0.connected.store(true, Ordering::SeqCst);
-        if let Some(error) = self.0.competing_connection.lock().unwrap().take() {
+        let conflict = self.0.competing_connection.lock().unwrap().take();
+        if let Some(error) = conflict {
+            if self.0.hold_competing_reply.load(Ordering::SeqCst) {
+                self.0.competing_request.notify_one();
+                self.0.release_competing_reply.notified().await;
+            }
             return Err(error);
         }
         c.emit_signal(
@@ -310,6 +318,34 @@ async fn probe_preserves_a_connection_taken_between_the_property_read_and_connec
         assert!(remote.connected.load(Ordering::SeqCst));
         assert_eq!(remote.subscribes.load(Ordering::SeqCst), 0);
     }
+}
+#[tokio::test]
+async fn cancellation_keeps_a_competing_connection_when_its_reply_is_in_flight() {
+    let mut disconnects = Vec::new();
+    for production in [false, true] {
+        let (_server, bus, remote) = fixture().await;
+        let (stop, mut rx) = watch::channel(false);
+        *remote.competing_connection.lock().unwrap() = Some(ConnectError::InProgress("connecting".into()));
+        remote.hold_competing_reply.store(true, Ordering::SeqCst);
+        let connect = async {
+            if production {
+                super::super::transport::Link::using_bus(bus, OWNER.into(), "S0000000000000000C", &mut rx).await.is_err()
+            } else {
+                observe_on(&bus, OWNER, DEVICE, Duration::from_millis(30), rx).await.is_err()
+            }
+        };
+        let cancel = async {
+            remote.competing_request.notified().await;
+            stop.send(true).unwrap();
+            tokio::task::yield_now().await;
+            remote.release_competing_reply.notify_one();
+        };
+        let (failed, ()) = tokio::join!(biased; connect, cancel);
+        assert!(failed);
+        assert_eq!(remote.subscribes.load(Ordering::SeqCst), 0);
+        disconnects.push(remote.disconnects.load(Ordering::SeqCst));
+    }
+    assert_eq!(disconnects, [0, 0], "the probe and the production link must preserve the other owner");
 }
 #[tokio::test]
 async fn cancellation_releases_subscription_and_connection() {

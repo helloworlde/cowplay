@@ -921,10 +921,19 @@ async fn acknowledged_command_stays_confirmed_when_readback_is_cancelled() {
         } })
     }));
     manager.command(configure("SYNTH000000000001",true)).await.unwrap();manager.command(Command::ClimatePair).await.unwrap();climate_ready(&manager).await;
-    manager.command(Command::ClimateCommand(ClimateCommand::Power{on:true})).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(1),async { while manager.status().climate.last_command_status!="confirmed" { tokio::task::yield_now().await; } }).await.unwrap();
-    manager.command(Command::Cancel).await.unwrap();
-    assert_eq!(manager.status().climate.last_command_status,"confirmed");assert!(manager.status().climate.state.is_none());
+    let replacement = "SYNTH000000000002";
+    std::fs::create_dir(manager.directory.join(format!("{}.pk8", hex(&Sha256::digest(replacement))))).unwrap();
+    for (interruption, rejected) in [(Command::Cancel, false), (configure(replacement, true), true)] {
+        manager.command(Command::ClimateCommand(ClimateCommand::Power { on: true })).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while manager.status().climate.last_command_status != "confirmed" { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(manager.command(interruption).await.is_err(), rejected);
+        let status = manager.status();
+        assert_eq!(status.vin.as_deref(), Some("SYNTH000000000001"));
+        assert_eq!(status.climate.last_command_status, "confirmed");
+        assert!(status.climate.state.is_none());
+    }
     stop.send(true).unwrap();actor.await.unwrap();
 }
 
