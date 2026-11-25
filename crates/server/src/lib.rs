@@ -86,6 +86,12 @@ struct AudioFeedback {
     latest_us: u64,
     played: Option<(u64, std::time::Instant)>,
 }
+#[derive(Default)]
+struct VideoConfig {
+    wire: Option<Vec<u8>>,
+    stops: u64,
+    restarts: u64,
+}
 pub const WS_WRITE_LIMIT: usize = f50_core::media::MAX_MEDIA + 65536 + 64;
 pub struct Hub {
     pub vehicle: Arc<vehicle::Feed>,
@@ -99,7 +105,7 @@ pub struct Hub {
     pub clock: Mutex<clock::Clock>,
     audio_feedback: Mutex<std::collections::BTreeMap<u8, AudioFeedback>>,
     queue: Mutex<VideoQueue>,
-    config: Mutex<Option<Vec<u8>>>,
+    config: Mutex<VideoConfig>,
     notify: Notify,
     viewer: AtomicBool,
     viewer_changes: tokio::sync::watch::Sender<bool>,
@@ -113,7 +119,6 @@ pub struct Hub {
     pub phone_verified: AtomicBool,
     session_status: Mutex<&'static str>,
     dimensions: Mutex<(u16, u16)>,
-    video_epoch: AtomicU64,
     viewer_generation: AtomicU64,
     host_ui_epoch: AtomicU64,
     night: AtomicBool,
@@ -397,7 +402,7 @@ impl Hub {
                     dropped: 0,
                 }),
                 queue: Mutex::new(VideoQueue::new(8 * 1024 * 1024, 32)),
-                config: Mutex::new(None),
+                config: Mutex::new(VideoConfig::default()),
                 notify: Notify::new(),
                 viewer: AtomicBool::new(false),
                 viewer_changes: tokio::sync::watch::channel(false).0,
@@ -411,7 +416,6 @@ impl Hub {
                 phone_verified: AtomicBool::new(false),
                 session_status: Mutex::new("DIAGNOSTIC_BRIDGE; LIVE_SESSION_NOT_CONNECTED"),
                 dimensions: Mutex::new((800, 480)),
-                video_epoch: AtomicU64::new(0),
                 viewer_generation: AtomicU64::new(0),
                 host_ui_epoch: AtomicU64::new(0),
                 night: AtomicBool::new(false),
@@ -435,8 +439,11 @@ impl Hub {
         if let Some(&codec) = config.get(2) {
             self.codec.store(codec, Ordering::Release);
         }
-        *self.config.lock().unwrap() = Some(config);
-        self.queue.lock().unwrap().discontinuity();
+        {
+            let mut current = self.config.lock().unwrap();
+            current.wire = Some(config);
+            self.queue.lock().unwrap().discontinuity();
+        }
         self.notify.notify_one();
         Ok(())
     }
@@ -507,9 +514,11 @@ impl Hub {
         if !self.viewer.load(Ordering::Acquire) {
             return false;
         }
-        // Bump the epoch first so no keyframe queued after the flush can precede `video-restart`.
-        self.video_epoch.fetch_add(1, Ordering::AcqRel);
-        self.queue.lock().unwrap().discontinuity();
+        {
+            let mut config = self.config.lock().unwrap();
+            config.restarts = config.restarts.wrapping_add(1);
+            self.queue.lock().unwrap().discontinuity();
+        }
         diag::diag().keyframe_requested();
         let _ = self.control.try_send(Control::Keyframe);
         self.notify.notify_one();
@@ -716,27 +725,33 @@ impl Hub {
     pub fn clear_video(&self) {
         self.video_received.store(false, Ordering::Release);
         *self.display_report.lock().unwrap() = "WAITING_BROWSER_REPORT";
-        self.queue.lock().unwrap().discontinuity();
-        *self.config.lock().unwrap() = None;
+        {
+            let mut config = self.config.lock().unwrap();
+            if config.wire.take().is_some() {
+                config.stops = config.stops.wrapping_add(1);
+            }
+            self.queue.lock().unwrap().discontinuity();
+        }
         self.notify.notify_one();
     }
     pub fn reset(&self) {
         self.set_ultra_probe(None);
         let viewer = self.viewer_client.lock().unwrap();
         self.phone_verified.store(false, Ordering::Release);
-        self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut config = self.config.lock().unwrap();
+            let mut audio = self.audio.lock().unwrap();
+            self.session_epoch.fetch_add(1, Ordering::AcqRel);
+            config.wire = None;
+            self.queue.lock().unwrap().discontinuity();
+            audio.configs.clear();
+            audio.restart();
+        }
         drop(viewer);
         self.mic_stop(None);
         self.video_received.store(false, Ordering::Release);
         *self.display_report.lock().unwrap() = "WAITING_BROWSER_REPORT";
         self.audio_feedback.lock().unwrap().clear();
-        {
-            let mut a = self.audio.lock().unwrap();
-            a.configs.clear();
-            a.restart();
-        }
-        self.queue.lock().unwrap().discontinuity();
-        *self.config.lock().unwrap() = None;
         self.notify.notify_one();
     }
 }
@@ -947,7 +962,10 @@ async fn client(mut socket: WebSocket, h: Arc<Hub>, id: String) {
     let mut previous: Option<Vec<u8>> = None;
     let mut previous_status = "";
     let mut audio_generations = Some([0; 3]);
-    let mut video_epoch = h.video_epoch.load(Ordering::Acquire);
+    let (mut video_stops, mut video_restarts) = {
+        let config = h.config.lock().unwrap();
+        (config.stops, config.restarts)
+    };
     let mut host_ui_epoch = h.host_ui_epoch.load(Ordering::Acquire);
     let mut reload_epoch = h.reload_epoch.load(Ordering::Acquire);
     let mut authorization_check = tokio::time::interval(Duration::from_secs(1));
@@ -987,28 +1005,6 @@ async fn client(mut socket: WebSocket, h: Arc<Hub>, id: String) {
                 return;
             }
         }
-        let current_video = h.video_epoch.load(Ordering::Acquire);
-        if current_video != video_epoch {
-            video_epoch = current_video;
-            previous = None;
-            if !send(&mut socket, Message::Text(r#"{"type":"video-restart"}"#.into())).await {
-                return;
-            }
-        }
-        let current_epoch = h.session_epoch.load(Ordering::Acquire);
-        if current_epoch != epoch {
-            epoch = current_epoch;
-            previous = None;
-            audio_generations = None;
-            if !send(
-                &mut socket,
-                Message::Text(r#"{"type":"session-reset"}"#.into()),
-            )
-            .await
-            {
-                return;
-            }
-        }
         let status = if h.simulated.load(Ordering::Relaxed) {
             "SYNTHETIC MEDIA TEST — no iPhone session"
         } else {
@@ -1029,20 +1025,35 @@ async fn client(mut socket: WebSocket, h: Arc<Hub>, id: String) {
             }
             previous_status = status;
         }
-        let config = h.config.lock().unwrap().clone();
+        // Dequeue with its configuration so a replacement cannot pass its first
+        // frame to the previous browser decoder while the socket is writing.
+        let (current_epoch, stops, restarts, config, frame) = {
+            let config = h.config.lock().unwrap();
+            let frame = h.queue.lock().unwrap().pop();
+            (h.media_generation(), config.stops, config.restarts, config.wire.clone(), frame)
+        };
+        let reset = if current_epoch != epoch {
+            epoch = current_epoch;
+            audio_generations = None;
+            Some(r#"{"type":"session-reset"}"#)
+        } else if stops != video_stops {
+            Some(r#"{"type":"video-stop"}"#)
+        } else if restarts != video_restarts {
+            Some(r#"{"type":"video-restart"}"#)
+        } else {
+            None
+        };
+        video_stops = stops;
+        video_restarts = restarts;
+        if let Some(reset) = reset {
+            previous = None;
+            if !send(&mut socket, Message::Text(reset.into())).await {
+                return;
+            }
+        }
         if config != previous {
             if let Some(ref b) = config {
                 if !send(&mut socket, Message::Binary(b.clone().into())).await {
-                    return;
-                }
-            }
-            if config.is_none() && previous.is_some() {
-                if !send(
-                    &mut socket,
-                    Message::Text(r#"{"type":"video-stop"}"#.into()),
-                )
-                .await
-                {
                     return;
                 }
             }
@@ -1050,6 +1061,9 @@ async fn client(mut socket: WebSocket, h: Arc<Hub>, id: String) {
         }
         let (current_audio_generations, updates, packets) = {
             let mut a = h.audio.lock().unwrap();
+            if h.media_generation() != epoch {
+                continue;
+            }
             let updates: Vec<_> = (100..=102).filter_map(|kind| {
                 let index = usize::from(kind - 100);
                 (audio_generations.as_ref().map(|g: &[u64; 3]| g[index]) != Some(a.generations[index]))
@@ -1078,7 +1092,6 @@ async fn client(mut socket: WebSocket, h: Arc<Hub>, id: String) {
                 return;
             }
         }
-        let frame = h.queue.lock().unwrap().pop();
         let had_frame = frame.is_some();
         if let Some(f) = frame {
             if !send(
@@ -2167,6 +2180,29 @@ mod wire_tests {
         }));
         let recovered = ws.next().await.unwrap().unwrap().into_data();
         assert_eq!(u64::from_le_bytes(recovered[3..11].try_into().unwrap()), 223456);
+        // A replacement can negotiate exactly the same codec before the viewer
+        // runs again. It still has its own decoder configuration and timestamps.
+        for (signal, pts_us) in [("video-stop", 1), ("session-reset", 2)] {
+            if signal == "video-stop" {
+                h.clear_video();
+                assert!(h.restart_video());
+                assert!(matches!(control.try_recv(), Ok(Control::Keyframe)));
+            } else {
+                h.reset();
+            }
+            h.set_config(config.clone()).unwrap();
+            assert!(h.publish(Frame { data: vec![0, 0, 0, 1, 101, 3], pts_us, key: true }));
+            let stopped = ws.next().await.unwrap().unwrap();
+            assert!(matches!(stopped, WsMessage::Text(ref text) if text.contains(signal)),
+                "the old decoder must stop before the replacement's first frame");
+            assert_eq!(ws.next().await.unwrap().unwrap().into_data().as_ref(), config);
+            loop {
+                let packet = ws.next().await.unwrap().unwrap().into_data();
+                if packet[0] == 6 { continue; } // A whole-session reset also stops old audio.
+                assert_eq!(u64::from_le_bytes(packet[3..11].try_into().unwrap()), pts_us);
+                break;
+            }
+        }
         ws.send(WsMessage::Text(
             r#"{"type":"touch","contacts":[{"id":0,"x":1.0,"y":1.0,"down":true}]}"#.into(),
         ))

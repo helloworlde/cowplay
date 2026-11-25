@@ -646,7 +646,7 @@ async fn connection(
         Ok(())
     });
     let mut command_rx = Some(event_rx);
-    let mut screen: Option<tokio::task::AbortHandle> = None;
+    let mut screen: Option<ScreenTask> = None;
     let mut basic_setup = false;
     let mut command_observations = 0u8;
     let mut command_categories = std::collections::BTreeSet::new();
@@ -678,8 +678,12 @@ async fn connection(
                          if let Err(error) = result { crate::diag_echo!(Warn, "audio", "audio_transport_stopped error={error}"); }
                          continue;
                      }
+                     if finish_ultra_task(id, &mut probe_tasks) {
+                         if let Err(error) = result { crate::diag_echo!(Warn, "ultra", "vehicle_transport_stopped kind={:?}", error.kind()); }
+                         continue;
+                     }
                      if let Err(error)=&result {
-                         let role=if screen.as_ref().is_some_and(|t|t.id()==id){"video"}else if tunnel_task.as_ref().is_some_and(|t|t.id()==id){"iap"}else if probe_tasks.values().any(|t|t.id()==id){"ultra"}else{"events_or_timing"};
+                         let role=if screen.as_ref().is_some_and(|t|t.task.id()==id){"video"}else if tunnel_task.as_ref().is_some_and(|t|t.id()==id){"iap"}else{"events_or_timing"};
                          crate::diag_echo!(Warn,"carplay","media_transport_failed role={role} kind={:?}",error.kind());
                      }
                      return result;
@@ -1031,12 +1035,12 @@ async fn connection(
                                                 TcpListener::bind(SocketAddr::new(local, 0))
                                                     .await?;
                                             let port = listener.local_addr()?.port();
-                                            if let Some(previous) = screen.take() {
-                                                retire_media_task(previous,&mut retired_media)
+                                            if screen.is_some() {
+                                                stop_screen(&mut screen, &mut retired_media, &hub).await;
                                             }
                                             let screen_hub = hub.clone();
                                             let (w, h) = (spec.width, spec.height);
-                                            screen = Some(tasks.spawn(async move {
+                                            screen = Some(ScreenTask::spawn(&mut tasks, async move {
                                                 screen_stream(listener, peer, key, screen_hub, w, h)
                                                     .await
                                                     .inspect_err(|_| {
@@ -1184,9 +1188,7 @@ async fn connection(
                                         hub.stop_audio(kind);
                                     }
                                     TeardownTarget::Screen => {
-                                        if let Some(task) = screen.take() { retire_media_task(task, &mut retired_media); }
-                                        hub.clear_video();
-                                        hub.set_status("REQUESTED_STREAMS_STOPPED; CONTROL_STILL_CONNECTED");
+                                        stop_screen(&mut screen, &mut retired_media, &hub).await;
                                     }
                                     TeardownTarget::Iap => {
                                         if let Some(task) = tunnel_task.take() { retire_media_task(task, &mut retired_media); }
@@ -1322,8 +1324,37 @@ async fn iap_tunnel(
         }
     }
 }
-// A replaced/removed audio task retains its role until joined. Its late completion
-// must neither close the control session nor clear a newer stream of the same kind.
+struct ScreenTask {
+    task: tokio::task::AbortHandle,
+    finished: tokio::sync::oneshot::Receiver<()>,
+}
+impl ScreenTask {
+    fn spawn(
+        tasks: &mut JoinSet<io::Result<()>>,
+        receive: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
+    ) -> Self {
+        let (lifetime, finished) = tokio::sync::oneshot::channel();
+        let task = tasks.spawn(async move {
+            let _lifetime = lifetime;
+            receive.await
+        });
+        Self { task, finished }
+    }
+}
+async fn stop_screen(
+    screen: &mut Option<ScreenTask>,
+    retired: &mut std::collections::HashSet<tokio::task::Id>,
+    hub: &Hub,
+) {
+    if let Some(screen) = screen.take() {
+        retire_media_task(screen.task, retired);
+        // abort() is cooperative. A different worker may still be publishing
+        // the old config/frame/status until the receive future is dropped.
+        let _ = screen.finished.await;
+    }
+    hub.clear_video();
+    hub.set_status("REQUESTED_STREAMS_STOPPED; CONTROL_STILL_CONNECTED");
+}
 fn retire_media_task(task: tokio::task::AbortHandle, retired: &mut std::collections::HashSet<tokio::task::Id>) {
     // An already finished task keeps its queued result even after abort().
     retired.insert(task.id());
@@ -1335,6 +1366,14 @@ fn finish_audio_task(id: tokio::task::Id, ids: &mut std::collections::HashSet<to
         current.remove(&kind); hub.stop_audio(kind);
     }
     true
+}
+fn finish_ultra_task(
+    id: tokio::task::Id,
+    lanes: &mut std::collections::BTreeMap<u8, tokio::task::AbortHandle>,
+) -> bool {
+    let before = lanes.len();
+    lanes.retain(|_, task| task.id() != id);
+    lanes.len() < before
 }
 async fn audio_stream(
     data: UdpSocket,
@@ -1626,6 +1665,36 @@ async fn timing_loop(socket: UdpSocket, peer: SocketAddr, hub: Arc<Hub>) -> io::
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn closing_one_vehicle_channel_preserves_the_primary_session_and_other_lane() {
+        let (hub, _) = Hub::new("123456".into(), "https://test.invalid".into());
+        let probe = crate::ultra::Probe::with_feed(hub.vehicle.clone());
+        let mut tasks = JoinSet::new();
+        let mut lanes = std::collections::BTreeMap::new();
+        let mut phones = Vec::new();
+        for lane in 0..=1 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let stream = crate::ultra::stream(listener, address.ip(), [3; 32], 1, probe.clone(), lane);
+            lanes.insert(lane, tasks.spawn(stream));
+            phones.push(TcpStream::connect(address).await.unwrap());
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while probe.connected_channels() != [true, true] {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        drop(phones.pop());
+        let (id, result) = tokio::time::timeout(Duration::from_secs(2), tasks.join_next_with_id())
+            .await.unwrap().unwrap().unwrap();
+        result.unwrap();
+        assert!(finish_ultra_task(id, &mut lanes),
+            "a stopped vehicle channel must not return from the primary control loop");
+        assert_eq!(probe.connected_channels(), [true, false]);
+        assert_eq!(lanes.keys().copied().collect::<Vec<_>>(), [0]);
+        tasks.shutdown().await;
+    }
+
     #[test]
     fn record_progress_waits_for_acceptance_and_preserves_received_video() {
         assert!(observed_control_progress("RECORD").is_none(), "seeing RECORD precedes its session checks");
@@ -1986,6 +2055,65 @@ mod tests {
         .unwrap();
         task.abort();
     }
+    async fn send_screen_start(client: &mut TcpStream, nal_type: u8) -> [u8; 128] {
+        let avcc = [1, 66, 0, 31, 255, 225, 0, 1, 103];
+        let mut header = [0; 128];
+        header[..4].copy_from_slice(&(avcc.len() as u32).to_le_bytes());
+        header[4] = 1;
+        client.write_all(&header).await.unwrap();
+        client.write_all(&avcc).await.unwrap();
+        header = [0; 128];
+        header[..4].copy_from_slice(&22u32.to_le_bytes());
+        let frame = seal(&[9; 32], &nonce(0), &[0, 0, 0, 2, nal_type, 1], &header).unwrap();
+        client.write_all(&header).await.unwrap();
+        client.write_all(&frame).await.unwrap();
+        header
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retiring_screen_waits_for_its_last_publisher_before_replacing_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hub, _) = Hub::new("123456".into(), "https://test.invalid".into());
+        hub.viewer.store(true, std::sync::atomic::Ordering::Release);
+        let mut tasks = JoinSet::new();
+        let receive = screen_stream(listener, addr.ip(), [9; 32], hub.clone(), 800, 480);
+        let mut screen = Some(ScreenTask::spawn(&mut tasks, receive));
+        let mut phone = TcpStream::connect(addr).await.unwrap();
+        // A delta frame in a fresh queue asks for a keyframe. Hold that lock while
+        // the control task retires the stream on another worker.
+        let (locked, wait_locked) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let publishing = hub.clone();
+        let blocker = std::thread::spawn(move || {
+            let _guard = publishing.last_keyframe.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = wait_release.recv();
+        });
+        wait_locked.recv().unwrap();
+        send_screen_start(&mut phone, 0x41).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !hub.video_active() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+
+        let mut retired = Default::default();
+        let stop = stop_screen(&mut screen, &mut retired, &hub);
+        tokio::pin!(stop);
+        let cleared_early = futures_util::poll!(stop.as_mut()).is_ready();
+        release.send(()).unwrap();
+        if !cleared_early {
+            stop.as_mut().await;
+        }
+        tasks.join_next().await.unwrap().unwrap_err();
+        blocker.join().unwrap();
+        assert_eq!(hub.status_code(), "REQUESTED_STREAMS_STOPPED; CONTROL_STILL_CONNECTED",
+            "the last old frame must not overwrite the control task's status");
+        assert!(!cleared_early);
+        assert!(!hub.video_active());
+    }
+
     #[tokio::test]
     async fn encrypted_tcp_screen_to_bounded_hub() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1998,17 +2126,7 @@ mod tests {
         let hh = h.clone();
         let task = tokio::spawn(screen_stream(listener, addr.ip(), [9; 32], hh, 800, 480));
         let mut client = TcpStream::connect(addr).await.unwrap();
-        let avcc = [1, 66, 0, 31, 255, 225, 0, 1, 103];
-        let mut header = [0; 128];
-        header[..4].copy_from_slice(&(avcc.len() as u32).to_le_bytes());
-        header[4] = 1;
-        client.write_all(&header).await.unwrap();
-        client.write_all(&avcc).await.unwrap();
-        header = [0; 128];
-        header[..4].copy_from_slice(&22u32.to_le_bytes());
-        let frame = seal(&[9; 32], &nonce(0), &[0, 0, 0, 2, 0x65, 1], &header).unwrap();
-        client.write_all(&header).await.unwrap();
-        client.write_all(&frame).await.unwrap();
+        let header = send_screen_start(&mut client, 0x65).await;
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let frame = h.queue.lock().unwrap().pop();
