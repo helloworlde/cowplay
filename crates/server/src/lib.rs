@@ -360,6 +360,10 @@ impl Hub {
     }
     pub fn set_status(&self, status: &'static str) {
         let mut s = self.session_status.lock().unwrap();
+        // The screen task can publish ahead of RECORD, including while it is being handled.
+        if status == "IPHONE_RECORD_RECEIVED; WAITING_FOR_VIDEO" && self.video_active() {
+            return;
+        }
         if *s != status {
             *s = status;
             self.notify.notify_one();
@@ -839,12 +843,13 @@ async fn ws_upgrade(
 struct ViewerGuard(Arc<Hub>, Option<tokio::time::Instant>);
 impl Drop for ViewerGuard {
     fn drop(&mut self) {
-        let viewer = self.0.viewer_client.lock().unwrap();
+        let mut viewer = self.0.viewer_client.lock().unwrap();
         *self.0.viewer_offline.lock().unwrap() = self.1.unwrap_or_else(tokio::time::Instant::now);
         self.0.viewer.store(false, Ordering::Release);
-        self.0.viewer_changes.send_replace(false);
-        drop(viewer);
         *self.0.display_report.lock().unwrap() = "WAITING_BROWSER_REPORT";
+        for stream in self.0.audio_feedback.lock().unwrap().values_mut() {
+            stream.played = None;
+        }
         {
             let mut a = self.0.audio.lock().unwrap();
             a.packets.clear();
@@ -852,6 +857,9 @@ impl Drop for ViewerGuard {
         }
         self.0.queue.lock().unwrap().discontinuity();
         let _ = self.0.control.try_send(Control::ViewerDisconnected);
+        *viewer = None;
+        self.0.viewer_changes.send_replace(false);
+        drop(viewer);
         diag::diag().event("info", "web", "车机查看通道已断开");
     }
 }
@@ -1343,7 +1351,7 @@ mod tests {
         );
         h.audio_metadata(100, 48000, 7);
         h.audio_received(100, 9000, 1_000_000);
-        h.viewer.store(true, Ordering::Relaxed);
+        h.claim_viewer("original screen").unwrap();
         h.audio_progress(100, 500_000);
         assert!(h.feedback()[0]
             .as_dictionary()
@@ -1364,12 +1372,22 @@ mod tests {
             h.feedback()[0].as_dictionary().unwrap()["sampleTime"].as_unsigned_integer(),
             Some(33000)
         );
-        h.viewer.store(false, Ordering::Relaxed);
+        drop(ViewerGuard(h.clone(), None));
         assert!(h.feedback()[0]
             .as_dictionary()
             .unwrap()
             .get("sampleTime")
             .is_none());
+        h.claim_viewer("replacement screen").unwrap();
+        let feedback = h.feedback();
+        let stream = feedback[0].as_dictionary().unwrap();
+        assert_eq!(stream["streamConnectionID"].as_unsigned_integer(), Some(7));
+        assert!(!stream.contains_key("sampleTime"), "the new viewer has not played any audio");
+        h.audio_progress(100, 750_000);
+        assert_eq!(
+            h.feedback()[0].as_dictionary().unwrap()["sampleTime"].as_unsigned_integer(),
+            Some(45000)
+        );
         h.stop_audio(100);
         assert!(h.feedback().is_empty());
     }

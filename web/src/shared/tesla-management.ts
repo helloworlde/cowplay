@@ -68,7 +68,7 @@ export function freshnessSummary(connected: boolean, reasons: string[]): string 
   return '车速、挡位与功率为 10 秒内采样，电量、续航、里程与温度为 30 秒内采样，胎压为 2 分钟内采样。';
 }
 
-export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => void): {element: HTMLElement; start: () => void; dispose: () => void} {
+export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus | null) => void): {element: HTMLElement; start: () => void; dispose: () => void} {
   let state: TeslaStatus | null = null, disposed = false, pending = false, mutating = false, epoch = 0, readEpoch = 0, timer = 0, dirty = false;
   const vin = h('input', {id: 'tesla-vin', type: 'text', autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false', maxlength: 17, placeholder: '输入完整的 17 位 VIN', 'aria-label': 'Tesla VIN'});
   const enabled = h('input', {id: 'tesla-enabled', type: 'checkbox', 'aria-label': '启用 Tesla 连接'});
@@ -158,10 +158,16 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus) => v
       const result = await call('tesla_status');
       if (disposed || current !== epoch || read !== readEpoch) return;
       if (typeof result.configured !== 'boolean' || !result.vehicle) throw Error('Tesla 状态不完整，请核对核心版本。');
+      if (feedback.dataset.kind === 'read-error') { delete feedback.dataset.kind; feedback.textContent = ''; }
       state = result as TeslaStatus; onStatus?.(state); render();
-
     } catch (error) {
-      if (!disposed && current === epoch && read === readEpoch) { status.textContent = '无法读取 Tesla 当前状态'; feedback.dataset.kind = 'error'; feedback.textContent = error instanceof Error ? error.message : '状态请求失败'; }
+      if (disposed || current !== epoch || read !== readEpoch) return;
+      state = null; onStatus?.(null);
+      status.textContent = '无法读取 Tesla 当前状态';
+      feedback.dataset.kind = 'read-error'; feedback.textContent = error instanceof Error ? error.message : '状态请求失败';
+      freshness.textContent = '当前状态不可用，以下保留上次读取结果。';
+      chips.forEach(chip => { chip.hidden = true; });
+      sync();
     }
   }
   function action(id: string, label: string, method: string, prompt: {title: string; description: string; confirm: string} | null, available: () => boolean, args: () => unknown = () => ({})): HTMLButtonElement {

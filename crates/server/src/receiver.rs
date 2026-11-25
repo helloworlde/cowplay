@@ -89,6 +89,41 @@ fn validate_stream_options(streams: &[Value], spec: crate::DisplaySpec, endpoint
     }
     Ok(())
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TeardownTarget {
+    Audio(u8),
+    Screen,
+    Iap,
+    Ultra(u8),
+    AllData,
+}
+fn teardown_targets(body: &[u8], ultra: bool) -> Result<Vec<TeardownTarget>, u16> {
+    use TeardownTarget::*;
+    const ALL: [TeardownTarget; 5] = [Audio(100), Audio(101), Audio(102), Screen, AllData];
+    if body.is_empty() { return Ok(ALL.to_vec()); }
+    let value = bplist::decode(body).map_err(|_| 400u16)?;
+    let root = value.as_dictionary().ok_or(400u16)?;
+    // A dictionary without a stream list ends all media streams.
+    let Some(streams) = root.get("streams") else { return Ok(ALL.to_vec()); };
+    let entries = streams.as_array().ok_or(400u16)?;
+    if entries.is_empty() { return Ok(ALL.to_vec()); }
+    if entries.len() > if ultra { 7 } else { 5 } { return Err(461); }
+    entries.iter().map(|entry| {
+        let fields = entry.as_dictionary().ok_or(400u16)?;
+        let kind = fields.get("type").and_then(Value::as_unsigned_integer).ok_or(400u16)?;
+        match kind {
+            100..=102 => Ok(Audio(kind as u8)),
+            110 => Ok(Screen),
+            130 => match fields.get("streamID").map(|v| bplist::stream_identifier(v).ok_or(400u16)).transpose()? {
+                Some(1) => Ok(Iap),
+                Some(id @ 0x100..=0x101) if ultra => Ok(Ultra((id - 0x100) as u8)),
+                None => Ok(AllData),
+                _ => Err(461),
+            },
+            _ => Err(461),
+        }
+    }).collect()
+}
 // Temporary fixed-label observations: never expose arbitrary command strings or payloads.
 fn command_category(command: &Value) -> &'static str {
     match command
@@ -134,6 +169,15 @@ fn public_version(value: Option<&Value>) -> &str {
             !s.is_empty() && s.len() <= 24 && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         })
         .unwrap_or("UNREPORTED")
+}
+fn observed_control_progress(stage: &str) -> Option<&'static str> {
+    match stage {
+        "PAIR_SETUP" => Some("CarPlay 配对建立中"),
+        "PAIR_VERIFY" => Some("CarPlay 配对验证中"),
+        "AUTH_SETUP" => Some("配件身份认证中"),
+        "SETUP" => Some("建立媒体会话"),
+        _ => None,
+    }
 }
 fn request_category(request: &f50_core::rtsp::Message) -> &'static str {
     match (
@@ -280,11 +324,10 @@ impl Receiver {
                     let (credentials, hub) = (self.credentials.clone(), self.hub.clone());
                     let window = self.hub.pair_setup_remaining();
                     tasks.spawn(async move {
-                        let result = connection(socket, credentials, hub.clone(), rx, window, selection).await;
+                        let result = connection(socket, credentials, hub, rx, window, selection).await;
                         if let Err(error) = &result {
                             crate::diag_echo!(Warn, "carplay", "error kind={:?} reason={error}", error.kind());
                         }
-                        hub.reset();
                         result
                     });
                 }
@@ -408,6 +451,13 @@ async fn write(socket: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
         .await
         .map_err(err)??;
     Ok(())
+}
+fn control_eof(decoder: &mut Decoder, encrypted: &[u8]) -> io::Result<()> {
+    if encrypted.is_empty() && decoder.eof().is_ok() {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed within a control message"))
+    }
 }
 async fn read_control(
     socket: &mut (impl tokio::io::AsyncRead + Unpin),
@@ -644,7 +694,7 @@ async fn connection(
          }
         };
         if n == 0 {
-            return Ok(());
+            return control_eof(&mut decoder, &encrypted);
         }
         if let Some(c) = cipher.as_mut() {
             if encrypted.len() + n > 1024 * 1024 {
@@ -687,19 +737,11 @@ async fn connection(
                     None
                 };
                 crate::diag_echo!(Info, "carplay", "CONTROL_STAGE {stage} step={step:?}");
-                let detail = match stage {
-                    "PAIR_SETUP" => Some(("active", "CarPlay 配对建立中")),
-                    "PAIR_VERIFY" => Some(("active", "CarPlay 配对验证中")),
-                    "AUTH_SETUP" => Some(("active", "配件身份认证中")),
-                    "SETUP" => Some(("active", "建立媒体会话")),
-                    "RECORD" => Some(("ok", "已鉴权，正在传输画面")),
-                    _ => None,
-                };
                 // Later SETUPs inside a live session must not downgrade a working step.
-                if let Some((state, text)) = detail {
+                if let Some(text) = observed_control_progress(stage) {
                     let d = crate::diag::diag();
-                    if !(state == "active" && d.link().carplay == "ok") {
-                        d.link_step("carplay", state, text);
+                    if d.link().carplay != "ok" {
+                        d.link_step("carplay", "active", text);
                     }
                 }
             }
@@ -1129,73 +1171,36 @@ async fn connection(
                             if !basic_setup {
                                 status = 409;
                             } else {
+                                crate::diag::diag().link_step("carplay", "ok", "CarPlay 会话已建立");
                                 hub.set_status("IPHONE_RECORD_RECEIVED; WAITING_FOR_VIDEO");
                             }
                         }
-                        "TEARDOWN" => {
-                            let kinds = if request.body.is_empty() {
-                                vec![(100, None), (101, None), (102, None), (110, None), (130, None)]
-                            } else {
-                                let value = bounded(bplist::decode(&request.body))?;
-                                // A body without "streams" is the iPhone ending the whole session.
-                                let empty = Vec::new();
-                                let entries = match value.as_dictionary().and_then(|d| d.get("streams")) {
-                                    Some(v) => v.as_array().ok_or_else(|| err("teardown streams malformed"))?,
-                                    None => {
-                                        let keys: Vec<String> = value.as_dictionary().map(|d| d.keys().cloned().collect()).unwrap_or_default();
-                                        crate::diag_echo!(Info, "carplay", "TEARDOWN_ALL keys={keys:?}");
-                                        &empty
+                        "TEARDOWN" => match teardown_targets(&request.body, probe.is_some()) {
+                            Err(code) => status = code,
+                            Ok(targets) => for target in targets {
+                                match target {
+                                    TeardownTarget::Audio(kind) => {
+                                        if let Some(task) = audio_tasks.remove(&kind) { task.abort(); }
+                                        hub.stop_audio(kind);
                                     }
-                                };
-                                if entries.len() > if probe.is_some() { 7 } else { 5 } {
-                                    return Err(err("teardown stream limit"));
-                                }
-                                if entries.is_empty() {
-                                    vec![(100, None), (101, None), (102, None), (110, None), (130, None)]
-                                } else {
-                                    entries
-                                        .iter()
-                                        .map(|v| {
-                                            let fields = v.as_dictionary().ok_or_else(|| err("teardown stream malformed"))?;
-                                            let kind = fields.get("type").and_then(Value::as_unsigned_integer).ok_or_else(|| err("teardown type missing"))?;
-                                            let id = fields.get("streamID").and_then(bplist::stream_identifier);
-                                            Ok((kind, id))
-                                        })
-                                        .collect::<io::Result<Vec<_>>>()?
-                                }
-                            };
-                            for (kind, stream_id) in kinds {
-                                match kind {
-                                    100..=102 => {
-                                        if let Some(task) = audio_tasks.remove(&(kind as u8)) {
-                                            task.abort()
-                                        }
-                                        hub.stop_audio(kind as u8);
-                                    }
-                                    110 => {
-                                        if let Some(task) = screen.take() {
-                                            retire_media_task(task,&mut retired_media)
-                                        }
+                                    TeardownTarget::Screen => {
+                                        if let Some(task) = screen.take() { retire_media_task(task, &mut retired_media); }
                                         hub.clear_video();
+                                        hub.set_status("REQUESTED_STREAMS_STOPPED; CONTROL_STILL_CONNECTED");
                                     }
-                                    130 => {
-                                        match stream_id {
-                                            Some(id @ 0x100..=0x101) => {
-                                                if let Some(task) = probe_tasks.remove(&((id - 0x100) as u8)) { retire_media_task(task,&mut retired_media); }
-                                            }
-                                            Some(1) => { if let Some(task) = tunnel_task.take() { retire_media_task(task,&mut retired_media); } }
-                                            Some(_) => status = 461,
-                                            None => {
-                                                if let Some(task) = tunnel_task.take() { retire_media_task(task,&mut retired_media); }
-                                                for (_, task) in std::mem::take(&mut probe_tasks) { retire_media_task(task,&mut retired_media); }
-                                            }
-                                        }
+                                    TeardownTarget::Iap => {
+                                        if let Some(task) = tunnel_task.take() { retire_media_task(task, &mut retired_media); }
                                     }
-                                    _ => status = 461,
+                                    TeardownTarget::Ultra(lane) => {
+                                        if let Some(task) = probe_tasks.remove(&lane) { retire_media_task(task, &mut retired_media); }
+                                    }
+                                    TeardownTarget::AllData => {
+                                        if let Some(task) = tunnel_task.take() { retire_media_task(task, &mut retired_media); }
+                                        for (_, task) in std::mem::take(&mut probe_tasks) { retire_media_task(task, &mut retired_media); }
+                                    }
                                 }
-                            }
-                            hub.set_status("REQUESTED_STREAMS_STOPPED; CONTROL_STILL_CONNECTED");
-                        }
+                            },
+                        },
                         "GET_PARAMETER" | "SET_PARAMETER" => {}
                         "POST" if request.path == "/feedback" => {
                             result = bounded(bplist::encode(&dict([(
@@ -1571,7 +1576,7 @@ async fn event_stream(
             n = socket.read(&mut buffer) => {
                 let n = n?;
                 if n == 0 {
-                    return Ok(());
+                    return control_eof(&mut decoder, &encrypted);
                 }
                 if encrypted.len() + n > 1048576 {
                     return Err(err("event input limit"));
@@ -1621,6 +1626,31 @@ async fn timing_loop(socket: UdpSocket, peer: SocketAddr, hub: Arc<Hub>) -> io::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn record_progress_waits_for_acceptance_and_preserves_received_video() {
+        assert!(observed_control_progress("RECORD").is_none(), "seeing RECORD precedes its session checks");
+        let (hub, _) = Hub::new("123456".into(), "https://test.invalid".into());
+        hub.publish(crate::Frame { data: vec![1], pts_us: 0, key: true });
+        hub.set_status("AUTHENTICATED_VIDEO_RECEIVED");
+        hub.set_status("IPHONE_RECORD_RECEIVED; WAITING_FOR_VIDEO");
+        assert_eq!(hub.status_code(), "AUTHENTICATED_VIDEO_RECEIVED", "a late RECORD cannot undo measured video progress");
+    }
+
+    #[test]
+    fn teardown_validates_every_target_before_stopping_any_media() {
+        let audio = dict([("type", number(100))]);
+        let data = |id| dict([("type", number(130)), ("streamID", id)]);
+        let body = |streams| bplist::encode(&dict([("streams", Value::Array(streams))])).unwrap();
+        let mixed = body(vec![audio.clone(), data(number(99))]);
+        assert_eq!(teardown_targets(&mixed, true), Err(461), "a rejected group cannot stop its valid audio entry");
+        assert_eq!(teardown_targets(&body(vec![data(Value::String("invalid".into()))]), true), Err(400),
+            "an unrecognized explicit ID must not select all data channels");
+        assert_eq!(teardown_targets(&bplist::encode(&Value::Array(vec![])).unwrap(), true), Err(400));
+        assert_eq!(teardown_targets(&body(vec![audio, data(number(0x101))]), true).unwrap(),
+            vec![TeardownTarget::Audio(100), TeardownTarget::Ultra(1)]);
+        assert_eq!(teardown_targets(&body(vec![]), true).unwrap(), teardown_targets(&[], true).unwrap());
+    }
+
     #[tokio::test]
     async fn already_completed_replaced_media_error_is_retired_without_hiding_current_failure() {
         let mut tasks=JoinSet::new();let (done,finished)=tokio::sync::oneshot::channel();
@@ -1802,9 +1832,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1),async{while !hub.has_phone_session(){tokio::task::yield_now().await;}}).await.unwrap();
         for _ in 0..32 {hub.control.try_send(Control::Keyframe).unwrap();}
         assert!(hub.control.try_send(Control::Keyframe).is_err(),"regression must exercise a saturated control queue");
+        let original_media = hub.media_generation();
         let epoch=hub.pause_phone().unwrap();let mut byte=[0];
         assert!(matches!(tokio::time::timeout(Duration::from_secs(1),old.read(&mut byte)).await.unwrap(),Ok(0)|Err(_)));
         tokio::time::timeout(Duration::from_secs(1),async{while hub.has_phone_session(){tokio::task::yield_now().await;}}).await.unwrap();
+        assert_eq!(hub.media_generation(), original_media + 1, "one departed phone must produce one media reset");
         let mut refused=TcpStream::connect(address).await.unwrap();assert_eq!(tokio::time::timeout(Duration::from_secs(1),refused.read(&mut byte)).await.unwrap().unwrap(),0);
         hub.phones.select(hub.phones.prepare(b).unwrap(),epoch,||Ok(())).unwrap();assert!(hub.phones.handoff(epoch,b));
         let _new=TcpStream::connect(address).await.unwrap();
@@ -2074,6 +2106,30 @@ mod tests {
         assert!(error.to_string().contains("video-header"));
     }
     #[tokio::test]
+    async fn event_eof_distinguishes_clean_close_from_incomplete_message_or_cipher_record() {
+        let response = b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n";
+        for (partial_message, partial_record) in [(false, false), (true, false), (false, true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (_commands, rx) = mpsc::channel(1);
+            let task = tokio::spawn(event_stream(listener, addr.ip(), ControlCipher::new([1; 32], [2; 32]), rx, false));
+            let mut phone = TcpStream::connect(addr).await.unwrap();
+            let length = if partial_message { response.len() - 1 } else { response.len() };
+            let mut bytes = ControlCipher::new([2; 32], [1; 32]).encrypt(&response[..length]).unwrap();
+            if partial_record { bytes.pop(); }
+            phone.write_all(&bytes).await.unwrap();
+            phone.shutdown().await.unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+            if partial_message || partial_record {
+                assert_eq!(result.expect_err("incomplete records must be reported as interrupted").kind(),
+                    io::ErrorKind::UnexpectedEof);
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn actual_encrypted_hid_event_wire() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2139,6 +2195,22 @@ mod tests {
             assert_eq!(d["type"].as_string(),Some("requestSiri"));
             assert_eq!(d["params"].as_dictionary().unwrap()["siriAction"].as_unsigned_integer(),Some(action));
         }
+        // A phone may reject an individual event command, then carry on using this channel.
+        let events = b"RTSP/1.0 404 Not Found\r\nCSeq: 8\r\n\r\nPOST /command RTSP/1.0\r\nCSeq: 42\r\n\r\n";
+        phone.write_all(&cipher.encrypt(events).unwrap()).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = phone.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0, "a well-formed event response must keep the control session alive");
+                encrypted.extend_from_slice(&buf[..n]);
+                let (plain, used) = cipher.decrypt(&encrypted).unwrap();
+                encrypted.drain(..used);
+                parser.feed(&plain).unwrap();
+                if let Some(reply) = parser.next_message().unwrap() { break reply; }
+            }
+        }).await.unwrap();
+        assert_eq!(reply.path, "200");
+        assert_eq!(reply.headers["cseq"], "42");
         drop(phone);
         assert!(task.await.unwrap().is_ok());
     }

@@ -823,11 +823,75 @@ async fn successful_pairing_starts_reading_and_repeated_connect_is_single_flight
     tokio::time::timeout(Duration::from_secs(1),async { while polls.load(Ordering::SeqCst)!=1 { tokio::task::yield_now().await; } }).await.unwrap();
     for _ in 0..3 { manager.command(Command::Connect).await.unwrap(); }
     assert_eq!(polls.load(Ordering::SeqCst),1);
+    // Unsupported categories can pause independently while BLE still serves the others.
+    use f50_core::vehicle::Category::{Climate, Drive};
+    for (category, paused) in [(Drive, true), (Climate, true), (Drive, false)] {
+        manager.feed.read_failed(category, paused);
+        let before = manager.status().phase;
+        let connected = manager.command(Command::Connect).await.unwrap();
+        assert_eq!(connected.phase, before);
+        assert!(connected.connected);
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
     manager.command(Command::Pair).await.unwrap();
     tokio::time::timeout(Duration::from_secs(1),async { while polls.load(Ordering::SeqCst)!=2 { tokio::task::yield_now().await; } }).await.unwrap();
     assert!(manager.status().connected);assert_eq!(manager.status().pairing,"succeeded");
     manager.command(Command::Connect).await.unwrap();assert_eq!(polls.load(Ordering::SeqCst),2);
     stop.send(true).unwrap();actor.await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_retires_the_pairing_or_climate_operation_it_supersedes() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Manager::new(dir.path(), Feed::new());
+    let (stop, rx) = watch::channel(false);
+    let actor = tokio::spawn(manager.clone().run_with(rx, |_, _, _, mut cancel, _| {
+        Box::pin(async move {
+            let _ = cancel.changed().await;
+            Ok(Outcome::Done)
+        })
+    }));
+    manager.command(configure("SYNTH000000000001", true)).await.unwrap();
+    for (command, climate) in [(Command::Pair, false), (Command::ClimatePair, true), (Command::ClimateQuery, true)] {
+        manager.command(command).await.unwrap();
+        let status = manager.command(Command::Connect).await.unwrap();
+        assert_eq!(status.pairing_deadline_ms, None);
+        assert_ne!(status.pairing, "pairing");
+        if climate { assert_eq!(status.climate.phase, "cancelled"); }
+    }
+    stop.send(true).unwrap();
+    actor.await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_configuration_leaves_the_original_vehicle_monitored() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Manager::new(dir.path(), Feed::new());
+    let polls = Arc::new(AtomicUsize::new(0));
+    let running = polls.clone();
+    let (stop, rx) = watch::channel(false);
+    let actor = tokio::spawn(manager.clone().run_with(rx, move |_, config, feed, mut cancel, _| {
+        let running = running.clone();
+        Box::pin(async move {
+            assert_eq!(config.vin, "SYNTH000000000001");
+            running.fetch_add(1, Ordering::SeqCst);
+            feed.status(true, true, "reading");
+            let _ = cancel.changed().await;
+            running.fetch_sub(1, Ordering::SeqCst);
+            Ok(Outcome::Done)
+        })
+    }));
+    manager.command(configure("SYNTH000000000001", true)).await.unwrap();
+    let replacement = "SYNTH000000000002";
+    let invalid_key = manager.directory.join(format!("{}.pk8", hex(&Sha256::digest(replacement))));
+    std::fs::create_dir(invalid_key).unwrap();
+    assert!(manager.command(configure(replacement, true)).await.is_err());
+    // The actor has serviced another request, so an admitted restoration could run.
+    manager.command(Command::Cancel).await.unwrap();
+    assert_eq!(manager.status().vin.as_deref(), Some("SYNTH000000000001"));
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    stop.send(true).unwrap();
+    actor.await.unwrap();
 }
 
 #[tokio::test]
@@ -857,10 +921,19 @@ async fn acknowledged_command_stays_confirmed_when_readback_is_cancelled() {
         } })
     }));
     manager.command(configure("SYNTH000000000001",true)).await.unwrap();manager.command(Command::ClimatePair).await.unwrap();climate_ready(&manager).await;
-    manager.command(Command::ClimateCommand(ClimateCommand::Power{on:true})).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(1),async { while manager.status().climate.last_command_status!="confirmed" { tokio::task::yield_now().await; } }).await.unwrap();
-    manager.command(Command::Cancel).await.unwrap();
-    assert_eq!(manager.status().climate.last_command_status,"confirmed");assert!(manager.status().climate.state.is_none());
+    let replacement = "SYNTH000000000002";
+    std::fs::create_dir(manager.directory.join(format!("{}.pk8", hex(&Sha256::digest(replacement))))).unwrap();
+    for (interruption, rejected) in [(Command::Cancel, false), (configure(replacement, true), true)] {
+        manager.command(Command::ClimateCommand(ClimateCommand::Power { on: true })).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while manager.status().climate.last_command_status != "confirmed" { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(manager.command(interruption).await.is_err(), rejected);
+        let status = manager.status();
+        assert_eq!(status.vin.as_deref(), Some("SYNTH000000000001"));
+        assert_eq!(status.climate.last_command_status, "confirmed");
+        assert!(status.climate.state.is_none());
+    }
     stop.send(true).unwrap();actor.await.unwrap();
 }
 

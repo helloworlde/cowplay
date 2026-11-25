@@ -20,6 +20,7 @@ let pendingPrefs:object|null=null;
 let tokenRequest=0,logRequest=0;
 let pendingPolicy:object|null=null,pendingTest:object|null=null;
 let pendingPairCancel:object|null=null;
+const canCancelPairing = (stage: PairStage) => ['waiting','code','finishing'].includes(stage);
 function resetPairCancel():void{pendingPairCancel=null;app.pairCancelBusy=false;app.pairCancelError='';}
 function hideToken():void{tokenRequest++;app.token=null;app.showToken=false;app.tokenBusy=false;}
 function clearSegments():void{pendingTest=null;app.busy=false;app.segments=null;if(app.error.startsWith('连接检查失败：'))app.error='';}
@@ -48,7 +49,7 @@ window.addEventListener('hashchange', route);
 function render(): void {
   if (!app.authorized) return;
   const focused = document.activeElement as HTMLElement | null;
-  if (app.state) pairingConfirmation.update(app.state.pairing, !pairingAvailable);
+  if (app.state) pairingConfirmation.update(app.state.pairing, !pairingAvailable || app.pairCancelBusy);
   document.body.classList.toggle('pair-page', pairing);
   if (pairing) { renderPair(); if (focused?.isConnected && focused !== document.body) focused.focus({preventScroll: true}); return; }
   const root = $('content'), keep = window.scrollY;
@@ -155,7 +156,7 @@ const actions: Actions = {
   async close() {
     if(app.pairCancelBusy)return;
     const stage=app.state?pairStage(app.state):'start';
-    if(app.sheet==='add'&&['waiting','code','finishing'].includes(stage)){await cancelPairing(true);return;}
+    if(app.sheet==='add'&&canCancelPairing(stage)){await cancelPairing(true);return;}
     closePanel();
   },
   async test() {
@@ -227,7 +228,7 @@ function renderOverlay(): void {
   if (app.sheet === 'add') {
     const st = app.state!, p = st.pairing, stage = pairStage(st), name = pairingAdapterName(p), who = p.name ?? '新 iPhone';
     const err = stage === 'failed' ? recentLinkError(st) : null;
-    const cancellingStage=['waiting','code','finishing'].includes(stage);
+    const cancellingStage=canCancelPairing(stage);
     pairingConfirmation.placeControls();
     const status = {start: p.pairing_error ? '配对未完成' : '配对已关闭', waiting: '正在等待新 iPhone…', code: '核对两端的配对码', finishing: '正在保存配对…', connecting: `正在连接 ${who}…`, failed: `${who} 连接未完成`, connected: `${who} 已连接`, stopped:'已停止连接，配对已保留'}[stage];
     const busy = stage === 'waiting' || stage === 'finishing' || stage === 'connecting';
@@ -287,13 +288,14 @@ function renderPair(): void {
   if (stage === 'code') pairingConfirmation.placeControls(bottom);
   else bottom.append(...{
     start: [start, h('a', {class: 'secondary', href: '/phone'}, '稍后再说')],
-    waiting: [wait('持续等待 iPhone，失败后自动重试…'), h('button', {type:'button',class:'secondary',onclick:open}, '重新开始配对'), h('button', {type: 'button', class: 'secondary', disabled:app.pairCancelBusy, onclick: () => void cancelPairing(false)}, app.pairCancelBusy?'正在取消…':'取消')],
+    waiting: [wait('持续等待 iPhone，失败后自动重试…'), h('button', {type:'button',class:'secondary',onclick:open}, '重新开始配对')],
     finishing: [wait('正在保存配对…')],
     connecting: [wait('正在连接 CarPlay…'), ...(!s.stopped ? [h('button', {type:'button',class:'secondary',onclick:()=>void actions.cmd('disconnect')}, '停止连接')] : []), h('a', {class: 'secondary', href: '/phone'}, '打开 CowPlay 控制台')],
     failed: [h('button', {type: 'button', class: 'primary', onclick: () => void actions.cmd('connect', p.device ?? targetPhone(s)?.id)}, '重新连接'), ...(!s.stopped ? [h('button', {type:'button',class:'secondary',onclick:()=>void actions.cmd('disconnect')}, '停止连接')] : []), h('a', {class: 'secondary', href: '/phone'}, '打开 CowPlay 控制台')],
     stopped: [h('button', {type:'button',class:'primary',onclick:()=>void actions.cmd('connect',p.device ?? targetPhone(s)?.id)}, '重新连接'), h('a', {class:'secondary',href:'/phone'}, '打开 CowPlay 控制台')],
     connected: [h('a', {class: 'primary', href: '/phone'}, '打开 CowPlay 控制台'), h('button',{type:'button',class:'secondary',onclick:open},'再添加一台 iPhone')],
   }[stage]);
+  if (canCancelPairing(stage)) bottom.append(h('button', {type: 'button', class: 'secondary', disabled:app.pairCancelBusy, onclick: () => void cancelPairing(false)}, app.pairCancelBusy?'正在取消…':'取消'));
   clear($('content'), h('div', {class: 'pair-scroll', 'data-pair-request': requestKey},
     h('header', {class: 'pair-brand'}, h('span', {class: 'app-icon'}, h('img',{src:brandIcon,alt:''})), h('h1', {}, title), h('p', {class: 'lead'}, err ? `${err.title}。${err.hint}` : other ? `${other} 正在投屏；开始配对会结束它的 CarPlay，配对都会保留。` : lead)),
     group(...steps.map(([label, sub], i) => {

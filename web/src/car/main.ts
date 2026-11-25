@@ -110,8 +110,9 @@ function invalidate(note: string, stopAudio = true): void {
   snapshot(); input.setEnabled(false); inputReady = false; player.reset(); if (stopAudio) audio.stopAll();
   app.rendered = false; $('cover').hidden = !freeze.hidden; $('cover-text').textContent = note; render();
 }
-function closeSocket(): void {
+function closeSocket(note?: string): void {
   mic.stop(); clearTimeout(deadline); deadline = 0;
+  if (socket || note) invalidate(note ?? '正在重新连接投屏通道');
   const old = socket; socket = null; app.channel = false; ping.sent.clear(); ping.latest = null;
   ping.rtt.length = 0; ping.lost.length = 0;
   app.local.rttMs = null; app.local.jitterMs = null; app.local.lossPct = null;
@@ -147,8 +148,7 @@ function onText(next: WebSocket, text: string): void {
   if (m.type === 'error') {
     clearTimeout(deadline);
     if (m.code === 'AUTH_REVOKED') {
-      invalidate('正在重新核实连接授权');
-      closeSocket();
+      closeSocket('正在重新核实连接授权');
       const owner = authorization;
       void verifyAuthorization(owner).then(() => {
         // Network failure is not revocation. Retain the existing bounded recovery;
@@ -158,7 +158,7 @@ function onText(next: WebSocket, text: string): void {
       return;
     }
     if (m.code === 'VIEWER_BUSY') { closeSocket(); app.takeover = {deadline: null}; render(); return; }
-    if (m.code === 'VIEWER_REPLACED') { invalidate('画面已切到另一块屏幕'); closeSocket(); app.takeover = {deadline: null}; setView('connect'); return; }
+    if (m.code === 'VIEWER_REPLACED') { closeSocket('画面已切到另一块屏幕'); app.takeover = {deadline: null}; setView('connect'); return; }
     app.channelError = `投屏通道被拒绝（${String(m.code ?? 'UNKNOWN').slice(0, 40)}）：${String(m.message ?? '请重新连接').slice(0, 160)}`;
     failed(next); return;
   }
@@ -176,13 +176,12 @@ function onText(next: WebSocket, text: string): void {
     case 'mic': if (m.state === 'start') void mic.start(m); else mic.stop(); return;
     case 'session-reset': invalidate('iPhone 会话已结束，正在等待重新连接'); app.connectingSince = Date.now(); return;
     case 'video-stop': invalidate('iPhone 暂停了画面', false); return;
-    case 'video-restart': snapshot(); player.reset(); return;
+    case 'video-restart': invalidate('正在等待重建后的视频画面', false); return;
   }
 }
 function failed(next: WebSocket): void {
   if (socket !== next) return;
-  closeSocket();
-  if (app.everRendered) invalidate('与接收端的连接中断，正在重连');
+  closeSocket('与接收端的连接中断，正在重连');
   schedule();
 }
 function schedule(): void {
@@ -651,7 +650,7 @@ async function disconnect(): Promise<void> {
     app.requestedPhone=null;
     stateReadEpoch++;
     if(app.state)app.state.stopped=true;
-    app.stopped=true;app.sheet=false;invalidate('CarPlay 已断开');closeSocket();app.everRendered=false;exitFull();setView('connect');
+    app.stopped=true;app.sheet=false;closeSocket('CarPlay 已断开');app.everRendered=false;exitFull();setView('connect');
   });
 }
 stopBtn.addEventListener('click', disconnect);
@@ -768,7 +767,7 @@ async function checkAuthorization(owner:number):Promise<boolean> {
     if (owner !== authorization || !app.authorized) return false;
     if (status.authorized) return true;
     app.setupRequired = !!status.setup_required; app.accessOpen = !status.required && !app.setupRequired;
-    invalidate('这块屏幕的授权已失效'); closeSocket();
+    closeSocket('这块屏幕的授权已失效');
     app.authorized = false; authorizationChanged(); app.everRendered = false;
     app.accessPending = false;
     clearTimeout(retryTimer); setView('connect'); render();

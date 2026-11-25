@@ -52,9 +52,18 @@ impl Decoder {
         if !first.is_ascii() || first.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err((Error::Malformed, "REQUEST_LINE"));
         }
-        let words: Vec<&str> = first.split(' ').collect();
-        if words.len() != 3 {
-            return Err((Error::Malformed, "REQUEST_LINE"));
+        let (method, rest) = first.split_once(' ').ok_or((Error::Malformed, "REQUEST_LINE"))?;
+        let (path, protocol) = rest.split_once(' ').ok_or((Error::Malformed, "REQUEST_LINE"))?;
+        if method.starts_with("RTSP/") || method.starts_with("HTTP/") {
+            // In a response the second field is the status code and the remainder
+            // is its reason phrase (which may be empty or contain spaces).
+            if !matches!(method, "RTSP/1.0" | "HTTP/1.0" | "HTTP/1.1") || path.len() != 3
+                || !path.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err((Error::Malformed, "STATUS_LINE"));
+            }
+        } else if method.is_empty() || path.is_empty() || !matches!(protocol, "RTSP/1.0" | "HTTP/1.1") {
+            return Err((Error::Malformed, "PROTOCOL"));
         }
         let mut headers = BTreeMap::new();
         for line in lines {
@@ -101,19 +110,12 @@ impl Decoder {
             return Ok(None);
         }
         let message = Message {
-            method: words[0].to_owned(),
-            path: words[1].to_owned(),
-            protocol: words[2].to_owned(),
+            method: method.to_owned(),
+            path: path.to_owned(),
+            protocol: protocol.to_owned(),
             headers,
             body: self.buffer[at + 4..end].to_vec(),
         };
-        if !message.method.starts_with("RTSP/")
-            && !message.method.starts_with("HTTP/")
-            && message.protocol != "RTSP/1.0"
-            && message.protocol != "HTTP/1.1"
-        {
-            return Err((Error::Malformed, "PROTOCOL"));
-        }
         self.buffer.drain(..end);
         Ok(Some(message))
     }
@@ -171,6 +173,23 @@ pub fn response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn status_line_preserves_reason_phrase_and_requires_a_version_and_three_digit_code() {
+        for (version, reason) in [("RTSP/1.0", "Not Found"), ("HTTP/1.0", "Not Found"), ("HTTP/1.1", "")] {
+            let mut decoder = Decoder::default();
+            decoder.feed(format!("{version} 404 {reason}\r\n\r\n").as_bytes()).unwrap();
+            let message = decoder.next_message().unwrap().unwrap();
+            assert_eq!((message.method.as_str(), message.path.as_str(), message.protocol.as_str()), (version, "404", reason));
+        }
+        for line in [
+            "RTSP/1.0  404 Not Found", "HTTP/1.1 OK Not Found", "RTSP/1.0 40 Error",
+            "RTSP/1.0 4040 Error", "RTSP/9.0 404 Not Found", "GET /path with spaces RTSP/1.0",
+        ] {
+            let mut decoder = Decoder::default();
+            decoder.feed(format!("{line}\r\n\r\n").as_bytes()).unwrap();
+            assert!(decoder.next_message().is_err(), "accepted invalid start line {line}");
+        }
+    }
     #[test]
     fn utf8_header_value_preserves_fragmented_pair_verify_body() {
         let request = "POST /pair-verify RTSP/1.0\r\nCSeq: 7\r\nX-Apple-Client-Name: 测试手机\r\nContent-Length: 3\r\n\r\nabc".as_bytes();

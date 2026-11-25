@@ -335,8 +335,14 @@ impl Manager {
                     let Some(request) = request else { break };
                     if request.reply.is_closed() { continue; }
                     let interrupts = matches!(request.command, Command::Configure { .. } | Command::Connect | Command::Disconnect | Command::Pair | Command::Cancel);
+                    let was_active = active.is_some();
                     let result = self.apply(request.command, &mut active, &runner).await;
-                    if result.is_ok() && interrupts { native.take(); }
+                    if result.is_err() && was_active && active.is_none() {
+                        // A rejected change may have already stopped the previous task.
+                        // Resume only the configured monitor, respecting manual stop and cleanup failure.
+                        native.take();
+                        self.resume(&mut active, &runner);
+                    } else if result.is_ok() && interrupts { native.take(); }
                     let _ = request.reply.send(result.map(|_| self.status()));
                 }
                 // A native write waits for the in-flight native read and cleanup.
@@ -730,8 +736,10 @@ impl Manager {
                 && current.saved.as_ref().is_some_and(|s| fingerprint(&s.private_key).ok() == current.fingerprint)
                 && climate_status(current.saved.as_ref()).public_key_fingerprint == current.climate.public_key_fingerprint
         } else { false };
-        if same_configuration && operation == Some(Operation::Poll)
-            && matches!(self.feed.snapshot().phase, "connecting" | "authorizing" | "reading" | "charge_paused" | "tires_paused" | "reads_paused" | "vehicle_asleep") { return Ok(()); }
+        if same_configuration && operation == Some(Operation::Poll) {
+            let vehicle = self.feed.snapshot();
+            if vehicle.connected || matches!(vehicle.phase, "connecting" | "authorizing") { return Ok(()); }
+        }
         if matches!(command, Command::Cancel) && !operation.is_some_and(|o| o != Operation::Poll) {
             return Ok(());
         }
@@ -749,10 +757,17 @@ impl Manager {
         if matches!(command, Command::Configure { .. } | Command::Connect | Command::Disconnect | Command::Pair | Command::Cancel | Command::ClimatePair) {
             self.feed.reset_climate();
         }
-        if matches!(operation, Some(Operation::ClimateCommand(_))) {
-            let mut s=self.state.lock().unwrap();
-            if s.climate.last_command_status == "pending" { s.climate.last_command_status = "unconfirmed"; }
-            s.climate.clear_reading();
+        if let Some(previous) = operation.filter(|o| *o != Operation::Poll) {
+            let mut s = self.state.lock().unwrap();
+            if matches!(previous, Operation::Pair | Operation::ClimatePair) {
+                s.pairing = "cancelled";
+                s.deadline = None;
+            }
+            if previous != Operation::Pair { s.climate.phase = "cancelled"; }
+            if matches!(previous, Operation::ClimateCommand(_)) {
+                if s.climate.last_command_status == "pending" { s.climate.last_command_status = "unconfirmed"; }
+                s.climate.clear_reading();
+            }
         }
         match command {
             Command::Configure { vin, enabled } => {
@@ -835,9 +850,6 @@ impl Manager {
                 s.disconnected = true;
                 s.climate.clear_reading();
                 s.climate.phase = "disconnected";
-                if matches!(operation, Some(Operation::ClimateCommand(_))) && s.climate.last_command_status == "pending" {
-                    s.climate.last_command_status = "unconfirmed";
-                }
                 drop(s);
                 self.phase("disconnected", "idle");
             }
@@ -860,17 +872,6 @@ impl Manager {
                     self.state.lock().unwrap().disconnected = true;
                     self.phase("pairing_cancelled", "cancelled");
                 } else {
-                    {
-                        let mut s = self.state.lock().unwrap();
-                        s.climate.phase = "cancelled";
-                        s.deadline = None;
-                        if matches!(operation, Some(Operation::ClimatePair)) {
-                            s.pairing = "cancelled";
-                        }
-                        if matches!(operation, Some(Operation::ClimateCommand(_))) && s.climate.last_command_status == "pending" {
-                            s.climate.last_command_status = "unconfirmed";
-                        }
-                    }
                     self.resume(active, runner);
                 }
             }

@@ -19,7 +19,7 @@ export function createTeslaSettings() {
     if(clear)owner='';
   }
   function mount() {
-    const generation=++epoch;let pairDefault=false,pairRequested=false,shown:Panel|null=null;
+    const generation=++epoch;let pairDefault=false,pairRequested=false,statusAvailable=false,shown:Panel|null=null;
     const call=async(method:string,args:unknown={})=>{
       if(!current(generation))throw new Error('Tesla 管理页面已离开，请返回后重试。');
       const result=await api<Record<string, any>>(`/api/tesla/${method}`,{body:args});
@@ -28,6 +28,8 @@ export function createTeslaSettings() {
     };
     widget=teslaManagement(call,value=>{
       if(!current(generation))return;
+      statusAvailable=value!==null;
+      if(!value){paint();return;}
       const sameVehicle=snapshot?.vin===value.vin&&snapshot?.public_key_fingerprint===value.public_key_fingerprint;
       const completed=teslaSteps(value)[1]==='已配对'&&(pairRequested||sameVehicle&&snapshot?.pairing==='pairing');
       pairRequested=false;snapshot=value;
@@ -56,9 +58,9 @@ export function createTeslaSettings() {
       if(shown!==current){element.closest('.s-pane')?.scrollTo(0,0);shown=current;}
       for(const button of nav.querySelectorAll('button'))button.setAttribute('aria-selected',String(button.id===`tesla-panel-${current}`));
       steps.forEach((step,index)=>{step.hidden=current==='pair'?index>1:current==='controls'?index<3:index!==2||!snapshot?.configured;});
-      details.hidden=current!=='controls';summary.hidden=current==='pair'||!snapshot?.configured;add.hidden=current!=='vehicle'||!!snapshot?.configured;back.hidden=current!=='pair';
+      details.hidden=current!=='controls';summary.hidden=current==='pair'||!snapshot?.configured;add.hidden=current!=='vehicle'||!statusAvailable||!!snapshot?.configured;back.hidden=current!=='pair';
       if(snapshot){
-        vin.textContent=snapshot.vin_masked??'尚未添加车辆';badge.textContent=snapshot.vehicle?.connected?'已连接':snapshot.enabled?'未连接':'已停用';badge.classList.toggle('connected',!!snapshot.vehicle?.connected);
+        vin.textContent=snapshot.vin_masked??'尚未添加车辆';badge.textContent=!statusAvailable?'状态未知':snapshot.vehicle?.connected?'已连接':snapshot.enabled?'未连接':'已停用';badge.classList.toggle('connected',statusAvailable&&!!snapshot.vehicle?.connected);
         if(current==='pair'&&!snapshot.configured&&!pairDefault){const enabled=widget.element.querySelector<HTMLInputElement>('#tesla-enabled')!;enabled.checked=true;enabled.dispatchEvent(new Event('change',{bubbles:true}));pairDefault=true;}
         back.textContent=teslaSteps(snapshot)[1]==='已配对'?'完成，查看车辆':'返回车辆管理';
       }
