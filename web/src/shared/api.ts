@@ -94,10 +94,17 @@ export const linkBusy = (s: State) => {
 };
 /** A connection failure from the last ten minutes, still worth showing. */
 export const recentLinkError = (s: State) => s.link.error && s.now_ms - s.link.error.ts_ms < 600_000 ? s.link.error : null;
+/** An open window retries failed Bluetooth exchanges, while a failed later transport
+ * is already past the bond. A newer pairing decision still owns its confirmation. */
+export function pairingConnectionError(s: State) {
+  const error = recentLinkError(s);
+  if (s.hub.phone || !error) return null;
+  return !s.pairing.open || (error.step !== 'bluetooth' && s.link[error.step] === 'fail') ? error : null;
+}
 /** The phone the receiver is calling (or just failed to reach, or used before a stop), else the default one. */
 export function targetPhone(s: State | null): Phone | undefined {
   const list = s?.phones ?? [];
-  if (s?.pairing.device && pairingActive(s.pairing)) return list.find(x=>x.id===s.pairing.device);
+  if (s?.pairing.device && (pairingActive(s.pairing) || (s.pairing.pairing_error && !s.hub.phone && !s.handoff))) return list.find(x=>x.id===s.pairing.device);
   const calling = !!s && (linkBusy(s) || !!recentLinkError(s) || !!s.stopped);
   const selected = list.find(x => x.selected);
   // A handoff can still report the old live session. Completed pairing records
@@ -113,13 +120,10 @@ export function pairStage(s: State): PairStage {
   const p = s.pairing, dev = p.device ? s.phones?.find(x => x.id === p.device) : undefined;
   if (s.stopped && dev) return 'stopped';
   if (pairingCode(p)) return 'code';
-  if (p.open) return pairingFinishing(p) ? 'finishing' : 'waiting';
-  if (!s.hub.phone && recentLinkError(s)) return 'failed';
+  if (pairingConnectionError(s)) return 'failed';
   if (pairingFinishing(p)) return 'finishing';
-  if (pairingWaiting(p)) return 'waiting';
+  if (p.open) return 'waiting';
   if (dev?.current) return 'connected';
-  // Automatic retries retain the last failure until control progress or an explicit new choice.
-  if (dev && !s.hub.phone && dev.selected && recentLinkError(s)) return 'failed';
   if (dev && !s.hub.phone && (/^paired$/i.test(p.phase) || (dev.selected && linkBusy(s)))) return 'connecting';
   return 'start';
 }

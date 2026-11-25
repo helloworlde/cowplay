@@ -3,7 +3,7 @@ import {confirmAction} from '../shared/confirmation';
 // 01 · Connect flow: onboard, add iPhone, pair, connecting, choose, takeover, not found, token, stopped.
 import {$, clear, h} from '../shared/dom';
 import {qrSvg} from '../shared/qr';
-import {linkBusy, pairingAdapterName, pairingCode, pairingFinishing, pairingWaiting, recentLinkError, targetPhone, type Phone} from '../shared/api';
+import {linkBusy, pairingAdapterName, pairingCode, pairingConnectionError, pairingFinishing, pairingWaiting, recentLinkError, targetPhone, type Phone} from '../shared/api';
 import type {NearbyPhones} from '../shared/pairing';
 import {ConnectionDebug} from '../shared/connection-debug';
 import {app, phoneName, phonesOf, type Scene} from './app';
@@ -37,7 +37,7 @@ export function scene(): Scene {
   if (app.stopped || s.stopped) return 'stopped';
   const p = s.pairing;
   if (pairingCode(p)) return 'pair';
-  if (!p.open && !s.hub.phone && recentLinkError(s)) return 'connecting';
+  if (pairingConnectionError(s)) return app.choose?.manual ? 'choose' : 'connecting';
   if (pairingFinishing(p)) return 'finishing';
   const phones = phonesOf(s);
   if (app.addPhone || p.pairing_error) return 'window';
@@ -256,7 +256,9 @@ export function renderConnect(a: ConnectActions): void {
         : ['正在连接', name, '保持 iPhone 的蓝牙和 Wi‑Fi 打开，通常 10 秒内出现画面。', '连上后自动进入 CarPlay'];
       if (e) eb.className = 'eyebrow orange';
       body.push(stepList());
-      body.push(actions(e ? btn('重新连接', 'blue', () => a.retry()) : null, btn('停止连接', '', () => a.stop()), btn('换一台 iPhone', '', () => a.openChoose())));
+      const unsaved = s?.pairing.device && !targetPhone(s);
+      body.push(actions(e ? (unsaved ? btn('重新开始配对', 'blue', a.addPhone) : btn('重新连接', 'blue', a.retry)) : null,
+        s?.pairing.open ? btn('取消配对', '', a.cancelAdd) : btn('停止连接', '', a.stop), btn('换一台 iPhone', '', a.openChoose)));
     }
   }
   eb.textContent = t[0];
