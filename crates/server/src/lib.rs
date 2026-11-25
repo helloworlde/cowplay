@@ -360,6 +360,10 @@ impl Hub {
     }
     pub fn set_status(&self, status: &'static str) {
         let mut s = self.session_status.lock().unwrap();
+        // The screen task can publish ahead of RECORD, including while it is being handled.
+        if status == "IPHONE_RECORD_RECEIVED; WAITING_FOR_VIDEO" && self.video_active() {
+            return;
+        }
         if *s != status {
             *s = status;
             self.notify.notify_one();
