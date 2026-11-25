@@ -79,6 +79,18 @@ try{
   if(surface==='luci'){holdHostStatus=false;for(const release of heldHost.splice(0))release();await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-independent-management')&&!document.querySelector('#tesla-independent-management').closest('p').hidden"),'host metadata recovers after a mutation retires its initial request');}
   await open(surface);if(surface==='manage'){await input('input[aria-label="管理令牌"]','ab'.repeat(32));await b.evaluate("document.querySelector('form').requestSubmit()");}await b.wait(()=>b.evaluate("document.querySelector('#tesla-saved-vin')?.textContent.includes('0001')"),'saved VIN survives page reload');assert.equal(await b.evaluate("document.querySelector('#tesla-vin').value"),'SYNTH000000000001');
   await click('#tesla-enabled');await click('#tesla-save');await decision(surface,true);await b.wait(()=>b.evaluate("!document.querySelector('#tesla-pair').disabled"),'explicit enable unlocks next step');assert.equal(calls.filter(c=>c.method==='tesla_configure').at(-1).args.enabled,true);
+  const beforeFailedRead=writes();
+  await click('#tesla-pair');
+  const dialog=surface==='manage'?'.action-confirmation[open]':'.cw-operation-confirmation';
+  await b.wait(()=>b.evaluate(`!!document.querySelector(${JSON.stringify(dialog)})`),'pair confirmation open before status loss');
+  fail='tesla_status';await refresh();
+  await b.wait(()=>b.evaluate("document.querySelector('#tesla-phase').textContent.includes('无法读取')"),'failed Tesla snapshot');
+  assert.equal(await b.evaluate("[...document.querySelectorAll('#tesla-management button:not(#tesla-refresh)')].every(button=>button.disabled)"),true,'failed status disables vehicle actions');
+  await b.wait(()=>b.evaluate(surface==='luci'?"!document.body.classList.contains('modal-overlay-active')":`!document.querySelector(${JSON.stringify(dialog)})`),'stale vehicle confirmation dismissed');
+  assert.equal(await b.evaluate("document.querySelector('#tesla-connect').disabled"),true,'dismissed confirmation cannot restore stale actions');
+  fail='';await refresh();
+  await b.wait(()=>b.evaluate("!document.querySelector('#tesla-pair').disabled&&!document.querySelector('#tesla-feedback').textContent.includes('合成请求失败')"),'valid status restores vehicle actions');
+  assert.equal(writes(),beforeFailedRead,'retiring a stale confirmation cannot send a vehicle command');
   await click('#tesla-pair');await decision(surface,true);await b.wait(()=>state.pairing==='pairing','first pairing starts');await click('#tesla-cancel');await decision(surface,true);await b.wait(()=>b.evaluate("!document.querySelector('#tesla-pair').disabled"),'cancel allows retry');
   checks.push(surface+': first VIN save, invalid/cancel zero-write, normalization, masked persistence after reload, explicit enable, pairing and cancellation');
   state.connected=true;state.phase='reading';state.vehicle.connected=true;state.pairing='idle';Object.assign(state.climate,{authorized:false,phase:'idle',state:null,received_ms:null,fresh:false,last_command_status:'idle'});

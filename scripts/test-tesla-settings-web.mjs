@@ -100,7 +100,12 @@ try{
  const reads=calls.filter(x=>x.method==='tesla_status').length;await new Promise(r=>setTimeout(r,2300));assert.equal(calls.filter(x=>x.method==='tesla_status').length,reads,'leaving Tesla stops its polling');
  await click('#settings-tab-tesla');await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-panel-vehicle')&&!document.querySelector('#tesla-unlock')"),'return reuses the admitted screen without another password');
  await b.viewport(390,844);await click('#tesla-panel-vehicle');assert.equal(await b.evaluate('document.documentElement.scrollWidth<=innerWidth'),true);await shot('05-tesla-settings-mobile-390');
- rejectAccess=true;await click('#tesla-refresh');await b.wait(()=>b.evaluate("document.querySelector('#tesla-feedback')?.textContent.includes('还没有被授权')"),'revoked access is rejected without a new token form');assert.equal(await b.evaluate("!!document.querySelector('#tesla-unlock')"),false);rejectAccess=false;await click('#tesla-refresh');
+ await b.wait(()=>b.evaluate("!document.querySelector('#tesla-climate-on').disabled"),'authorized vehicle available before status failure');
+ rejectAccess=true;await click('#tesla-refresh');await b.wait(()=>b.evaluate("document.querySelector('#tesla-feedback')?.textContent.includes('还没有被授权')"),'revoked access is rejected without a new token form');assert.equal(await b.evaluate("!!document.querySelector('#tesla-unlock')"),false);
+ assert.equal(await b.evaluate("[...document.querySelectorAll('#tesla-management button')].every(button=>button.disabled)"),true,'stale vehicle state cannot authorize a new command');
+ assert.equal(await b.evaluate("document.querySelector('.tesla-connection').textContent"),'状态未知');
+ rejectAccess=false;await click('#tesla-refresh');
+ await b.wait(()=>b.evaluate("!document.querySelector('#tesla-climate-on').disabled && !document.querySelector('#tesla-feedback').textContent.includes('还没有被授权')"),'fresh status restores available actions');
  await service.fixture({clientId:'synthetic-new-screen'});await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-panel-vehicle')&&!document.querySelector('#tesla-unlock')"),'new admitted browser uses its existing authorization');
  await b.call('Page.reload');await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-panel-vehicle')&&!document.querySelector('#tesla-unlock')&&document.querySelector('#token-layer').getClientRects().length===0"),'reload keeps the screen authorized without a second password');assert.equal(await b.evaluate('localStorage.length+sessionStorage.length'),0);
  await click('#tesla-panel-pair');await b.wait(()=>b.evaluate("document.querySelector('#tesla-vin').value==='SYNTH000000000001'"),'reload refills the saved full VIN');

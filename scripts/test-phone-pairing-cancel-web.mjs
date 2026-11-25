@@ -92,12 +92,15 @@ for(const live of [false,true])await scenario((live?'connected':'connecting')+'-
  const n=await cancelCount();await cancel();assert.equal(await value("!!document.querySelector('.bottom-sheet')"),false);assert.equal(await cancelCount(),n);
 });
 
-await scenario('standalone-cancel-failure-remains-retryable',async({b,f,value,load,click})=>{
- await f.fixture({phase:'Waiting',open:true,cmdFail:true});await load('/pair');
- await click("document.querySelector('.pair-bottom button.secondary')");
- await b.wait(()=>value("document.querySelector('#content [role=alert]')?.textContent.includes('合成操作失败')&&!document.querySelector('.pair-bottom button.secondary').disabled"),'standalone cancel failure');
- assert.equal((await f.fixture({})).pairing.open,true);await f.fixture({cmdFail:false});await click("document.querySelector('.pair-bottom button.secondary')");
+for(const [phase,patch] of [['Waiting',{}],['Confirm',{request:1,code:'123456'}],['Pairing',{}]])await scenario('standalone-'+phase+'-cancel-remains-retryable',async({b,f,value,load,click,cancelCount})=>{
+ await f.fixture({phase,open:true,cmdFail:true,...patch});await load('/pair');
+ const cancel = "[...document.querySelectorAll('.pair-bottom button')].find(button=>button.textContent==='取消')";
+ await click(cancel);
+ await b.wait(()=>value("document.querySelector('#content [role=alert]')?.textContent.includes('合成操作失败')"),'standalone cancel failure');
+ assert.equal(await cancelCount(),1);assert.equal((await f.fixture({})).pairing.open,true);
+ await f.fixture({cmdFail:false});await click(cancel);
  await b.wait(async()=>!(await f.fixture({})).pairing.open,'standalone retry acknowledged');
+ assert.equal(await cancelCount(),2);
 });
 
 console.log(JSON.stringify({results},null,2));if(results.some(r=>r.status==='failed'))process.exitCode=1;

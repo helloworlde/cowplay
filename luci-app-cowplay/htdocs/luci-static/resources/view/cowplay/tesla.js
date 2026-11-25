@@ -66,7 +66,13 @@ return view.extend({
         this.version.textContent='无线 CarPlay 接收端 · '+(this.host.version||'—');
         this.pill.textContent=this.host.error?'服务状态未知':this.host.loading?'主机状态读取中':'运行中 · '+Math.floor((this.host.uptime_s||0)/60)+' 分钟';
         var origin=(this.host.network||{}).origin;this.managementEntry.hidden=!origin;if(origin)this.managementLink.href=origin+'/car#settings/tesla';
-        if (!s.vehicle) { this.phase.textContent='无法读取 Tesla 当前状态';this.feedback.textContent=s.error||'Tesla 状态不完整，请核对核心版本。';this.sync();return; }
+        if (!s.vehicle) {
+            this.phase.textContent='无法读取 Tesla 当前状态';
+            this.feedback.textContent=s.error||'Tesla 状态不完整，请核对核心版本。';
+            this.freshness.textContent='当前状态不可用，以下保留上次读取结果。';
+            this.chips.forEach(function(chip){chip.hidden=true;});
+            this.sync();return;
+        }
         var vehicleContext=JSON.stringify([s.vin||s.vin_masked,s.public_key_fingerprint,(s.climate||{}).public_key_fingerprint]);
         if(this.temperatureVehicle!==vehicleContext){this.temperatureVehicle=vehicleContext;this.temperatureDirty=false;this.driver.value=this.passenger.value='';}
         this.phase.textContent=phases[s.phase]||'车辆状态：'+(s.phase||'未知');
@@ -97,8 +103,16 @@ return view.extend({
     refresh: async function() {
         if (this.disposed) return;
         this.update();if(this.mutating)return;var epoch=this.epoch,read=++this.readEpoch;
-        try { var result=await cp.call('tesla_status');if(this.disposed||epoch!==this.epoch||read!==this.readEpoch)return;if(typeof result.configured!=='boolean'||!result.vehicle)throw Error('Tesla 状态不完整，请核对核心版本。');this.data=result;this.update();this.refreshHost(epoch,read); }
-        catch(e) { if(!this.disposed&&epoch===this.epoch&&read===this.readEpoch){this.phase.textContent='无法读取 Tesla 当前状态';this.feedback.textContent=e.message;} }
+        try {
+            var result=await cp.call('tesla_status');
+            if(this.disposed||epoch!==this.epoch||read!==this.readEpoch)return;
+            if(typeof result.configured!=='boolean'||!result.vehicle)throw Error('Tesla 状态不完整，请核对核心版本。');
+            if(!this.data.vehicle)this.feedback.textContent='';
+            this.data=result;this.update();this.refreshHost(epoch,read);
+        } catch(e) {
+            if(this.disposed||epoch!==this.epoch||read!==this.readEpoch)return;
+            this.data={error:e.message};this.update();
+        }
     },
     refreshHost: function(epoch,read) {
         var key=epoch+':'+read;if(this.hostRequest===key)return;this.hostRequest=key;

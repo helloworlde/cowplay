@@ -83,8 +83,13 @@ export async function runPairingContract(kind) {
     await action('accept'); await b.wait(async () => (await commands('confirmPair')).length===4, 'held confirmation');
     await fixture({generation:10,request:4,code:'009999'});
     await b.wait(() => value(`document.getElementById('${prefix}passkey')?.textContent.replace(/\\s/g,'')==='009999'`), 'replacement request');
+    assert.equal(await value(`document.getElementById('${prefix}accept').disabled`), false,
+      'a new confirmation can be decided while the previous request is still awaiting its reply');
+    await fixture({confirmFail:true}); await action('reject');
+    await b.wait(() => value("document.querySelector('.pairing-confirmation').textContent.includes('合成确认失败')"), 'replacement decision has its own response');
     await fixture({releaseConfirm:'过时请求错误'}); await code('009999');
     assert.equal(await value("document.querySelector('.pairing-confirmation').textContent.includes('过时请求错误')"),false);
+    assert.equal(await value("document.querySelector('.pairing-confirmation').textContent.includes('合成确认失败')"),true);
     checks.push('late old response cannot contaminate the replacement request');
     await fixture({stateFail:true});
     await b.wait(() => value(`document.getElementById('${prefix}accept').disabled`), 'read failure blocks confirmation');
@@ -92,7 +97,7 @@ export async function runPairingContract(kind) {
     assert.equal(await value(`document.querySelectorAll('#${prefix}accept').length`),1);
     checks.push('state-read failure disables decisions and recovers one confirmation instance');
     await fixture({confirmHold:true}); await action('accept');
-    await b.wait(async () => (await commands('confirmPair')).length===5, 'held request before access change');
+    await b.wait(async () => (await commands('confirmPair')).length===6, 'held request before access change');
     await fixture({auth:false});
     await b.wait(() => value(car ? "!document.querySelector('#token-layer').hidden" : "!!document.querySelector('.auth')"), 'authorization revoked');
     await fixture({clientId:'new-'+kind,releaseConfirm:'旧授权请求错误',generation:11,request:5,code:'006688'});
@@ -181,8 +186,26 @@ export async function runPairingContract(kind) {
       assert.equal(await value("document.querySelectorAll('.nearby-phones script').length"),0);
       assert.ok(await value("document.querySelector('.nearby-phones').textContent.includes('cowplay')&&document.documentElement.scrollWidth<=innerWidth"));
       shots.push(await b.shot('phone-nearby-390'));
+      await value(`(() => {
+        const original = window.fetch;
+        window.fetch = async (...args) => {
+          const response = await original(...args);
+          if (args[0] !== '/api/pairing/pair') return response;
+          window.fetch = original;
+          return new Promise(resolve => { window.releaseOldPair = () => resolve(response); });
+        };
+      })()`);
+      await value("document.querySelector('.nearby-phone').click()");
+      await b.wait(() => value("!!window.releaseOldPair"), 'old outgoing pair response held');
+      await click('重新开始配对');await confirmation(b);
+      await b.wait(async()=> (await fixture({})).pairing.generation > generation, 'new manual pairing generation');
+      generation=(await fixture({})).pairing.generation;
+      await fixture({nearby:devices,clear:true});
+      await b.wait(() => value(`document.querySelector('.bottom-sheet')?.dataset.pairRequest === '${generation}/null' && document.querySelectorAll('.nearby-phone').length===2`), 'new discovery results');
+      assert.equal(await value("document.querySelector('.nearby-phone').disabled"),false,'old outgoing pair cannot block the new scan');
       await value("document.querySelector('.nearby-phone').click();document.querySelector('.nearby-phone').click()");
       await b.wait(async () => (await commands('pairDevice')).length===1, 'outgoing pairing');
+      await value('window.releaseOldPair()');
       assert.deepEqual((await commands('pairDevice'))[0],{cmd:'pairDevice',device:X,generation});
       assert.equal(await value("document.querySelector('.sheet-head button').disabled"),false);
       checks.push('nearby names render as text; exact target and generation; cancel stays available');

@@ -39,6 +39,10 @@ async function scenario(name, mode, run) {
         close() { this.state = 'closed'; }
         decode(chunk) {
           if (window.videoMode === 'no-output') return;
+          if (window.videoMode === 'hold-output') {
+            window.releaseVideo = () => this.init.output(new VideoFrame(pixels, {timestamp: chunk.timestamp}));
+            return;
+          }
           setTimeout(() => { if (this.state === 'configured') this.init.output(new VideoFrame(pixels, {timestamp: chunk.timestamp})); }, 0);
         }
         static async isConfigSupported(config) { return {supported: true, config}; }
@@ -62,6 +66,27 @@ async function scenario(name, mode, run) {
 }
 const painted = b => b.wait(() => b.evaluate("document.body.dataset.view === 'session' && document.querySelector('#cover').hidden"), 'successful first-frame drawing');
 const keys = b => b.evaluate("messages.filter(m => m.type === 'keyframe').length");
+
+await scenario('socket loss retires the decoder before its first paint', 'hold-output', async (b, service) => {
+  await b.goto(service.origin + '/car?retired-first-frame');
+  await b.wait(() => b.evaluate("!!window.releaseVideo"), 'first decoder has a pending frame');
+  await service.fixture({rejectWS: true});
+  await b.wait(async () => (await service.fixture({})).wsAttempts > 1, 'lost channel attempts to reconnect');
+  await b.evaluate("window.releaseVideo()");
+  await b.evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+  assert.equal(await b.evaluate("document.body.dataset.view"), 'connect', 'a retired channel cannot draw a late first frame');
+});
+
+await scenario('video rebuild disables input until the new decoder paints', 'healthy', async (b, service) => {
+  await b.goto(service.origin + '/car?rebuild-painted');
+  await painted(b);
+  await service.fixture({paused: true, wsText: {type: 'video-restart'}});
+  await b.wait(() => b.evaluate("!document.querySelector('#freeze').hidden"), 'last picture frozen');
+  assert.equal(await b.evaluate("document.querySelector('#screen').inert"), true, 'frozen image cannot operate CarPlay');
+  const renders = await b.evaluate("messages.filter(m => m.type === 'display' && m.state === 'rendered').length");
+  await service.fixture({paused:false,resumeVideo:true});
+  await b.wait(() => b.evaluate(`document.querySelector('#freeze').hidden && !document.querySelector('#screen').inert && messages.filter(m => m.type === 'display' && m.state === 'rendered').length > ${renders}`), 'new paint enables input and removes the frozen image');
+});
 
 await scenario('first frame escalates to video rebuild and recovers', 'no-output', async (b, service) => {
   await b.call('Page.addScriptToEvaluateOnNewDocument', {source: 'window.restoreOnRestart = true;'});
