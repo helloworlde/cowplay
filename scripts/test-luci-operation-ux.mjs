@@ -189,10 +189,28 @@ try {
         await open('overview'); await b.evaluate("L.Poll.stop()");
         const observed=await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main'),cp=await L.require('cowplay.rpc'),original=cp.call.bind(cp),seen=[];cp.call=(method,...args)=>{seen.push(method);return original(method,...args)};try{await v.refresh();return seen;}finally{cp.call=original}})()");
         assert.deepEqual(observed,['status']);
-        for(const [page,expected] of [['devices',['status','phones','screens']],['display',['status']],['network',['status','cert','network_info']],['system',['status','service_info','proc']]]) {
+        for(const [page,expected] of [['devices',['status','phones','screens']],['display',['status']],['network',['status','cert','network_info']],['system',['status','service_info','proc','update_status']]]) {
             const seen=await b.evaluate(`(async()=>{const v=await L.require('view.cowplay.main'),cp=await L.require('cowplay.rpc'),original=cp.call.bind(cp),seen=[];cp.call=(method,...args)=>{seen.push(method);return original(method,...args)};try{await v.select(${JSON.stringify(page)});return seen;}finally{cp.call=original}})()`);
             assert.deepEqual(seen,expected,page+' requests only its own data');
         }
+        const lateUpdateReads = await b.evaluate(`(async () => {
+            const view = await L.require('view.cowplay.main'), cp = await L.require('cowplay.rpc');
+            const original = cp.call.bind(cp), info = await original('service_info');
+            let release, updateReads = 0;
+            cp.call = (method, ...args) => {
+                if (method === 'service_info') return new Promise(resolve => { release = resolve; });
+                if (method === 'update_status') updateReads++;
+                return original(method, ...args);
+            };
+            try {
+                const pending = view.select('system');
+                await view.select('display');
+                release(info);
+                await pending;
+                return updateReads;
+            } finally { cp.call = original; }
+        })()`);
+        assert.equal(lateUpdateReads, 0, 'leaving system before its slow response must not start an updater read');
         await b.evaluate("(async()=>await(await L.require('view.cowplay.main')).select('overview'))()");
         const late=await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main'),cp=await L.require('cowplay.rpc'),original=cp.call.bind(cp),old=await original('status');let release,first=true;cp.call=(method,...args)=>method==='status'&&first?(first=false,new Promise(resolve=>release=()=>resolve({...old,version:'late-overview'}))):original(method,...args);try{const pending=v.refresh();v.select('display');v.data={...v.data,version:'current-display'};v.update();release();await pending;return v.data.version;}finally{cp.call=original}})()");
         assert.notEqual(late,'late-overview');

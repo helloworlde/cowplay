@@ -242,7 +242,8 @@ return view.extend({
     },
     select: function(route) {
         if (this.importRunning) return;
-        this.actionEpoch++; this.diagEpoch++; this.diagPending = null; confirmation.cancel();
+        var self = this, epoch = ++this.actionEpoch;
+        this.diagEpoch++; this.diagPending = null; confirmation.cancel();
         if (this.hideManagementToken) this.hideManagementToken();
         var diagnostic = diagnosticTabs.some(function(t) { return t[0] === route; }), page = diagnostic ? 'diag' : route;
         if (diagnostic) this.diagTab = route;
@@ -253,7 +254,9 @@ return view.extend({
         this.intro.textContent = diagnostic ? '' : subtitles[page];
         this.updateFooter();
         if (page === 'network') this.networkInfoLoaded = false;
-        return this.refresh().then(function() { if (page === 'system') return updater.refresh(); });
+        return this.refresh().then(function() {
+            if (page === 'system' && self.actionEpoch === epoch) return updater.refresh();
+        });
     },
     refresh: function() {
         var self = this, route = this.page + ':' + this.diagTab, epoch = this.actionEpoch;
