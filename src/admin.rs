@@ -262,10 +262,18 @@ impl Admin {
     /// closes), then end Bluetooth and CarPlay, keeping the pairing. A failure restores the
     /// previous stop state.
     pub async fn disconnect(&self) -> crate::RuntimeResult<()> {
-        let _manual = self.automatic.manual();
-        let was = self.stopped.swap(true, std::sync::atomic::Ordering::AcqRel);
-        if let Err(e) = crate::phone_flow::disconnect(&self.manager, &self.hub).await {
-            self.stopped.store(was, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering;
+        let manual = self.automatic.manual();
+        let (epoch, was) = manual.while_current(|| -> crate::RuntimeResult<_> {
+            let epoch = crate::phone_flow::pause_selection(&self.manager, &self.hub)?;
+            Ok((epoch, self.stopped.swap(true, Ordering::AcqRel)))
+        }).ok_or(crate::phone_flow::SUPERSEDED)??;
+        if let Err(e) = crate::phone_flow::disconnect_selection(&self.manager, &self.hub, epoch).await {
+            manual.while_current(|| {
+                if self.hub.phones.is_current(epoch) {
+                    self.stopped.store(was, Ordering::Release);
+                }
+            });
             return Err(e);
         }
         diag().event("info", "bt", "已断开 CarPlay（配对保留）");

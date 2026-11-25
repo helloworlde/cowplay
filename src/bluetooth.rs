@@ -2775,6 +2775,59 @@ pub(crate) mod recovery_tests {
         let (manager,server,_a,_b,hub,dir)=phones_fixture().await;(manager,server,hub,dir)
     }
     #[tokio::test]
+    async fn queued_pairing_cancel_yields_to_a_newer_named_switch_during_lookup() {
+        let (manager, bus, _, other, hub, dir) = phones_fixture().await;
+        let admin = crate::admin::Admin::new(manager.clone(), hub.clone(), "https://test.invalid".into(),
+            dir.path().join("cowplay.uci"), dir.path().join("config"), dir.path().into(),
+            "cert".into(), "key".into(), "127.0.0.1:8080".parse().unwrap(),
+            "127.0.0.1:7000".parse().unwrap(), None, (800, 480)).unwrap();
+        crate::phone_flow::pair_new(&manager, &hub).await.unwrap();
+        let operation = hub.phones.operation.lock().await;
+        let cancel = crate::console::run_cmd(&admin, crate::console::Cmd {
+            cmd: "closePairWindow".into(), id: None, generation: Some(manager.status().generation),
+        });
+        tokio::pin!(cancel);
+        tokio::select! {
+            biased;
+            _ = &mut cancel => panic!("cancellation must wait for the operation lock"),
+            _ = std::future::ready(()) => {}
+        }
+        let held = hold_first_list(&bus).await;
+        let switch = crate::console::Cmd { cmd: "switchPhone".into(), id: Some(OTHER.into()), generation: None };
+        other.fail_connect.store(true, Ordering::Release);
+        assert_eq!(crate::console::run_cmd(&admin, switch).await.unwrap()["accepted"], true);
+        held.entered.notified().await;
+        drop(operation);
+        let result = cancel.await;
+        held.release.notify_one();
+        assert!(result.is_err(), "an older queued cancel cannot claim the newer request");
+        wait_for(|| other.calls.load(Ordering::Acquire) == 1).await;
+        assert!(!admin.user_stopped());
+    }
+
+    #[tokio::test]
+    async fn named_connect_acknowledges_before_slow_bluez_lookup_and_yields_to_stop() {
+        let (manager, bus, _, other, hub, dir) = phones_fixture().await;
+        let admin = crate::admin::Admin::new(manager, hub.clone(), "https://test.invalid".into(),
+            dir.path().join("cowplay.uci"), dir.path().join("config"), dir.path().into(),
+            "cert".into(), "key".into(), "127.0.0.1:8080".parse().unwrap(),
+            "127.0.0.1:7000".parse().unwrap(), None, (800, 480)).unwrap();
+        let held = hold_first_list(&bus).await;
+        let cmd = crate::console::Cmd { cmd: "switchPhone".into(), id: Some(OTHER.into()), generation: None };
+        let reply = tokio::time::timeout(Duration::from_secs(1), crate::console::run_cmd(&admin, cmd))
+            .await.expect("an accepted switch must not wait for BlueZ listing").unwrap();
+        assert_eq!(reply["accepted"], true);
+        held.entered.notified().await;
+        admin.disconnect().await.unwrap();
+        let epoch = hub.phones.epoch();
+        held.release.notify_one();
+        // A following BlueZ lookup drains the held call before checking for side effects.
+        admin.manager.saved_phones().await.unwrap();
+        assert!(admin.user_stopped());
+        assert_eq!(hub.phones.epoch(), epoch);
+        assert_eq!(other.calls.load(Ordering::Acquire), 0);
+    }
+    #[tokio::test]
     async fn automatic_connect_waiting_for_phone_list_cannot_replace_root_reset() {
         let (manager,server,_a,_b,hub,dir)=phones_fixture().await;
         let a=crate::admin::Admin::new(manager,hub.clone(),"https://test.invalid".into(),dir.path().join("cowplay.uci"),dir.path().join("config"),dir.path().to_owned(),"cert".into(),"key".into(),"127.0.0.1:8080".parse().unwrap(),"127.0.0.1:7000".parse().unwrap(),None,(800,480)).expect("valid synthetic policy");

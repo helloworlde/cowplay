@@ -642,35 +642,50 @@ pub(crate) fn handoff_now(a: &Admin) -> bool {
     handoff(a.manager.status().rfcomm, a.hub.has_phone_session(), &diag().link(), diag::now_ms())
 }
 
-/// End the live session and invite the chosen phone again (same path as a settings change).
-async fn reconnect(a: &Arc<Admin>, device: Option<String>, automatic_epoch: Option<u64>) -> Result<(), String> {
-    if automatic_epoch.is_some_and(|epoch| epoch != a.hub.phones.epoch() || a.stopped.load(Ordering::Acquire)) {
-        return Ok(());
-    }
-    if let Some(epoch) = automatic_epoch {
-        if a.hub.has_phone_session() {
-            a.automatic.reinvite_current(a, epoch);
-            return Ok(());
+/// Capture request order at dispatch. BlueZ validation and the invitation stay asynchronous.
+fn queue_named_connection(a: &Arc<Admin>, device: String, reconnect: bool) -> Value {
+    use crate::phone_flow;
+    let manual = a.automatic.manual();
+    let expected = a.hub.phones.epoch();
+    let a = a.clone();
+    tokio::spawn(async move {
+        let validation = a.manager.validate_phone(&device).await;
+        let selection = manual.while_current(|| -> crate::RuntimeResult<Option<u64>> {
+            if !a.hub.phones.is_current(expected) { return Err(phone_flow::SUPERSEDED.into()); }
+            validation?;
+            if reconnect && !a.user_stopped() && a.hub.phones.snapshot().admission
+                && a.hub.has_phone_session() && current_phone(&a).as_deref() == Some(device.as_str()) {
+                a.prepare_display();
+                a.try_reinvite("用户请求重新连接 CarPlay")?;
+                diag().link_begin();
+                return Ok(None);
+            }
+            let epoch = phone_flow::begin_connect(&a.manager, &a.hub, &device, expected)?;
+            a.stopped.store(false, Ordering::Release);
+            Ok(epoch)
+        });
+        match selection {
+            Some(Ok(epoch)) => {
+                if let Some(epoch) = epoch {
+                    if let Err(error) = phone_flow::finish_connect(&a.manager, &a.hub, &device, epoch).await {
+                        f50_server::diag_log!(Warn, "bt", "connect: {error}");
+                    }
+                }
+                manual.selected(&a, &device);
+            }
+            Some(Err(error)) => {
+                manual.while_current(|| {
+                    if a.hub.phones.is_current(expected) {
+                        phone_flow::report_connect_error(&error.to_string(), false);
+                    }
+                });
+            }
+            None => {}
         }
-    }
-    let device = device.or_else(|| current_phone(a)).or_else(|| a.manager.fresh_pairing()).or_else(|| {
-        let p = a.policy().preferred;
-        (!p.is_empty()).then_some(p)
     });
-    if a.hub.has_phone_session() && current_phone(a) == device {
-        a.prepare_display();
-        diag().link_begin();
-        a.reinvite("用户请求重新连接 CarPlay");
-        return Ok(());
-    }
-    match automatic_epoch {
-        Some(epoch) => {
-            if let Some(device) = device.or_else(|| a.manager.selected_phone()) { a.automatic.request(a, device, epoch); }
-            Ok(())
-        },
-        None => crate::phone_flow::connect(&a.manager, &a.hub, device.as_deref()).await,
-    }.map_err(|e| e.to_string())
+    json!({"accepted": true})
 }
+
 async fn forget(a: &Arc<Admin>, device: &str) -> Result<(), String> {
     let _manual = a.automatic.manual();
     let observed = a.hub.phones.epoch();
@@ -709,74 +724,32 @@ pub struct Cmd {
 /// Commands shared by the car, phone and LuCI (ctl). Long phone operations run in the background.
 pub async fn run_cmd(a: &Arc<Admin>, c: Cmd) -> Result<Value, String> {
     let valid_id = |id: &Option<String>| id.as_deref().filter(|d| f50_server::phones::device_component(d).is_ok()).map(str::to_owned).ok_or_else(|| "无效的 iPhone".to_string());
-    let manual = (matches!(c.cmd.as_str(), "switchPhone" | "openPairWindow" | "closePairWindow" | "disconnect")
-        || (matches!(c.cmd.as_str(), "connect" | "reconnect") && c.id.is_some()))
-        .then(|| a.automatic.manual());
-    // Only a request naming what to do ends a user disconnect; the car's periodic id-less "connect"
-    // and its stall-recovery "reconnect" are automation and must not call a phone back.
-    if matches!(c.cmd.as_str(), "switchPhone" | "openPairWindow") || (matches!(c.cmd.as_str(), "connect" | "reconnect") && c.id.is_some()) {
-        a.stopped.store(false, Ordering::Release);
-    }
     match c.cmd.as_str() {
+        "switchPhone" => Ok(queue_named_connection(a, valid_id(&c.id)?, false)),
+        "connect" | "reconnect" if c.id.is_some() => Ok(queue_named_connection(a, valid_id(&c.id)?, c.cmd == "reconnect")),
         "reconnect" => {
-            let automatic_epoch = c.id.is_none().then(|| a.hub.phones.epoch());
-            if c.id.is_none() && a.stopped.load(Ordering::Acquire) {
-                return Ok(json!({"accepted": true}));
-            }
-            let a = a.clone();
-            let id = c.id.clone();
-            tokio::spawn(async move {
-                let _manual = manual;
-                if let Err(e) = reconnect(&a, id.clone(), automatic_epoch).await {
-                    f50_server::diag_log!(Warn, "bt", "reconnect failed: {e}");
+            let epoch = a.hub.phones.epoch();
+            if !a.user_stopped() {
+                if a.hub.has_phone_session() {
+                    a.automatic.reinvite_current(a, epoch);
+                } else {
+                    let preferred = a.policy().preferred;
+                    let target = a.manager.fresh_pairing().or_else(|| (!preferred.is_empty()).then_some(preferred))
+                        .or_else(|| a.manager.selected_phone());
+                    if let Some(target) = target { a.automatic.request(a, target, epoch); }
                 }
-                if let (Some(manual), Some(id)) = (&_manual, &id) { manual.selected(&a, id); }
-            });
+            }
             Ok(json!({"accepted": true}))
         }
         "connect" => {
-            let automatic_epoch = c.id.is_none().then(|| a.hub.phones.epoch());
-            // Call the chosen (or preferred) phone unless it is already in CarPlay. A phone that
-            // has just paired is being invited already; the default must not call an older phone.
-            if c.id.is_none() && (a.stopped.load(Ordering::Acquire) || a.manager.fresh_pairing().is_some() || handoff_now(a)) {
-                return Ok(json!({"accepted": true}));
-            }
-            let id = match &c.id { Some(_) => Some(valid_id(&c.id)?), None => {
+            let epoch = a.hub.phones.epoch();
+            if !a.user_stopped() && a.manager.fresh_pairing().is_none() && !handoff_now(a) {
                 let list = phones(a).await?;
-                list.iter().find(|p| p["preferred"] == true)
-                    .or_else(|| list.first()).and_then(|p| p["id"].as_str()).map(str::to_owned)
-            } };
-            let a = a.clone();
-            tokio::spawn(async move {
-                let _manual = manual;
-                let result = match automatic_epoch {
-                    Some(epoch) => {
-                        if let Some(id) = id { a.automatic.request(&a, id, epoch); }
-                        Ok(())
-                    },
-                    None => {
-                        let r = crate::phone_flow::connect(&a.manager, &a.hub, id.as_deref()).await;
-                        if let (Some(manual), Some(id)) = (&_manual, &id) { manual.selected(&a, id); }
-                        r
-                    },
-                };
-                if let Err(e) = result {
-                    f50_server::diag_log!(Info, "bt", "connect: {e}");
+                if let Some(target) = list.iter().find(|p| p["preferred"] == true).or_else(|| list.first())
+                    .and_then(|p| p["id"].as_str()) {
+                    a.automatic.request(a, target.into(), epoch);
                 }
-            });
-            Ok(json!({"accepted": true}))
-        }
-        "switchPhone" => {
-            let id = valid_id(&c.id)?;
-            let a = a.clone();
-            tokio::spawn(async move {
-                let _manual = manual;
-                diag().event("info", "bt", "切换 iPhone");
-                if let Err(e) = crate::phone_flow::connect(&a.manager, &a.hub, Some(&id)).await {
-                    f50_server::diag_log!(Warn, "bt", "switch failed: {e}");
-                }
-                if let Some(manual) = &_manual { manual.selected(&a, &id); }
-            });
+            }
             Ok(json!({"accepted": true}))
         }
         "restartVideo" => {
@@ -798,11 +771,23 @@ pub async fn run_cmd(a: &Arc<Admin>, c: Cmd) -> Result<Value, String> {
             Ok(json!({"ok": true}))
         }
         "openPairWindow" => {
-            crate::phone_flow::pair_new(&a.manager, &a.hub).await.map_err(|e| e.to_string())?;
+            let manual = a.automatic.manual();
+            let epoch = manual.while_current(|| -> crate::RuntimeResult<u64> {
+                let epoch = crate::phone_flow::pause_selection(&a.manager, &a.hub)?;
+                a.stopped.store(false, Ordering::Release);
+                Ok(epoch)
+            }).ok_or(crate::phone_flow::SUPERSEDED)?.map_err(|e| e.to_string())?;
+            crate::phone_flow::open_pairing(&a.manager, &a.hub, epoch).await.map_err(|e| e.to_string())?;
             Ok(json!({"ok": true, "remaining_s": a.manager.status().remaining_s}))
         }
         "closePairWindow" => {
-            let epoch=crate::phone_flow::cancel_pairing(&a.manager, &a.hub,c.generation.ok_or("请刷新页面后取消当前配对")?).await.map_err(|e| e.to_string())?;
+            let generation = c.generation.ok_or("请刷新页面后取消当前配对")?;
+            crate::phone_flow::check_pairing_cancellation(&a.manager, &a.hub, generation).map_err(|e| e.to_string())?;
+            let manual = a.automatic.manual();
+            let epoch = crate::phone_flow::cancel_pairing_with(&a.manager, &a.hub, generation, |expected| {
+                Ok(manual.while_current(|| a.hub.pause_phone_if_current(expected))
+                    .ok_or(crate::phone_flow::SUPERSEDED)??)
+            }).await.map_err(|e| e.to_string())?;
             // A delayed old acknowledgement cannot replace a later cancellation or stop a newer selection.
             a.cancelled_pairing_epoch.fetch_max(epoch,Ordering::AcqRel);
             Ok(json!({"ok": true}))

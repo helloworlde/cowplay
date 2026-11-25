@@ -272,6 +272,66 @@ async fn short_screen_loss_preserves_phone_and_selection() {
 }
 
 #[tokio::test]
+async fn phone_command_saved_bond_can_resume_first_handoff_after_startup() {
+    let f = Fixture::new().await;
+    // Service startup restores the Bluetooth selection before any AirPlay pairing record exists.
+    let phones = &f.admin.hub.phones;
+    phones.initialize(Some(A)).unwrap();
+    f.admin.update_policy(|p| p.preferred = B.into()).unwrap();
+    assert_eq!(phones.epoch(), 0);
+    assert!(!phones.snapshot().admission);
+    let _screen = f.screen().await;
+    f.cmd("connect", None).await;
+    wait(|| f.admin.automatic.state.lock().unwrap().armed).await;
+    f.admin.standby_step(Instant::now()).await;
+    assert_eq!(f.a.calls.load(Ordering::Acquire), 1, "the saved phone must receive a Bluetooth invitation");
+    assert_eq!(f.b.calls.load(Ordering::Acquire), 0, "another preferred phone must not take over an unfinished first handoff");
+    assert!(!phones.snapshot().admission, "network admission still waits for the iAP2 handoff");
+}
+
+#[tokio::test]
+async fn phone_command_disconnect_supersedes_a_just_accepted_switch() {
+    let f = Fixture::new().await;
+    f.cmd("switchPhone", Some(B)).await;
+    f.cmd("disconnect", None).await;
+    wait(|| f.admin.automatic.manual.load(Ordering::Acquire) == 0).await;
+    assert!(f.admin.user_stopped());
+    assert_eq!(f.b.calls.load(Ordering::Acquire), 0);
+    assert!(!f.admin.hub.phones.snapshot().admission);
+}
+
+#[tokio::test]
+async fn phone_command_rejected_target_preserves_the_user_stop() {
+    let f = Fixture::new().await;
+    for command in ["switchPhone", "connect", "reconnect"] {
+        for device in ["old-list-entry", "/org/bluez/hci0/dev_00_11_22_33_44_99"] {
+            f.cmd("disconnect", None).await;
+            let epoch = f.admin.hub.phones.epoch();
+            let _ = crate::console::run_cmd(&f.admin, crate::console::Cmd {
+                cmd: command.into(), id: Some(device.into()), generation: None,
+            }).await;
+            wait(|| f.admin.automatic.manual.load(Ordering::Acquire) == 0).await;
+            assert!(f.admin.user_stopped(), "{command} rejected {device} but cleared the stop");
+            assert_eq!(f.admin.hub.phones.epoch(), epoch);
+        }
+    }
+}
+
+#[tokio::test]
+async fn phone_command_earlier_disconnect_error_cannot_undo_a_later_stop() {
+    let f = Fixture::new().await;
+    f.a.disconnect_delay_ms.store(100, Ordering::Release);
+    let first = tokio::spawn({
+        let admin = f.admin.clone();
+        async move { admin.disconnect().await }
+    });
+    wait(|| f.a.disconnects.load(Ordering::Acquire) > 0).await;
+    f.cmd("disconnect", None).await;
+    assert!(first.await.unwrap().is_err(), "the second stop superseded the first");
+    assert!(f.admin.user_stopped(), "late cleanup cannot restore an older intent");
+}
+
+#[tokio::test]
 async fn diagnostics_cannot_interrupt_a_live_handoff_before_its_deadline() {
     if std::env::var_os("COWPLAY_HANDOFF_DEADLINE_ISOLATED").is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())

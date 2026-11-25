@@ -44,6 +44,13 @@ pub(crate) struct Manual {
     revision: u64,
 }
 impl Manual {
+    /// Commit a synchronous user choice only while it is still the latest request.
+    pub(crate) fn while_current<T>(&self, commit: impl FnOnce() -> T) -> Option<T> {
+        let _state = self.automatic.state.lock().unwrap();
+        let current = *self.automatic.changes.borrow() == self.revision;
+        current.then(commit)
+    }
+
     pub(crate) fn selected(&self, a: &Admin, target: &str) {
         let mut s = self.automatic.state.lock().unwrap();
         if *self.automatic.changes.borrow() == self.revision
@@ -113,13 +120,13 @@ impl Standby {
     }
     /// Repeated page requests do not advance a retry deadline or replace a selected phone.
     pub(crate) fn request(&self, a: &Admin, target: String, epoch: u64) {
+        let mut s = self.state.lock().unwrap();
         if a.user_stopped()
             || !a.hub.phones.is_current(epoch)
             || self.manual.load(Ordering::Acquire) != 0
         {
             return;
         }
-        let mut s = self.state.lock().unwrap();
         if !s.armed {
             s.requested = Some((epoch, target));
         }
@@ -265,22 +272,26 @@ impl Admin {
         if !self.hub.phones.automatic_retry_allowed() || self.hub.has_phone_session() || crate::console::handoff_now(self) {
             return;
         }
+        // Startup may restore the selected Bluetooth bond before its first AirPlay PairSetup.
+        // Resume that phone even when the page suggests a different preferred device.
+        let restored_bond = selection.epoch == 0 && !selection.admission && selection.device.is_some();
+        if !selection.admission && !restored_bond && !auto.owns(selection.epoch) {
+            return;
+        }
         let target = {
             let s = auto.state.lock().unwrap();
             if !s.armed || s.next.is_some_and(|next| now < next) {
                 return;
             }
-            s.requested
-                .as_ref()
-                .map(|(_, d)| d.clone())
-                .or_else(|| self.manager.selected_phone())
+            if restored_bond {
+                selection.device.clone()
+            } else {
+                s.requested.as_ref().map(|(_, d)| d.clone()).or_else(|| self.manager.selected_phone())
+            }
         };
         let Some(target) = target else {
             return;
         };
-        if !selection.admission && !auto.owns(selection.epoch) {
-            return;
-        }
         let mut changes = auto.changes.subscribe();
         let revision = *changes.borrow_and_update();
         let mut viewers = self.hub.subscribe_viewer();

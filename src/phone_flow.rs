@@ -4,7 +4,7 @@ use f50_server::{Hub, diag::diag};
 use std::sync::atomic::Ordering;
 use std::{sync::Arc, time::Duration};
 /// A newer phone selection (switch, disconnect, new pairing) replaced this operation.
-const SUPERSEDED: &str = "此操作已被新的手机选择替代";
+pub(crate) const SUPERSEDED: &str = "此操作已被新的手机选择替代";
 /// One connection attempt. Automatic recovery applies this to the entire operation.
 pub(crate) const CONNECT_ATTEMPT: Duration = Duration::from_secs(35);
 fn current(hub: &Hub, epoch: u64) -> crate::RuntimeResult<()> {
@@ -41,9 +41,16 @@ pub(crate) async fn stop_locked(manager: &Manager, hub: &Hub, epoch: u64) -> cra
     .map_err(|_| "旧手机的 CarPlay 会话未能及时结束，请重试")?;
     current(hub, epoch)
 }
-pub async fn pair_new(manager: &Arc<Manager>, hub: &Hub) -> crate::RuntimeResult<()> {
-    manager.supersede_new_pairing(None);
+pub(crate) fn pause_selection(manager: &Manager, hub: &Hub) -> crate::RuntimeResult<u64> {
     let epoch = hub.pause_phone()?;
+    manager.supersede_new_pairing(None);
+    Ok(epoch)
+}
+pub async fn pair_new(manager: &Arc<Manager>, hub: &Hub) -> crate::RuntimeResult<()> {
+    let epoch = pause_selection(manager, hub)?;
+    open_pairing(manager, hub, epoch).await
+}
+pub(crate) async fn open_pairing(manager: &Arc<Manager>, hub: &Hub, epoch: u64) -> crate::RuntimeResult<()> {
     let _guard = hub.phones.operation.lock().await;
     stop_locked(manager, hub, epoch).await?;
     manager.open().await?;
@@ -131,24 +138,34 @@ async fn connect_paired(manager:&Arc<Manager>, hub:&Arc<Hub>, device:&str, epoch
     }
     manager.finish_new_pairing(device,epoch);
 }
-pub async fn cancel_pairing(manager:&Manager,hub:&Hub,generation:u64)->crate::RuntimeResult<u64> {
-    let observed_epoch=hub.phones.epoch();
-    let _guard=hub.phones.operation.lock().await;
-    current(hub,observed_epoch)?;
+pub(crate) fn check_pairing_cancellation(manager: &Manager, hub: &Hub, generation: u64) -> crate::RuntimeResult<()> {
     let status=manager.status();
     // A stale page may cancel only the window it displayed, never a newer window or session.
     let unfinished=status.open||matches!(status.phase,"Waiting"|"Confirm"|"Pairing")||manager.fresh_pairing().is_some()||status.pairing_error.is_some();
     if status.generation!=generation||hub.has_phone_session()||!unfinished {
         return Err("配对状态已变化，当前连接未改动；请刷新后重试".into());
     }
-    let epoch=hub.pause_phone_if_current(observed_epoch)?;
+    Ok(())
+}
+pub async fn cancel_pairing(manager:&Manager,hub:&Hub,generation:u64)->crate::RuntimeResult<u64> {
+    cancel_pairing_with(manager, hub, generation, |epoch| Ok(hub.pause_phone_if_current(epoch)?)).await
+}
+pub(crate) async fn cancel_pairing_with(
+    manager: &Manager, hub: &Hub, generation: u64, claim: impl FnOnce(u64) -> crate::RuntimeResult<u64>,
+) -> crate::RuntimeResult<u64> {
+    let observed_epoch = hub.phones.epoch();
+    let _guard = hub.phones.operation.lock().await;
+    check_pairing_cancellation(manager, hub, generation)?;
+    let epoch = claim(observed_epoch)?;
     manager.supersede_new_pairing(None);
     stop_locked(manager,hub,epoch).await?;
     Ok(epoch)
 }
 pub async fn disconnect(manager: &Manager, hub: &Hub) -> crate::RuntimeResult<()> {
-    manager.supersede_new_pairing(None);
-    let epoch = hub.pause_phone()?;
+    let epoch = pause_selection(manager, hub)?;
+    disconnect_selection(manager, hub, epoch).await
+}
+pub(crate) async fn disconnect_selection(manager: &Manager, hub: &Hub, epoch: u64) -> crate::RuntimeResult<()> {
     let _guard = hub.phones.operation.lock().await;
     stop_locked(manager, hub, epoch).await?;
     diag().link_step("bluetooth", "idle", "手机已断开；可从已保存手机中选择连接");
@@ -168,61 +185,77 @@ pub async fn connect(
     hub: &Arc<Hub>,
     device: Option<&str>,
 ) -> crate::RuntimeResult<()> {
-    let entry = hub.phones.snapshot();
-    // Failures before the invitation are also asynchronous command results. Keep the
-    // epoch owned by this operation so a late cleanup/validation error cannot replace a newer one.
-    let mut epoch = entry.epoch;
-    let result = async {
-        let explicit = device.is_some();
-        if !explicit && (manager.pairing_open() || !hub.phones.snapshot().admission) {
+    let entry = hub.phones.epoch();
+    let prepared: crate::RuntimeResult<_> = async {
+        if device.is_none() && (manager.pairing_open() || !hub.phones.snapshot().admission) {
             return Err("请先完成当前配对，或在手机连接页选择要连接的手机".into());
         }
-        let device = device
-            .map(str::to_owned)
-            .or_else(|| manager.selected_phone())
+        let device = device.map(str::to_owned).or_else(|| manager.selected_phone())
             .ok_or("还没有保存的手机，请先配对新 iPhone")?;
         manager.validate_phone(&device).await?;
-        current(hub, entry.epoch)?;
-        manager.supersede_new_pairing(Some(&device));
-        let snapshot = hub.phones.snapshot();
-        if snapshot.admission
-            && manager.selected_phone().as_deref() == Some(&device)
-            && hub.phone_verified.load(Ordering::Acquire)
-            && snapshot.device.as_deref() == Some(&device)
-        {
-            return Ok(());
+        let epoch = begin_connect(manager, hub, &device, entry)?;
+        Ok((device, epoch))
+    }.await;
+    match prepared {
+        Ok((device, Some(epoch))) => finish_connect(manager, hub, &device, epoch).await,
+        Ok((_, None)) => Ok(()),
+        Err(error) => {
+            if hub.phones.is_current(entry) { report_connect_error(&error.to_string(), false); }
+            Err(error)
         }
-        epoch = hub.pause_phone_if_current(entry.epoch)?;
+    }
+}
+
+/// Claim the validated target before queuing its Bluetooth work.
+pub(crate) fn begin_connect(manager: &Manager, hub: &Hub, device: &str, expected: u64) -> crate::RuntimeResult<Option<u64>> {
+    let selection = hub.phones.snapshot();
+    if selection.epoch != expected {
+        return Err(SUPERSEDED.into());
+    }
+    if selection.admission && selection.device.as_deref() == Some(device)
+        && manager.selected_phone().as_deref() == Some(device) && hub.phone_verified.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let epoch = hub.pause_phone_if_current(expected)?;
+    manager.supersede_new_pairing(Some(device));
+    Ok(Some(epoch))
+}
+
+pub(crate) async fn finish_connect(manager: &Manager, hub: &Hub, device: &str, epoch: u64) -> crate::RuntimeResult<()> {
+    let result = async {
         let _guard = hub.phones.operation.lock().await;
         stop_locked(manager, hub, epoch).await?;
-        let candidate = hub.phones.prepare(&device)?;
-        hub.phones
-            .select(candidate, epoch, || manager.select_phone(&device, epoch))?;
+        let candidate = hub.phones.prepare(device)?;
+        hub.phones.select(candidate, epoch, || manager.select_phone(device, epoch))?;
         diag().link_begin();
         diag().link_step("bluetooth", "active", "正在连接所选 iPhone…");
         let result = invite_with_retry(manager, hub, epoch).await;
         current(hub, epoch)?;
         result
     }.await;
-    if let Err(e) = &result && hub.phones.is_current(epoch) && !e.to_string().contains(SUPERSEDED) {
-        let text = e.to_string();
-        let title = if text.contains("br-connection-key-missing") {
-            "蓝牙绑定密钥不一致，需要重新配对".to_owned()
-        } else if text.contains("Timeout") || text.contains("timed out") {
-            "所选 iPhone 没有响应蓝牙连接，请确认手机已解锁且蓝牙已开启".to_owned()
+    if let Err(error) = &result && hub.phones.is_current(epoch) {
+        report_connect_error(&error.to_string(), true);
+    }
+    result
+}
+
+pub(crate) fn report_connect_error(text: &str, selection_changed: bool) {
+    if text.contains(SUPERSEDED) { return; }
+    let (title, hint) = if text.contains("br-connection-key-missing") {
+        ("蓝牙绑定密钥不一致，需要重新配对".into(), "先在 iPhone 的设置 › 通用 › CarPlay 中忽略此车，再在两端忘记蓝牙设备并重新配对；自动重试已停止。")
+    } else {
+        let title = if text.contains("Timeout") || text.contains("timed out") {
+            "所选 iPhone 没有响应蓝牙连接，请确认手机已解锁且蓝牙已开启".into()
         } else {
             format!("连接所选手机未完成：{text}")
         };
-        let hint = if text.contains("br-connection-key-missing") {"先在 iPhone 的设置 › 通用 › CarPlay 中忽略此车，再在两端忘记蓝牙设备并重新配对；自动重试已停止。"} else {"确认手机在附近后重试；也可以选择另一部已保存手机或配对新 iPhone。"};
-        if epoch == entry.epoch {
-            // Validation failed before this command owned a new selection. Its error
-            // must not turn another phone's in-progress handoff into a failed attempt.
-            diag().link_command_rejected(title, hint);
-        } else {
-            diag().link_fail("bluetooth", title, hint);
-        }
+        (title, "确认手机在附近后重试；也可以选择另一部已保存手机或配对新 iPhone。")
+    };
+    if selection_changed {
+        diag().link_fail("bluetooth", title, hint);
+    } else {
+        diag().link_command_rejected(title, hint);
     }
-    result
 }
 
 async fn invite_with_retry(manager:&Manager, hub:&Hub, epoch:u64) -> crate::RuntimeResult<()> {
