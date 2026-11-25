@@ -1,7 +1,7 @@
 import {receiverName} from '../shared/receiver';
 import {confirmAction,cancelConfirmation,preferenceChanges,preferencePrompt,commandPrompt,stateContext} from '../shared/confirmation';
 import {$, clear, h, icon} from '../shared/dom';
-import {ApiError, admit, api, authStatus, setupAccess, setupOpenAccess, download, getDiag, getState, getStats, pairingAdapterName, pairStage, recentLinkError, runSegments, saveError, sendCmd, setPrefs, targetPhone, type PairStage, type ScreenPrefs} from '../shared/api';
+import {ApiError, admit, api, authStatus, setupAccess, setupOpenAccess, download, getDiag, getState, getStats, pairingAdapterName, pairStage, pairingConnectionError, runSegments, saveError, sendCmd, setPrefs, targetPhone, type PairStage, type ScreenPrefs} from '../shared/api';
 import {browserName, toast} from '../car/ui';
 import {NearbyPhones, PairingConfirmation} from '../shared/pairing';
 import {PictureEditor} from '../shared/picture-editor';
@@ -20,7 +20,7 @@ let pendingPrefs:object|null=null;
 let tokenRequest=0,logRequest=0;
 let pendingPolicy:object|null=null,pendingTest:object|null=null;
 let pendingPairCancel:object|null=null;
-const canCancelPairing = (stage: PairStage) => ['waiting','code','finishing'].includes(stage);
+const canCancelPairing = (stage: PairStage, open: boolean) => (stage === 'failed' && open) || ['waiting','code','finishing'].includes(stage);
 function resetPairCancel():void{pendingPairCancel=null;app.pairCancelBusy=false;app.pairCancelError='';}
 function hideToken():void{tokenRequest++;app.token=null;app.showToken=false;app.tokenBusy=false;}
 function clearSegments():void{pendingTest=null;app.busy=false;app.segments=null;if(app.error.startsWith('连接检查失败：'))app.error='';}
@@ -30,7 +30,8 @@ let pairingAvailable = false;
 let panelTrigger: HTMLElement | null = null;
 const pairingConfirmation = new PairingConfirmation(h('section', {class: 'code-card'}), 'phone-',
   body => api('/api/pairing/confirm', {body}), poll, undefined, () => app.authorized ? app.state?.me.id ?? '' : '');
-const nearbyPhones = new NearbyPhones(poll, render, () => app.authorized ? app.state?.me.id ?? '' : '');
+const nearbyPhones = new NearbyPhones(poll, render, () => app.authorized ? app.state?.me.id ?? '' : '',
+  state => pairingAvailable && app.authorized && app.state?.pairing === state && !app.pairCancelBusy);
 const debug=new ConnectionDebug(()=>app.authorized?app.state?.me.id??'':'');
 const brandIcon=new URL('../shared/cowplay-icon.png',import.meta.url).href;
 const names = {status: 'CowPlay', iphones: 'iPhone', diag: '诊断', log: '日志', settings: '设置'};
@@ -156,7 +157,7 @@ const actions: Actions = {
   async close() {
     if(app.pairCancelBusy)return;
     const stage=app.state?pairStage(app.state):'start';
-    if(app.sheet==='add'&&canCancelPairing(stage)){await cancelPairing(true);return;}
+    if(app.sheet==='add'&&canCancelPairing(stage,!!app.state?.pairing.open)){await cancelPairing(true);return;}
     closePanel();
   },
   async test() {
@@ -227,17 +228,18 @@ function renderOverlay(): void {
   const previousTitle = previous?.getAttribute('aria-label'), previousRequest = previous?.dataset.pairRequest;
   if (app.sheet === 'add') {
     const st = app.state!, p = st.pairing, stage = pairStage(st), name = pairingAdapterName(p), who = p.name ?? '新 iPhone';
-    const err = stage === 'failed' ? recentLinkError(st) : null;
-    const cancellingStage=canCancelPairing(stage);
+    const err = stage === 'failed' ? pairingConnectionError(st) : null;
+    const target = targetPhone(st);
+    const cancellingStage=canCancelPairing(stage,p.open);
     pairingConfirmation.placeControls();
     const status = {start: p.pairing_error ? '配对未完成' : '配对已关闭', waiting: '正在等待新 iPhone…', code: '核对两端的配对码', finishing: '正在保存配对…', connecting: `正在连接 ${who}…`, failed: `${who} 连接未完成`, connected: `${who} 已连接`, stopped:'已停止连接，配对已保留'}[stage];
     const busy = stage === 'waiting' || stage === 'finishing' || stage === 'connecting';
-    modal('添加 iPhone', [h('div', {class: 'wait'}, busy ? h('i', {class: 'spinner', 'aria-hidden': 'true'}) : null, text(status, p.open && p.pairing_error ? `${p.pairing_error}；仍会继续尝试。` : err ? `${err.title}。${err.hint}` : undefined)),
+    modal('添加 iPhone', [h('div', {class: 'wait'}, busy ? h('i', {class: 'spinner', 'aria-hidden': 'true'}) : null, text(status, err ? `${err.title}。${err.hint}` : p.open && p.pairing_error ? `${p.pairing_error}；仍会继续尝试。` : undefined)),
       app.pairCancelError?h('p',{class:'error',role:'alert'},app.pairCancelError):null,
       stage === 'code' ? pairingConfirmation.element : null,
       (stage === 'waiting' || (stage === 'start' && p.pairing_error)) ? nearbyPhones.view(p, {header: p.discovering && name ? `正在扫描 · 在列表里点新 iPhone，或在它的蓝牙里点“${name}”` : undefined}) : null,
       stage === 'connecting' || stage === 'connected' || stage === 'stopped' ? null : group(...[['在新 iPhone 上打开蓝牙和 Wi‑Fi', '保持靠近接收端'], [name ? `打开 设置 › 蓝牙，点“${name}”` : '蓝牙名称暂时未知', name ? '也可以在上面的列表里点这台 iPhone' : '可在附近列表中点这台 iPhone；展开日志查看名称读取错误'], ['确认配对码并点“配对”', '再点“使用 CarPlay”即完成']].map(([title, sub], i) => h('div', {class: 'row add-step'}, h('span', {class: 'add-number'}, String(i + 1)), text(title, sub)))),
-      stage === 'failed' || stage === 'stopped' ? button('重新连接', async () => { await actions.cmd('connect', p.device ?? targetPhone(st)?.id); }) : null,
+      stage === 'failed' || stage === 'stopped' ? (target ? button('重新连接', () => void actions.cmd('connect', target.id)) : button('重新开始配对', () => void actions.cmd('openPairWindow'))) : null,
       (stage === 'connecting' || stage === 'failed') && !st.stopped ? button('停止连接', () => void actions.cmd('disconnect')) : null,
       stage === 'start' || stage === 'waiting' ? button('重新开始配对', () => void actions.cmd('openPairWindow')) : null,
       stage === 'connected' ? button('完成', actions.close) : null,
@@ -273,11 +275,12 @@ function renderPair(): void {
   const s = app.state, p = s.pairing, stage = pairStage(s), name = pairingAdapterName(p);
   const previous = $('content').querySelector<HTMLElement>('.pair-scroll'), keep = previous?.scrollTop ?? 0;
   const requestKey = `${p.generation}/${p.request}`, previousRequest = previous?.dataset.pairRequest;
-  const err = stage === 'failed' ? recentLinkError(s) : null;
+  const err = stage === 'failed' ? pairingConnectionError(s) : null;
   const other = stage === 'start' && s.hub.phone ? s.phones?.find(x => x.current)?.name ?? '另一台 iPhone' : null;
-  const bonded = stage === 'connecting' || stage === 'failed' || stage === 'connected' || stage === 'stopped';
+  const target = targetPhone(s);
+  const bonded = stage === 'connecting' || stage === 'connected' || stage === 'stopped' || (stage === 'failed' && !!target);
   const steps: [string, string][] = [['已连上 CarPlay 热点', `${s.network.ssid ?? 'CarPlay 热点'} · 保持当前连接`],
-    ['在 iPhone 上确认配对', bonded ? '配对已保存' : stage === 'code' ? '蓝牙弹窗显示与车机相同的 6 位数字' : stage === 'finishing' ? '正在保存配对…' : name ? `打开 设置 › 蓝牙，点“${name}”` : '蓝牙名称暂时未知，可在附近列表中选择 iPhone'],
+    ['在 iPhone 上确认配对', bonded ? '配对已保存' : stage === 'failed' ? '新 iPhone 的配对尚未确认' : stage === 'code' ? '蓝牙弹窗显示与车机相同的 6 位数字' : stage === 'finishing' ? '正在保存配对…' : name ? `打开 设置 › 蓝牙，点“${name}”` : '蓝牙名称暂时未知，可在附近列表中选择 iPhone'],
     ['开始使用 CarPlay', stage === 'connected' ? 'CarPlay 已连接' : stage === 'connecting' ? '点“使用 CarPlay”，画面会出现在车机屏幕上' : '画面会出现在车机屏幕上']];
   const doneSteps = stage === 'connected' ? 3 : bonded ? 2 : 1;
   const [title, lead] = stage === 'waiting' && !name ? ['蓝牙名称暂时未知', '请展开日志与调试信息查看名称读取错误。也可以在下面的附近列表中选择要配对的 iPhone。'] : PAIR_TEXT[stage].map(x => x.replaceAll('{name}', name ?? '').replaceAll('{receiver}', receiverName(s)));
@@ -291,11 +294,11 @@ function renderPair(): void {
     waiting: [wait('持续等待 iPhone，失败后自动重试…'), h('button', {type:'button',class:'secondary',onclick:open}, '重新开始配对')],
     finishing: [wait('正在保存配对…')],
     connecting: [wait('正在连接 CarPlay…'), ...(!s.stopped ? [h('button', {type:'button',class:'secondary',onclick:()=>void actions.cmd('disconnect')}, '停止连接')] : []), h('a', {class: 'secondary', href: '/phone'}, '打开 CowPlay 控制台')],
-    failed: [h('button', {type: 'button', class: 'primary', onclick: () => void actions.cmd('connect', p.device ?? targetPhone(s)?.id)}, '重新连接'), ...(!s.stopped ? [h('button', {type:'button',class:'secondary',onclick:()=>void actions.cmd('disconnect')}, '停止连接')] : []), h('a', {class: 'secondary', href: '/phone'}, '打开 CowPlay 控制台')],
+    failed: [h('button', {type: 'button', class: 'primary', onclick: target ? () => void actions.cmd('connect', target.id) : open}, target ? '重新连接' : '重新开始配对'), ...(!s.stopped ? [h('button', {type:'button',class:'secondary',onclick:()=>void actions.cmd('disconnect')}, '停止连接')] : []), h('a', {class: 'secondary', href: '/phone'}, '打开 CowPlay 控制台')],
     stopped: [h('button', {type:'button',class:'primary',onclick:()=>void actions.cmd('connect',p.device ?? targetPhone(s)?.id)}, '重新连接'), h('a', {class:'secondary',href:'/phone'}, '打开 CowPlay 控制台')],
     connected: [h('a', {class: 'primary', href: '/phone'}, '打开 CowPlay 控制台'), h('button',{type:'button',class:'secondary',onclick:open},'再添加一台 iPhone')],
   }[stage]);
-  if (canCancelPairing(stage)) bottom.append(h('button', {type: 'button', class: 'secondary', disabled:app.pairCancelBusy, onclick: () => void cancelPairing(false)}, app.pairCancelBusy?'正在取消…':'取消'));
+  if (canCancelPairing(stage,p.open)) bottom.append(h('button', {type: 'button', class: 'secondary', disabled:app.pairCancelBusy, onclick: () => void cancelPairing(false)}, app.pairCancelBusy?'正在取消…':'取消'));
   clear($('content'), h('div', {class: 'pair-scroll', 'data-pair-request': requestKey},
     h('header', {class: 'pair-brand'}, h('span', {class: 'app-icon'}, h('img',{src:brandIcon,alt:''})), h('h1', {}, title), h('p', {class: 'lead'}, err ? `${err.title}。${err.hint}` : other ? `${other} 正在投屏；开始配对会结束它的 CarPlay，配对都会保留。` : lead)),
     group(...steps.map(([label, sub], i) => {

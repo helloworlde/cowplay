@@ -43,9 +43,17 @@ try{
     await fixture({mode:'connecting',auth:true,phase:'Pairing',open:true,device:NEW,newPhone:null,pairingError:null,link:{bluetooth:'ok',wifi:'idle',carplay:'fail',error:{step:'carplay',title:'合成 CarPlay 信任验证失败',hint:'在 iPhone 中忽略此车后重新配对',ts_ms:Date.now()}},clear:true});
     await load(route,route==='/car'?1280:390,route==='/car'?720:844);
     await b.wait(()=>value("document.body.textContent.includes('合成 CarPlay 信任验证失败')"),route+' trust failure outranks unfinished pairing');
-    assert.equal(await value("[...document.querySelectorAll('h1,h2')].some(e=>e.textContent.includes('正在保存配对'))"),false);
-    checks.push(route+' preserves a real connection failure even with an unfinished pairing snapshot');
-    await fixture({phase:'closed',open:false,pairingError:null,link:{bluetooth:'active',wifi:'idle',carplay:'idle',error:{step:'carplay',title:'合成 CarPlay 控制连接超时',hint:'正在自动重试；也可手动重新连接',ts_ms:Date.now()}}});
+    assert.equal(await value("document.body.innerText.includes('正在保存配对')"),false);
+    assert.equal(await value("[...document.querySelectorAll('button')].some(e=>e.offsetParent!==null&&e.textContent==='重新连接')"),false,'an unsaved new phone cannot retry a different saved phone');
+    if(route==='/car'){
+      await click('换一台 iPhone');await b.wait(()=>value("document.body.dataset.scene==='choose'"),'manual saved-phone list remains accessible after failure');
+      await click('取消');await b.wait(()=>value("document.body.innerText.includes('合成 CarPlay 信任验证失败')"),'return to the failed connection');
+    }else assert.equal(await value("document.querySelector('.pair-step:nth-child(2)').textContent.includes('配对已保存')"),false);
+    await click(route==='/car'?'取消配对':'取消');
+    await b.wait(async()=>(await commands()).some(c=>c.cmd==='closePairWindow'&&c.generation!=null),'still-open window can be cancelled after later-stage failure');
+    assert.equal((await commands()).filter(c=>c.cmd==='connect').length,0);
+    checks.push(route+' preserves the connection failure, prevents retrying a different saved phone and allows cancelling the open window');
+    await fixture({stopped:false,phase:'closed',open:false,pairingError:null,link:{bluetooth:'active',wifi:'idle',carplay:'idle',error:{step:'carplay',title:'合成 CarPlay 控制连接超时',hint:'正在自动重试；也可手动重新连接',ts_ms:Date.now()}}});
     await load(route,route==='/car'?1280:390,route==='/car'?720:844);
     await b.wait(()=>value("document.body.textContent.includes('合成 CarPlay 控制连接超时')"),route+' keeps the last failure during an active retry');
     checks.push(route+' retains the last control timeout while Bluetooth retries');

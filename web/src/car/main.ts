@@ -4,7 +4,7 @@ import {VideoPlayer} from '../video';
 import {InputController} from '../input';
 import {parseWireMessage} from '../protocol';
 import {$, h} from '../shared/dom';
-import {ApiError, admit, api, authStatus, setupAccess, setupOpenAccess, getDiag, getState, getStats, linkBusy, pairingActive, pairingCode, pairingFinishing, recentLinkError, runSegments, saveError, targetPhone, sendCmd, setPrefs as postPrefs, type ScreenPrefs, type State} from '../shared/api';
+import {ApiError, admit, api, authStatus, setupAccess, setupOpenAccess, getDiag, getState, getStats, linkBusy, pairingActive, pairingCode, pairingFinishing, recentLinkError, runSegments, saveError, targetPhone, sendCmd, setPrefs as postPrefs, type PairingStatus, type ScreenPrefs, type State} from '../shared/api';
 import {NearbyPhones, PairingConfirmation} from '../shared/pairing';
 import {FrameProgress} from '../shared/frame-progress';
 import {AudioControls} from './audio-controls';
@@ -39,15 +39,17 @@ function authorizationChanged(): void {
 }
 let k = scale().k;
 let pairingAvailable = false;
+const cancelPairKey = (generation?: number) => `closePairWindow/${generation ?? ''}`;
+const canUsePairing = (state: PairingStatus) => pairingAvailable && app.authorized && app.state?.pairing === state && !pendingCommands.has(cancelPairKey(state.generation));
 const pairingDialog = h('dialog', {id: 'car-pairing-dialog', class: 'pairing-dialog'}) as HTMLDialogElement;
 document.body.append(pairingDialog);
 const pairingConfirmation = new PairingConfirmation(h('section', {id: 'car-pairing-confirmation'}), 'car-',
   body => api('/api/pairing/confirm', {body}), poll, undefined, () => app.authorized ? app.state?.me.id ?? '' : '');
 pairingDialog.addEventListener('cancel', e => { e.preventDefault(); $<HTMLButtonElement>('car-reject').click(); });
-const nearbyPhones = new NearbyPhones(poll, render, () => app.authorized ? app.state?.me.id ?? '' : '');
+const nearbyPhones = new NearbyPhones(poll, render, () => app.authorized ? app.state?.me.id ?? '' : '', canUsePairing);
 function syncPairing(): void {
   if (!app.authorized || !app.state || app.stopped || app.state.stopped) { pairingConfirmation.unavailable(); if (pairingDialog.open) pairingDialog.close(); return; }
-  pairingConfirmation.update(app.state.pairing, !pairingAvailable);
+  pairingConfirmation.update(app.state.pairing, !canUsePairing(app.state.pairing));
   if (pairingConfirmation.visible && app.view === 'connect' && scene() === 'pair' && innerWidth >= 700) {
     if (pairingDialog.open) pairingDialog.close();
     $('c-body').querySelector(':scope > .code')?.replaceWith(pairingConfirmation.element);
@@ -525,7 +527,7 @@ async function permitCommand(cmd:string,id?:string):Promise<boolean>{
 /** A delayed acknowledgement may not act on another page, authorization or newer command. */
 async function manualCommand(cmd:string,id?:string,done?:(current:()=>boolean)=>void|Promise<void>):Promise<boolean>{
   const generation=cmd==='closePairWindow'?app.state?.pairing.generation:undefined;
-  const key=`${cmd}/${id??''}${generation===undefined?'':`/${generation}`}`;
+  const key=cmd==='closePairWindow'?cancelPairKey(generation):`${cmd}/${id??''}`;
   if(pendingCommands.has(key)){toast('操作正在进行，请稍候');return false;}
   if(!await permitCommand(cmd,id))return false;
   if(pendingCommands.has(key))return false;
@@ -533,6 +535,7 @@ async function manualCommand(cmd:string,id?:string,done?:(current:()=>boolean)=>
   const context=()=>JSON.stringify([viewEpoch,location.hash,app.view,app.tab,app.sheet]);
   const source=context(),current=()=>app.authorized&&owner===authorization&&client===app.state?.me.id&&pendingCommands.get(key)===token&&sequence===commandSequence&&source===context();
   pendingCommands.set(key,token);
+  if(cmd==='closePairWindow')render();
   try{
     // Server cleanup permits 8s quiesce + 3s media shutdown; keep the UI wait bounded beyond that budget.
     const result=await sendCmd(cmd,id,AbortSignal.timeout(15000),generation);
@@ -542,7 +545,7 @@ async function manualCommand(cmd:string,id?:string,done?:(current:()=>boolean)=>
     await done?.(current);
     return true;
   }catch(e){if(current()){const uncertain=e instanceof DOMException&&/Timeout|Abort/.test(e.name);toast(uncertain?'操作结果未确认：请求超时，正在刷新连接状态，请核对后重试':(e as Error).message);if(uncertain)void poll();}return false;}
-  finally{if(pendingCommands.get(key)===token)pendingCommands.delete(key);}
+  finally{if(pendingCommands.get(key)===token){pendingCommands.delete(key);if(cmd==='closePairWindow')render();}}
 }
 async function setPrefs(patch: Partial<ScreenPrefs>): Promise<boolean> {
   let s = app.state;

@@ -134,6 +134,7 @@ pub enum Command {
 }
 struct Request {
     command: Command,
+    expected_vin: Option<String>,
     reply: oneshot::Sender<std::result::Result<Status, String>>,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -244,12 +245,26 @@ impl Manager {
         }
     }
     pub async fn command(&self, command: Command) -> std::result::Result<Status, String> {
+        self.submit(command, None).await
+    }
+    pub(crate) async fn climate_command(
+        &self,
+        command: ClimateCommand,
+        expected_vin: Option<String>,
+    ) -> std::result::Result<Status, String> {
+        self.submit(Command::ClimateCommand(command), expected_vin).await
+    }
+    async fn submit(
+        &self,
+        command: Command,
+        expected_vin: Option<String>,
+    ) -> std::result::Result<Status, String> {
         if let Command::Configure { vin: Some(vin), .. } = &command {
             validate_vin(vin)?;
         }
         let (reply, result) = oneshot::channel();
         self.sender
-            .try_send(Request { command, reply })
+            .try_send(Request { command, expected_vin, reply })
             .map_err(|_| "Tesla管理任务繁忙或服务已停止".to_owned())?;
         result.await.map_err(|_| "Tesla管理服务已停止".to_owned())?
     }
@@ -334,6 +349,13 @@ impl Manager {
                 request = requests.recv() => {
                     let Some(request) = request else { break };
                     if request.reply.is_closed() { continue; }
+                    if let Some(expected) = request.expected_vin {
+                        let state = self.state.lock().unwrap();
+                        if state.saved.as_ref().is_none_or(|vehicle| vehicle.vin != expected) {
+                            let _ = request.reply.send(Err("车辆已变更，请刷新状态后重新确认空调操作".into()));
+                            continue;
+                        }
+                    }
                     let interrupts = matches!(request.command, Command::Configure { .. } | Command::Connect | Command::Disconnect | Command::Pair | Command::Cancel);
                     let was_active = active.is_some();
                     let result = self.apply(request.command, &mut active, &runner).await;
