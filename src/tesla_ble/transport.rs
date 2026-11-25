@@ -178,9 +178,9 @@ impl Link {
             Ok(Ok(None)) => return Err(zbus::Error::InvalidReply.into()),
             Ok(Err(error)) => {
                 drop(target);
-                if let zbus::Error::MethodError(name, _, _) = &error {
+                if matches!(error, zbus::Error::MethodError(..)) {
                     self.connect_pending = false;
-                    if matches!(name.as_str(), "org.bluez.Error.AlreadyConnected" | "org.bluez.Error.InProgress") {
+                    if super::gatt::connection_owned_elsewhere(&error) {
                         self.connected = false;
                     }
                 }

@@ -14,6 +14,10 @@ pub(super) struct Characteristics {
     pub(super) rx: String,
     pub(super) tx: String,
 }
+pub(super) fn connection_owned_elsewhere(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::MethodError(name, _, _)
+        if matches!(name.as_str(), "org.bluez.Error.AlreadyConnected" | "org.bluez.Error.InProgress"))
+}
 pub(super) fn characteristics(objects: &Objects, device: &str) -> Result<Characteristics> {
     let text = |properties: &Properties, key: &str| {
         properties
@@ -129,12 +133,18 @@ async fn observe_on(
     }
     let mut notify: Option<Proxy<'_>> = None;
     let mut phase = "connect";
-    // A Connect timeout can still leave a pending BlueZ attempt. From here onwards we own
-    // that attempt and always cancel it, even when Connect/StartNotify fails or is cancelled.
+    let mut disconnect_on_exit = false;
     let run = async {
         tokio::select! {biased;
             _=stop.changed()=>return Err("Tesla GATT probe cancelled during connection".into()),
-            result=target.call::<_,_,()>("Connect",&())=>result?,
+            result=async {
+                // A lost reply may leave our attempt pending. An explicit ownership conflict
+                // means another client won the race after the Connected property check.
+                disconnect_on_exit = true;
+                let result = target.call::<_,_,()>("Connect", &()).await;
+                if result.as_ref().is_err_and(connection_owned_elsewhere) { disconnect_on_exit = false; }
+                result
+            }=>result?,
         }
         phase = "discovery";
         tokio::time::timeout(Duration::from_secs(10),async {
@@ -156,8 +166,9 @@ async fn observe_on(
         let mut signals = zbus::MessageStream::for_match_rule(rule,connection,Some(64)).await?;
         phase = "subscription";
         // Store ownership before StartNotify so a lost reply still triggers StopNotify.
-        notify = Some(Proxy::new(connection,owner,paths.rx,"org.bluez.GattCharacteristic1").await?);
+        let characteristic = Proxy::new(connection,owner,paths.rx,"org.bluez.GattCharacteristic1").await?;
         if *stop.borrow() {return Err("Tesla GATT probe cancelled before subscription".into());}
+        notify = Some(characteristic);
         notify.as_ref().unwrap().call::<_,_,()>("StartNotify",&()).await?;
         phase = "notifications";
         let mut frames = Frames::default();
@@ -184,7 +195,7 @@ async fn observe_on(
     } else {
         Ok(())
     };
-    let disconnect = target.call::<_, _, ()>("Disconnect", &()).await;
+    let disconnect = if disconnect_on_exit { target.call::<_, _, ()>("Disconnect", &()).await } else { Ok(()) };
     // Cleanup failures must remain visible even when the primary operation also failed.
     if unsubscribe.is_err() || disconnect.is_err() {
         return Err(format!("Tesla GATT cleanup failed: phase={phase}, primary_failed={}, unsubscribe_ok={}, disconnect_ok={}",

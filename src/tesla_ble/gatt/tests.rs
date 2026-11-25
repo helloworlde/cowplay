@@ -16,6 +16,7 @@ pub(in crate::tesla_ble) struct Remote {
     pub(in crate::tesla_ble) unsubscribes: AtomicUsize,
     fail_subscribe: AtomicBool,
     fail_connect: AtomicBool,
+    competing_connection: std::sync::Mutex<Option<ConnectError>>,
     fail_cleanup: AtomicBool,
     hang_connect: AtomicBool,
     drop_during_cleanup: AtomicBool,
@@ -23,14 +24,24 @@ pub(in crate::tesla_ble) struct Remote {
     pub(in crate::tesla_ble) writes: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 struct Device(Arc<Remote>);
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.bluez.Error")]
+enum ConnectError {
+    AlreadyConnected(String),
+    InProgress(String),
+    Failed(String),
+}
 #[zbus::interface(name = "org.bluez.Device1")]
 impl Device {
     #[zbus(property)]
     fn name(&self) -> &str {
         "S0000000000000000C"
     }
-    async fn connect(&self, #[zbus(connection)] c: &Connection) -> zbus::fdo::Result<()> {
+    async fn connect(&self, #[zbus(connection)] c: &Connection) -> std::result::Result<(), ConnectError> {
         self.0.connected.store(true, Ordering::SeqCst);
+        if let Some(error) = self.0.competing_connection.lock().unwrap().take() {
+            return Err(error);
+        }
         c.emit_signal(
             None::<&str>,
             DEVICE,
@@ -45,7 +56,7 @@ impl Device {
                 Vec::<String>::new(),
             ),
         )
-        .await?;
+        .await.map_err(|e| ConnectError::Failed(e.to_string()))?;
         if self.0.hang_connect.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
@@ -54,7 +65,7 @@ impl Device {
             self.0.delay_services.store(false, Ordering::SeqCst);
         }
         if self.0.fail_connect.load(Ordering::SeqCst) {
-            return Err(zbus::fdo::Error::Failed(
+            return Err(ConnectError::Failed(
                 "synthetic failed Connect after side effect".into(),
             ));
         }
@@ -287,6 +298,18 @@ async fn connected_target_is_never_disconnected_by_probe() {
     );
     assert_eq!(r.disconnects.load(Ordering::SeqCst), 0);
     assert_eq!(r.subscribes.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
+async fn probe_preserves_a_connection_taken_between_the_property_read_and_connect() {
+    for conflict in [ConnectError::AlreadyConnected("connected".into()), ConnectError::InProgress("connecting".into())] {
+        let (_server, bus, remote) = fixture().await;
+        let (_stop, rx) = watch::channel(false);
+        *remote.competing_connection.lock().unwrap() = Some(conflict);
+        assert!(observe_on(&bus, OWNER, DEVICE, Duration::from_millis(30), rx).await.is_err());
+        assert_eq!(remote.disconnects.load(Ordering::SeqCst), 0);
+        assert!(remote.connected.load(Ordering::SeqCst));
+        assert_eq!(remote.subscribes.load(Ordering::SeqCst), 0);
+    }
 }
 #[tokio::test]
 async fn cancellation_releases_subscription_and_connection() {
