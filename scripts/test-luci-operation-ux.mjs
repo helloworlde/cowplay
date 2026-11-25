@@ -211,6 +211,26 @@ try {
             } finally { cp.call = original; }
         })()`);
         assert.equal(lateUpdateReads, 0, 'leaving system before its slow response must not start an updater read');
+        const manualUpdateReads = await b.evaluate(`(async () => {
+            const view = await L.require('view.cowplay.main'), cp = await L.require('cowplay.rpc');
+            const original = cp.call.bind(cp), status = await original('status');
+            let release, updateReads = 0;
+            cp.call = (method, ...args) => {
+                if (method === 'status' && !release) return new Promise(resolve => { release = resolve; });
+                if (method === 'update_status') updateReads++;
+                return original(method, ...args);
+            };
+            try {
+                document.querySelector('#cowplay-refresh').click();
+                const pending = view.refreshPending.promise;
+                await view.select('system');
+                release(status);
+                await pending;
+                await new Promise(requestAnimationFrame);
+                return updateReads;
+            } finally { cp.call = original; }
+        })()`);
+        assert.equal(manualUpdateReads, 1, 'a previous page refresh must not repeat the current system page updater read');
         await b.evaluate("(async()=>await(await L.require('view.cowplay.main')).select('overview'))()");
         const late=await b.evaluate("(async()=>{const v=await L.require('view.cowplay.main'),cp=await L.require('cowplay.rpc'),original=cp.call.bind(cp),old=await original('status');let release,first=true;cp.call=(method,...args)=>method==='status'&&first?(first=false,new Promise(resolve=>release=()=>resolve({...old,version:'late-overview'}))):original(method,...args);try{const pending=v.refresh();v.select('display');v.data={...v.data,version:'current-display'};v.update();release();await pending;return v.data.version;}finally{cp.call=original}})()");
         assert.notEqual(late,'late-overview');

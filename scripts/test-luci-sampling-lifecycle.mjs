@@ -31,8 +31,10 @@ try {
  await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({failStatus:false})});await refresh();
  await b.wait(()=>b.evaluate("!!document.querySelector('.cw-measurements')"),'manual service recovery');
  checks.push('manual refresh recovers from an unavailable service');
+ const entryStart=(await calls()).length;
  await b.goto(luci.origin+'/cgi-bin/luci/admin/services/cowplay/tesla');
- await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-refresh')"),'Tesla manual refresh');
+ await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-refresh')&&document.querySelector('.cw-pill')?.textContent.startsWith('运行中')"),'Tesla and host entry reads complete');
+ assert.deepEqual((await calls()).slice(entryStart).filter(c=>c.object==='cowplay').map(c=>c.method),['tesla_status','status']);
  before=await reads();await delay(2300);assert.equal(await reads(),before,'Tesla stays idle');
  await b.evaluate("document.querySelector('#tesla-refresh').click()");
  await b.wait(async()=>await reads()===before+2,'one Tesla refresh reads host and vehicle state');

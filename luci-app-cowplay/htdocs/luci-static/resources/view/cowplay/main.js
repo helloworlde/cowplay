@@ -242,8 +242,7 @@ return view.extend({
     },
     select: function(route) {
         if (this.importRunning) return;
-        var self = this, epoch = ++this.actionEpoch;
-        this.diagEpoch++; this.diagPending = null; confirmation.cancel();
+        this.actionEpoch++; this.diagEpoch++; this.diagPending = null; confirmation.cancel();
         if (this.hideManagementToken) this.hideManagementToken();
         var diagnostic = diagnosticTabs.some(function(t) { return t[0] === route; }), page = diagnostic ? 'diag' : route;
         if (diagnostic) this.diagTab = route;
@@ -254,8 +253,12 @@ return view.extend({
         this.intro.textContent = diagnostic ? '' : subtitles[page];
         this.updateFooter();
         if (page === 'network') this.networkInfoLoaded = false;
+        return this.refreshPage();
+    },
+    refreshPage: function() {
+        var self = this, epoch = this.actionEpoch;
         return this.refresh().then(function() {
-            if (page === 'system' && self.actionEpoch === epoch) return updater.refresh();
+            if (self.actionEpoch === epoch && self.page === 'system') return updater.refresh();
         });
     },
     refresh: function() {
@@ -603,7 +606,7 @@ return view.extend({
             var refreshButton = E('button', {id: 'cowplay-refresh', type: 'button', class: 'btn cbi-button cbi-button-neutral cw-btn', click: async function() {
                 if (this.disabled) return;
                 this.disabled = true;
-                try { self.networkInfoLoaded = false; self.procLoaded = false; await self.refresh(); if (self.page === 'system') await updater.refresh(); }
+                try { self.networkInfoLoaded = false; self.procLoaded = false; await self.refreshPage(); }
                 finally { this.disabled = false; }
             }}, '刷新状态');
             self.root.append.apply(self.root, shell.styles(self.data).concat([shell.header(self.version, E('div', {class: 'cw-actions'}, [self.pill, refreshButton])), shell.navigation(self.page === 'diag' ? self.diagTab : self.page, function(route) { self.select(route); }), self.intro, self.error]));
