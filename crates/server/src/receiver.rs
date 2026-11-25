@@ -280,11 +280,10 @@ impl Receiver {
                     let (credentials, hub) = (self.credentials.clone(), self.hub.clone());
                     let window = self.hub.pair_setup_remaining();
                     tasks.spawn(async move {
-                        let result = connection(socket, credentials, hub.clone(), rx, window, selection).await;
+                        let result = connection(socket, credentials, hub, rx, window, selection).await;
                         if let Err(error) = &result {
                             crate::diag_echo!(Warn, "carplay", "error kind={:?} reason={error}", error.kind());
                         }
-                        hub.reset();
                         result
                     });
                 }
@@ -1802,9 +1801,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1),async{while !hub.has_phone_session(){tokio::task::yield_now().await;}}).await.unwrap();
         for _ in 0..32 {hub.control.try_send(Control::Keyframe).unwrap();}
         assert!(hub.control.try_send(Control::Keyframe).is_err(),"regression must exercise a saturated control queue");
+        let original_media = hub.media_generation();
         let epoch=hub.pause_phone().unwrap();let mut byte=[0];
         assert!(matches!(tokio::time::timeout(Duration::from_secs(1),old.read(&mut byte)).await.unwrap(),Ok(0)|Err(_)));
         tokio::time::timeout(Duration::from_secs(1),async{while hub.has_phone_session(){tokio::task::yield_now().await;}}).await.unwrap();
+        assert_eq!(hub.media_generation(), original_media + 1, "one departed phone must produce one media reset");
         let mut refused=TcpStream::connect(address).await.unwrap();assert_eq!(tokio::time::timeout(Duration::from_secs(1),refused.read(&mut byte)).await.unwrap().unwrap(),0);
         hub.phones.select(hub.phones.prepare(b).unwrap(),epoch,||Ok(())).unwrap();assert!(hub.phones.handoff(epoch,b));
         let _new=TcpStream::connect(address).await.unwrap();
@@ -2139,6 +2140,22 @@ mod tests {
             assert_eq!(d["type"].as_string(),Some("requestSiri"));
             assert_eq!(d["params"].as_dictionary().unwrap()["siriAction"].as_unsigned_integer(),Some(action));
         }
+        // A phone may reject an individual event command, then carry on using this channel.
+        let events = b"RTSP/1.0 404 Not Found\r\nCSeq: 8\r\n\r\nPOST /command RTSP/1.0\r\nCSeq: 42\r\n\r\n";
+        phone.write_all(&cipher.encrypt(events).unwrap()).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = phone.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0, "a well-formed event response must keep the control session alive");
+                encrypted.extend_from_slice(&buf[..n]);
+                let (plain, used) = cipher.decrypt(&encrypted).unwrap();
+                encrypted.drain(..used);
+                parser.feed(&plain).unwrap();
+                if let Some(reply) = parser.next_message().unwrap() { break reply; }
+            }
+        }).await.unwrap();
+        assert_eq!(reply.path, "200");
+        assert_eq!(reply.headers["cseq"], "42");
         drop(phone);
         assert!(task.await.unwrap().is_ok());
     }

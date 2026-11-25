@@ -52,7 +52,9 @@ impl Decoder {
         if !first.is_ascii() || first.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err((Error::Malformed, "REQUEST_LINE"));
         }
-        let words: Vec<&str> = first.split(' ').collect();
+        // For responses the last field is a reason phrase, e.g. "Not Found".
+        // Requests still require an exact protocol match below.
+        let words: Vec<&str> = first.splitn(3, ' ').collect();
         if words.len() != 3 {
             return Err((Error::Malformed, "REQUEST_LINE"));
         }
