@@ -18,6 +18,13 @@ struct ClimateRequest {
     on: Option<bool>,
     driver_celsius: Option<f32>,
     passenger_celsius: Option<f32>,
+    #[serde(default, deserialize_with = "expected_vin")]
+    expected_vin: Option<String>,
+}
+
+fn expected_vin<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    let vin = <String as serde::Deserialize>::deserialize(value)?;
+    Ok(Some(vin.trim().to_ascii_uppercase()))
 }
 
 fn status(a: &Admin, status: crate::tesla_ble::management::Status) -> Result<Value, String> {
@@ -69,13 +76,11 @@ pub(crate) async fn dispatch(a: &Admin, method: &str, args: &Value) -> Result<Va
                 }
                 _ => return Err("空调仅支持开关或驾驶/副驾温度".into()),
             };
-            Command::ClimateCommand(command)
+            return status(a, a.tesla.climate_command(command, c.expected_vin).await?);
         }
         _ => return Err("未知Tesla管理方法".into()),
     };
-    if !matches!(method, "tesla_configure" | "tesla_climate_command")
-        && args.as_object().is_none_or(|m| !m.is_empty())
-    {
+    if method != "tesla_configure" && args.as_object().is_none_or(|m| !m.is_empty()) {
         return Err("此Tesla管理操作不接受参数".into());
     }
     status(a, a.tesla.command(command).await?)
@@ -84,6 +89,21 @@ pub(crate) async fn dispatch(a: &Admin, method: &str, args: &Value) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_climate_accepts_an_optional_vehicle_target_and_rejects_null() {
+        for args in [
+            serde_json::json!({"action":"power","on":true}),
+            serde_json::json!({"action":"temperature","driver_celsius":23,"passenger_celsius":24}),
+        ] {
+            assert!(serde_json::from_value::<ClimateRequest>(args.clone()).is_ok());
+            let mut targeted = args;
+            targeted["expected_vin"] = serde_json::json!("SYNTH000000000001");
+            assert!(serde_json::from_value::<ClimateRequest>(targeted.clone()).is_ok());
+            targeted["expected_vin"] = Value::Null;
+            assert!(serde_json::from_value::<ClimateRequest>(targeted).is_err());
+        }
+    }
+
     #[test]
     fn legacy_native_consent_does_not_expand_to_maximum_defrost() {
         let legacy=serde_json::json!({"enabled":true,"session":7,"context":3});

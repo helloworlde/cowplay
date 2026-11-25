@@ -324,6 +324,74 @@ async fn climate_ready(manager: &Manager) {
 }
 
 #[tokio::test]
+async fn manual_climate_checks_the_queued_vehicle_before_handing_off_the_monitor() {
+    const FIRST: &str = "SYNTH000000000001";
+    const SECOND: &str = "SYNTH000000000002";
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Manager::new(dir.path(), Feed::new());
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let poll_stops = Arc::new(AtomicUsize::new(0));
+    let (stop, rx) = watch::channel(false);
+    let actor = tokio::spawn(manager.clone().run_with(rx, {
+        let writes = writes.clone();
+        let poll_stops = poll_stops.clone();
+        move |operation, config, _, mut cancel, _| {
+            let writes = writes.clone();
+            let poll_stops = poll_stops.clone();
+            Box::pin(async move {
+                match operation {
+                    Operation::Poll => {
+                        let _ = cancel.changed().await;
+                        poll_stops.fetch_add(1, Ordering::SeqCst);
+                        Ok(Outcome::Done)
+                    }
+                    Operation::ClimatePair => Ok(Outcome::Done),
+                    Operation::ClimateCommand(command) => {
+                        writes.lock().unwrap().push((config.vin, command));
+                        Ok(Outcome::Climate(None))
+                    }
+                    _ => unreachable!(),
+                }
+            })
+        }
+    }));
+    manager.command(configure(FIRST, true)).await.unwrap();
+    let on = ClimateCommand::Power { on: true };
+    let off = ClimateCommand::Power { on: false };
+    // Both requests enter the FIFO while the submitting task still sees the first vehicle.
+    let (configured, stale) = tokio::join!(
+        biased;
+        manager.command(configure(SECOND, true)),
+        manager.climate_command(on, Some(FIRST.to_owned()))
+    );
+    assert_eq!(configured.unwrap().vin.as_deref(), Some(SECOND));
+    let queued_rejection = stale.err().unwrap();
+
+    manager.command(Command::ClimatePair).await.unwrap();
+    climate_ready(&manager).await;
+    let stops_before = poll_stops.load(Ordering::SeqCst);
+    let status_before = manager.status().climate;
+    let stale = manager.climate_command(on, Some(FIRST.to_owned())).await;
+    assert!(stale.is_err(), "a delayed write must not run on the newly authorized vehicle");
+    let reason = stale.err().unwrap();
+    assert_eq!(reason, queued_rejection, "the actor checks the target before Driver authorization");
+    assert!(!reason.contains(FIRST) && !reason.contains(SECOND));
+    assert_eq!(poll_stops.load(Ordering::SeqCst), stops_before);
+    let after = manager.status().climate;
+    assert_eq!(after.phase, status_before.phase);
+    assert_eq!(after.last_command_status, status_before.last_command_status);
+    assert!(writes.lock().unwrap().is_empty());
+
+    manager.climate_command(on, Some(SECOND.to_owned())).await.unwrap();
+    climate_ready(&manager).await;
+    manager.climate_command(off, None).await.unwrap();
+    climate_ready(&manager).await;
+    assert_eq!(*writes.lock().unwrap(), [(SECOND.to_owned(), on), (SECOND.to_owned(), off)]);
+    stop.send(true).unwrap();
+    actor.await.unwrap();
+}
+
+#[tokio::test]
 async fn native_commands_recheck_revocation_after_cleanup_and_cancel_without_retries() {
     use std::sync::atomic::AtomicBool;
     let dir=tempfile::tempdir().unwrap();let feed=Feed::new();let manager=Manager::new(dir.path(),feed.clone());
