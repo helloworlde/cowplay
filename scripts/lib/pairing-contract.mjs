@@ -16,10 +16,19 @@ export async function runPairingContract(kind) {
   const commands = async type => (await fixture({})).cmds.filter(x => x.cmd === type);
   const load = async route => { await b.goto(origin+route); await b.wait(() => value(car ? "!!document.querySelector('#c-title')?.textContent" : "document.documentElement.dataset.ready==='true'"), 'page'); };
   try {
-    await fixture({mode:'connecting',auth:true,generation:6,phase:'Waiting',request:null,code:null,open:true,clear:true});
+    await fixture({mode:'connecting',auth:true,generation:6,phase:'Waiting',request:null,code:null,open:true,clear:true,
+      nearby:[{id:'/org/bluez/hci0/dev_00_11_22_33_44_99',name:'Synthetic nearby iPhone',iphone:true,phone:true,rssi:-47}]});
     await b.viewport(car ? 800 : 390, car ? 480 : 844);
     await load(car ? '/car?persistent-pairing' : '/pair?persistent-pairing');
     if (car) await b.wait(() => value("document.body.dataset.scene==='window'"), 'pairing state before advancing the page clock');
+    await b.wait(()=>value("document.querySelector('.nearby-phone')?.disabled===false"),'fresh nearby choice');
+    await fixture({stateFail:true});
+    await b.wait(()=>value("document.body.textContent.includes('合成状态读取失败')"),'failed device-list snapshot');
+    assert.equal(await value("document.querySelector('.nearby-phone').disabled"),true,'cached nearby phones cannot start pairing after a failed poll');
+    await value("document.querySelector('.nearby-phone').click()");
+    assert.equal((await commands('pairDevice')).length,0);
+    await fixture({stateFail:false});
+    await b.wait(()=>value("document.querySelector('.nearby-phone')?.disabled===false"),'fresh snapshot restores the choice');
     await value("window.pairingClock=Date.now;Date.now=()=>window.pairingClock()+3_600_000");
     try {
       const reads=(await fixture({})).stateReads;
@@ -31,7 +40,20 @@ export async function runPairingContract(kind) {
       assert.equal(await value(car ? "document.body.dataset.scene==='window'" : "document.querySelector('.pair-bottom').textContent.includes('取消')"),true);
       assert.equal((await commands('connect')).length,0,'an unfinished pairing must not invite an older saved phone');
       shots.push(await b.shot(kind+'-persistent-pairing-retry'));
-      await click('取消');
+      await value(`(() => {
+        const original=window.fetch;
+        window.fetch=(...args)=>{
+          if(args[0]!=='/api/cmd'||JSON.parse(args[1]?.body||'{}').cmd!=='closePairWindow')return original(...args);
+          window.fetch=original;
+          return new Promise(resolve=>{window.releaseCancel=()=>resolve(original(...args));});
+        };
+      })()`);
+      await click('取消');await b.wait(()=>value("!!window.releaseCancel"),'cancel in flight');
+      await value("document.querySelector('.nearby-phone').click()");
+      assert.equal((await commands('pairDevice')).length,0);
+      await value("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
+      assert.equal(await value("document.querySelector('.nearby-phone').disabled"),true,'a pending cancellation disables the old scan');
+      await value('window.releaseCancel()');
       await b.wait(async () => (await commands('closePairWindow')).length===1, 'explicit cancel ends the persistent flow');
       assert.equal((await commands('closePairWindow'))[0].generation,6);
     } finally {

@@ -80,7 +80,8 @@ export class NearbyPhones {
   private error = '';
   private generation = -1;
   private access = '';
-  constructor(private refresh: () => Promise<void>, private render: () => void, private context: () => string = () => '') {}
+  constructor(private refresh: () => Promise<void>, private render: () => void, private context: () => string,
+    private available: (state: PairingStatus) => boolean) {}
   view(p: PairingStatus, o: NearbyOptions = {}): HTMLElement {
     if (p.generation !== this.generation || this.access !== this.context()) { this.generation = p.generation; this.access = this.context(); this.error = ''; this.attempted = ''; this.pending = null; }
     if (p.pairing_error || /cancelled|expired/i.test(p.phase)) this.attempted = '';
@@ -90,9 +91,10 @@ export class NearbyPhones {
     const devices = (p.nearby ?? []).filter(d => !o.phonesOnly || d.iphone || d.phone).slice(0, o.limit ?? Infinity);
     for (const d of devices) {
       const key = `${p.generation}/${d.id}`;
-      list.append(h('button', {type: 'button', class: 'row nearby-phone', disabled: !p.open || this.pending !== null || this.attempted === key || !!p.device || p.request != null,
+      const canPair = () => this.available(p) && p.open && !this.pending && this.attempted !== key && !p.device && p.request == null;
+      list.append(h('button', {type: 'button', class: 'row nearby-phone', disabled: !canPair(),
         onclick: async () => {
-          if (this.pending || this.attempted === key) return;
+          if (!canPair()) return;
           const operation = {}, access = this.context();
           this.pending = operation; this.attempted = key; this.error = ''; this.render();
           try { await api('/api/pairing/pair', {body: {device: d.id, generation: p.generation}}); }

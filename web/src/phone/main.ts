@@ -30,7 +30,8 @@ let pairingAvailable = false;
 let panelTrigger: HTMLElement | null = null;
 const pairingConfirmation = new PairingConfirmation(h('section', {class: 'code-card'}), 'phone-',
   body => api('/api/pairing/confirm', {body}), poll, undefined, () => app.authorized ? app.state?.me.id ?? '' : '');
-const nearbyPhones = new NearbyPhones(poll, render, () => app.authorized ? app.state?.me.id ?? '' : '');
+const nearbyPhones = new NearbyPhones(poll, render, () => app.authorized ? app.state?.me.id ?? '' : '',
+  state => pairingAvailable && app.authorized && app.state?.pairing === state && !app.pairCancelBusy);
 const debug=new ConnectionDebug(()=>app.authorized?app.state?.me.id??'':'');
 const brandIcon=new URL('../shared/cowplay-icon.png',import.meta.url).href;
 const names = {status: 'CowPlay', iphones: 'iPhone', diag: '诊断', log: '日志', settings: '设置'};

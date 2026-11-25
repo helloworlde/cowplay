@@ -35,6 +35,7 @@ const phases: Record<string, string> = {
   drive_paused: '行驶数据暂时失败，退避后自动重试', climate_read_paused: '温度暂时失败，退避后自动重试', reads_degraded: '部分车辆数据暂不可用，退避后自动重试',
   vehicle_asleep: '车辆休眠中，降低频率探测', ble_discovery_busy: '蓝牙扫描占用中，等待释放后重试', insufficient_privileges: '当前权限或车辆状态不允许读取，请核对车辆条件',
 };
+const validVin = (value: string | null | undefined) => typeof value === 'string' && /^[A-HJ-NPR-Z0-9]{17}$/.test(value);
 const field = (label: string, node: HTMLElement) => h('label', {class: 'manage-field'}, h('span', {}, label), node);
 const row = (label: string, node: HTMLElement) => h('div', {class: 'tesla-row'}, h('span', {}, label), node);
 const number = (value: number | null | undefined, unit: string, digits = 0) => value != null && Number.isFinite(value) ? `${value.toFixed(digits)} ${unit}` : '—';
@@ -98,6 +99,7 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus | nul
   const context = () => JSON.stringify([state?.vin ?? state?.vin_masked, state?.public_key_fingerprint, state?.enabled, state?.climate?.authorized, state?.ultra?.session, state?.ultra?.climate_control?.context, state?.ultra?.climate_control?.allowed]);
   const busy = () => state?.pairing === 'pairing' || ['pairing', 'querying', 'command_pending'].includes(state?.climate?.phase ?? '');
   const configured = () => !!state?.configured && !!state.enabled && !!state.key_ready && !busy();
+  const canControl = () => configured() && !!state?.climate?.authorized && validVin(state.vin);
   const climateFresh = () => !!state?.climate?.fresh && state.climate.received_ms != null && state.climate.state?.sampled_ms != null && Math.max(Date.now() - state.climate.received_ms, Date.now() - state.climate.state.sampled_ms) <= 30000 && state.climate.state.sampled_ms <= Date.now() + 5000;
   const sync = () => {
     for (const {button, available} of actions) button.disabled = pending || disposed || !available();
@@ -143,10 +145,18 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus | nul
     climateStatus.textContent = climate?.phase === 'readback_failed' ? '车辆已确认命令，状态读回失败，请刷新核对' : climate?.phase === 'insufficient_privileges' ? '当前权限或车辆状态不允许空调操作，请核对车辆条件' : climate?.phase === 'querying' ? '正在连接车辆并读取空调状态…' : climate?.phase === 'pairing' ? '正在申请 Driver 授权，请在车内确认…' : climate?.phase === 'command_pending' ? commands.pending : ['not_sent', 'rejected', 'unconfirmed', 'confirmed'].includes(climate?.last_command_status ?? '') ? commands[climate!.last_command_status] : climate?.phase === 'failed' ? '空调任务失败，请检查车辆连接与授权后重试。' : climate?.phase === 'cancelled' ? '空调任务已取消；已发送命令的结果仍需重新读取。' : climate?.authorized ? commands[climate.last_command_status] ?? '空调状态未知' : '空调需要显式升级车辆控制授权；现有只读授权不足，可读取状态验证本机已有的 Driver 授权。';
     const reasons: Record<string, string> = {not_authorized: '车辆未授权当前控制身份', authentication_failed: '车辆回复认证失败', malformed_response: '车辆回复结构无效', vehicle_rejected: '车辆拒绝操作', session_resync: '车辆会话需要重新同步', timeout: '等待车辆回复超时', ble_scan_failed: '未发现车辆或蓝牙扫描不可用', ble_discovery_busy: '蓝牙扫描占用', ble_connect_failed: '车辆蓝牙连接失败', ble_gatt_failed: '车辆数据通道不可用', cleanup_failed: '连接清理未确认', dbus_failed: '蓝牙服务调用失败', transport_or_cancelled: '车辆连接中断或任务已取消'};
     if (climate?.error_code) climateStatus.textContent += ` · ${climate.vehicle_fault === 25 ? '车辆回复过大，命令可能已执行' : climate.vehicle_fault != null ? `车辆协议错误 ${climate.vehicle_fault}` : reasons[climate.error_code] ?? '车辆协议处理失败'}`;
+    if (climate?.authorized && !validVin(state.vin)) climateStatus.textContent += ' · 缺少完整车辆 VIN，请刷新状态后操作';
     climateAge.textContent = `接收时间：${climate?.received_ms != null ? `${Math.max(0, Math.floor((Date.now() - climate.received_ms) / 1000))} 秒前` : '未知'} · 车辆采样时间：${data?.sampled_ms != null ? `${Math.max(0, Math.floor((Date.now() - data.sampled_ms) / 1000))} 秒前` : '未知'}`;
     climateRange.textContent = `车辆允许的温度范围：${current && data.min_temp_celsius != null && data.max_temp_celsius != null ? `${data.min_temp_celsius}–${data.max_temp_celsius} °C` : '未知，请读取车辆状态'}`;
     if (!temperatureDirty && current) { driver.value = data.driver_temp_celsius == null ? '' : String(data.driver_temp_celsius); passenger.value = data.passenger_temp_celsius == null ? '' : String(data.passenger_temp_celsius); }
     for (const input of [driver, passenger]) { if (current && data.min_temp_celsius != null) input.min = String(data.min_temp_celsius); else input.removeAttribute('min'); if (current && data.max_temp_celsius != null) input.max = String(data.max_temp_celsius); else input.removeAttribute('max'); }
+    sync();
+  }
+  function invalidateStatus(): void {
+    state = null; onStatus?.(null);
+    status.textContent = '无法读取 Tesla 当前状态';
+    freshness.textContent = '当前状态不可用，以下保留上次读取结果。';
+    chips.forEach(chip => { chip.hidden = true; });
     sync();
   }
   async function refresh(): Promise<void> {
@@ -162,12 +172,10 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus | nul
       state = result as TeslaStatus; onStatus?.(state); render();
     } catch (error) {
       if (disposed || current !== epoch || read !== readEpoch) return;
-      state = null; onStatus?.(null);
-      status.textContent = '无法读取 Tesla 当前状态';
-      feedback.dataset.kind = 'read-error'; feedback.textContent = error instanceof Error ? error.message : '状态请求失败';
-      freshness.textContent = '当前状态不可用，以下保留上次读取结果。';
-      chips.forEach(chip => { chip.hidden = true; });
-      sync();
+      invalidateStatus();
+      if (feedback.dataset.kind !== 'uncertain') {
+        feedback.dataset.kind = 'read-error'; feedback.textContent = error instanceof Error ? error.message : '状态请求失败';
+      }
     }
   }
   function action(id: string, label: string, method: string, prompt: {title: string; description: string; confirm: string} | null, available: () => boolean, args: () => unknown = () => ({})): HTMLButtonElement {
@@ -194,14 +202,19 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus | nul
         feedback.textContent = method === 'tesla_configure' ? result.enabled ? '配置已保存。请开始车内配对；已有授权可直接连接车辆。' : 'VIN 与本机密钥已保存，连接未启用。请勾选“启用 Tesla 连接”并保存，再开始车内配对。' : method === 'tesla_climate_command' ? '已返回单次命令结果，请查看车辆确认状态；页面不会推测车辆温度。' : '请求已返回，结果以车辆实时状态为准。';
         render();
       } catch (error) {
-        if (!disposed) { feedback.dataset.kind = 'error'; feedback.textContent = `操作结果未确认：${error instanceof Error ? error.message : '请求失败'}。请核对实时状态后重试。`; }
+        if (!disposed) {
+          const reason = error instanceof Error ? error.message : '请求失败';
+          if (mutating) invalidateStatus();
+          feedback.dataset.kind = mutating ? 'uncertain' : 'error';
+          feedback.textContent = mutating ? `操作结果未确认：${reason}。请核对实时状态后重试。` : reason;
+        }
       } finally { mutating = false; if (!disposed) { pending = false; sync(); } }
     };
     return button;
   }
   const save = action('tesla-save', '保存 VIN 并准备本机密钥', 'tesla_configure', {title: '保存 Tesla 配置？', description: '将保存车辆 VIN，并在主机生成或复用本机密钥。已有车辆连接会重新读取配置；私钥保留在主机。', confirm: '保存配置'}, () => !!state && !busy(), () => {
     const value = vin.value.trim().toUpperCase();
-    if (value && !/^[A-HJ-NPR-Z0-9]{17}$/.test(value) || !value && !state?.configured) throw Error('请输入 17 位 VIN，不包含 I、O、Q');
+    if (value && !validVin(value) || !value && !state?.configured) throw Error('请输入 17 位 VIN，不包含 I、O、Q');
     return {...(value ? {vin: value} : {}), enabled: enabled.checked};
   });
   const pair = action('tesla-pair', '开始车内配对', 'tesla_pair', {title: '开始 Tesla 车内授权？', description: '请将车辆停稳，在车内按车辆提示确认本机公钥。当前申请 Vehicle Monitor 只读车辆数据授权，不代表空调控制权限。配对窗口有时间限制，可以取消。', confirm: '开始配对'}, configured);
@@ -210,12 +223,12 @@ export function teslaManagement(call: Call, onStatus?: (state: TeslaStatus | nul
   const disconnect = action('tesla-disconnect', '断开车辆', 'tesla_disconnect', {title: '断开 Tesla 连接？', description: '将停止车辆数据读取、当前任务和自动重连，已有车辆授权与本机密钥保留。之后可手动连接。', confirm: '断开车辆'}, () => !!state?.configured);
   const climatePair = action('tesla-climate-pair', '升级车辆控制授权', 'tesla_climate_pair', {title: '申请 Driver 车辆控制授权？', description: '现有 Vehicle Monitor 授权只读。此次需在车内确认 Driver 角色，车辆授予的能力范围广于空调；CowPlay 页面仅发送空调开关与双区目标温度。不会自动升级授权。', confirm: '申请并在车内确认'}, configured);
   const climateQuery = action('tesla-climate-query', '读取空调状态', 'tesla_climate_query', null, () => configured() && !!state?.climate?.key_ready);
-  const climatePower = (on: boolean) => action(`tesla-climate-${on ? 'on' : 'off'}`, on ? '开启空调' : '关闭空调', 'tesla_climate_command', {title: `${on ? '开启' : '关闭'}车辆空调？`, description: '将向当前车辆发送一次空调命令。车辆确认与当前读数分别显示；结果未确认时不会自动重试。', confirm: on ? '开启空调' : '关闭空调'}, () => configured() && !!state?.climate?.authorized, () => ({action: 'power', on}));
-  const setTemperature = action('tesla-climate-temperature', '设置双区目标温度', 'tesla_climate_command', {title: '设置车辆目标温度？', description: '将向当前车辆发送一次驾驶位与副驾目标温度命令，以表单中两个数值为准。车辆确认不会覆盖当前读数，结果未确认时不会自动重试。', confirm: '设置目标温度'}, () => configured() && !!state?.climate?.authorized && climateFresh() && !!state.climate.state && state.climate.state.min_temp_celsius != null && state.climate.state.max_temp_celsius != null, () => {
+  const climatePower = (on: boolean) => action(`tesla-climate-${on ? 'on' : 'off'}`, on ? '开启空调' : '关闭空调', 'tesla_climate_command', {title: `${on ? '开启' : '关闭'}车辆空调？`, description: '将向当前车辆发送一次空调命令。车辆确认与当前读数分别显示；结果未确认时不会自动重试。', confirm: on ? '开启空调' : '关闭空调'}, canControl, () => ({action: 'power', on, expected_vin: state!.vin}));
+  const setTemperature = action('tesla-climate-temperature', '设置双区目标温度', 'tesla_climate_command', {title: '设置车辆目标温度？', description: '将向当前车辆发送一次驾驶位与副驾目标温度命令，以表单中两个数值为准。车辆确认不会覆盖当前读数，结果未确认时不会自动重试。', confirm: '设置目标温度'}, () => canControl() && climateFresh() && !!state?.climate?.state && state.climate.state.min_temp_celsius != null && state.climate.state.max_temp_celsius != null, () => {
     const low = state?.climate?.state?.min_temp_celsius, high = state?.climate?.state?.max_temp_celsius;
     const left = Number(driver.value), right = Number(passenger.value);
     if (!driver.value || !passenger.value || !Number.isFinite(left) || !Number.isFinite(right) || low == null || high == null || left < low || left > high || right < low || right > high) throw Error('请按车辆返回的温度范围填写两个目标温度');
-    return {action: 'temperature', driver_celsius: left, passenger_celsius: right};
+    return {action: 'temperature', driver_celsius: left, passenger_celsius: right, expected_vin: state!.vin};
   });
   const reload = h('button', {type: 'button', id: 'tesla-refresh', class: 'secondary', onclick: () => { void refresh(); }}, '刷新状态');
   const nativeGrant = action('tesla-ultra-allow', '允许本次 CarPlay 控制空调', 'tesla_ultra_control', {title: '允许当前 iPhone 控制车辆空调？', description: '允许当前已认证 CarPlay 会话发送空调开关、双区温度与最大除霜命令。不会申请新的车辆权限；换手机、重连、换车或停服后需重新允许，可随时撤销。', confirm: '允许本次会话'}, () => configured() && climateFresh() && !!state?.ultra?.climate_control?.available && state.ultra.channels.some(Boolean) && (!state.ultra.climate_control.allowed || !state.ultra.climate_control.max_defrost_allowed), () => ({enabled: true, session: state!.ultra!.session, context: state!.ultra!.climate_control.context, max_defrost: true}));
