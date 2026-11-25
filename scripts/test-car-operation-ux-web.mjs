@@ -71,8 +71,20 @@ await scenario('late checks cannot label a different connecting target as tested
 
 await scenario('a reconnect ACK arriving after new media cannot freeze that recovered picture',async(s,b,frame)=>{
  await s.fixture({mode:'session',auth:true});await b.goto(s.origin+'/car?review=late-reconnect');await b.wait(()=>b.evaluate("document.body.dataset.view==='session'&&reviewFrames>1"),'initial decoding');await b.evaluate("window.reviewHold='reconnect';document.querySelector('#r-re').click()");await confirm(b);await b.wait(()=>b.evaluate("typeof window.reviewRelease==='function'"),'held reconnect ACK');
- await s.fixture({sessionReset:true});await b.wait(()=>b.evaluate("document.querySelector('#cover-text').textContent.includes('会话已结束')"),'old media session ended');const waiting=await b.evaluate("document.querySelector('#stall').textContent");const resetFrames=await b.evaluate('reviewFrames');await s.fixture({paused:false,resumeVideo:true});await b.wait(()=>b.evaluate(`reviewFrames>${resetFrames+2}`),'new media already recovered');
- const before=await b.evaluate('reviewFrames');await b.evaluate('window.reviewRelease()');await b.evaluate('new Promise(r=>setTimeout(r,700))');await frame();const after=await b.evaluate("({frames:reviewFrames,view:document.body.dataset.view,cover:document.querySelector('#cover-text').textContent})");return {pass:after.frames>before&&!waiting.includes('车机与 F50 的连接中断')&&waiting.includes('投屏通道已连接'),waiting,beforeFrames:before,after};
+ await b.evaluate(`(() => {
+   const context = document.querySelector('#screen').getContext('2d');
+   const draw = context.drawImage.bind(context);
+   window.reviewPaints = 0;
+   context.drawImage = (...args) => { draw(...args); window.reviewPaints++; };
+ })()`);
+ await s.fixture({sessionReset:true});
+ await b.wait(()=>b.evaluate("document.querySelector('#cover-text').textContent.includes('会话已结束')&&!document.querySelector('#stall').hidden"),'old media ended and its recovery card is visible');
+ const waiting=await b.evaluate("document.querySelector('#stall').textContent"),resetPaints=await b.evaluate('reviewPaints');
+ await s.fixture({paused:false,resumeVideo:true});await b.wait(()=>b.evaluate(`reviewPaints>${resetPaints+2}`),'new media already paints');
+ await b.evaluate('window.reviewRelease()');await b.wait(()=>b.evaluate("document.querySelector('.toast')?.textContent.includes('已请求重新连接 iPhone')"),'reconnect ACK received');
+ const before=await b.evaluate('reviewPaints');await b.wait(()=>b.evaluate(`reviewPaints>${before+2}`),'picture keeps painting after the ACK');await frame();
+ const after=await b.evaluate("({paints:reviewPaints,view:document.body.dataset.view,visiblePicture:['cover','freeze','stall'].every(id=>document.getElementById(id).hidden),inputEnabled:!document.querySelector('#screen').inert})");
+ return {pass:after.paints>before&&after.view==='session'&&after.visiblePicture&&after.inputEnabled&&!waiting.includes('连接中断')&&waiting.includes('投屏通道已连接'),waiting,paintsAtAck:before,after};
 });
 
 

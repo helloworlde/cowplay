@@ -16,8 +16,9 @@ function visit(node) {
 visit(source);
 assert.equal(declarations.length, 6, 'extract the existing ping/send/timer/close paths and heartbeat state exactly once');
 assert.equal(reports.length, 1, 'extract the actual browser metrics report');
-let now = 0, tick, closed = false;
+let now = 0, tick, closed = false, invalidations = 0;
 const sent = [], context = vm.createContext({performance: {now: () => now}, setInterval: fn => {tick = fn;}, clearTimeout() {}, WebSocket: {OPEN: 1},
+  invalidate() { assert.equal(closed, false, 'invalidate the viewer before dropping its channel'); invalidations++; },
   socket: {readyState: 1, bufferedAmount: 8192, send: data => sent.push(JSON.parse(data)), close: () => {closed = true;}},
   app: {channel: true, local: {rttMs: null, jitterMs: null, lossPct: null}}, mic: {stop() {}}, deadline: 0,
   document: {visibilityState: 'visible'}, player: {}, audio: {bufferedMs: () => 0, counters: {underruns: 0, drops: 0}}, bufferS: null,
@@ -30,7 +31,7 @@ now = 1010; run('onPong()'); assert.equal(run('lastPong'),1010,'valid pong advan
 now = 1500; const report = run('(' + reports[0] + ')');
 assert.equal(report.ping.seq, 1); assert.equal(report.ping.rtt_ms, 10); assert.equal(report.ping.age_ms, 490);
 now = 4500; assert.equal(run('(' + reports[0] + ')').ping.age_ms, 3490, 'repeated metrics retain the real sample age');
-run('closeSocket()'); assert.equal(closed, true); assert.equal(run('ping.latest'), null); assert.equal(run('ping.sent.size'), 0);
+run('closeSocket()'); assert.equal(closed, true); assert.equal(invalidations, 1); assert.equal(run('ping.latest'), null); assert.equal(run('ping.sent.size'), 0);
 assert.equal(run('(' + reports[0] + ')').ping, undefined, 'a new channel cannot report the preceding channel pong');
 let expiredPeer=null;context.failed=peer=>{expiredPeer=peer;};context.app.channel=true;
 context.socket={readyState:1,bufferedAmount:0,send:data=>sent.push(JSON.parse(data))};run('lastPong=performance.now()');

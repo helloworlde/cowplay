@@ -46,7 +46,8 @@ try {
   await b.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
   assert.equal(await b.evaluate("window.__heldTesla.isConnected&&window.__heldTesla===document.querySelector('#settings-tab-tesla')"),true,'polling preserves the pressed link');
   await b.call('Input.dispatchMouseEvent',{type:'mouseReleased',...point,button:'left',clickCount:1});
-  await b.wait(()=>b.evaluate("location.pathname==='/car'&&location.hash==='#settings/tesla'&&!!document.querySelector('#tesla-unlock')"),'native release opens Tesla in the same window');
+  await b.wait(()=>b.evaluate("location.pathname==='/car'&&location.hash==='#settings/tesla'&&!!document.querySelector('#tesla-management')&&document.querySelector('#tesla-panel-vehicle')?.getAttribute('aria-selected')==='true'"),'native release opens Tesla management in the same window');
+  assert.equal(await b.evaluate("!!document.querySelector('#tesla-unlock')"),false,'the admitted screen keeps its authorization after the held press');
   checks.push(w+'px: press -> two polls -> release really opens Tesla management');
  }
  await b.goto(luci.origin+'/cgi-bin/luci/admin/services/cowplay/tesla');await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-vin')"),'LuCI Tesla status check');
