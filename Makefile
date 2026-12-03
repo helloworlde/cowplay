@@ -21,6 +21,8 @@ LUCI_RUNTIME_DIR ?=
 RELEASE_DIR ?= target/release-assets
 RELEASE_NOTES ?= target/release-notes.md
 RELEASE_APK := $(RUNNER_TEMP)/apk
+RELEASE_LINUX_ARGS = --linux-x86_64 "target/linux-dist/cowplay-$(VERSION)-linux-x86_64.tar.gz" \
+	--linux-arm64 "target/linux-dist/cowplay-$(VERSION)-linux-arm64.tar.gz"
 
 CONTAINER := $(DOCKER) run --rm --platform linux/arm64 -v "$(CURDIR)":/src -w /src \
 	-v cowplay-cargo-registry:/usr/local/cargo/registry \
@@ -29,7 +31,8 @@ CONTAINER := $(DOCKER) run --rm --platform linux/arm64 -v "$(CURDIR)":/src -w /s
 .DEFAULT_GOAL := help
 .PHONY: help init deps check-version web build apk luci-apk test test-rust test-web test-luci \
 	test-package test-apk deploy check-device check-release ci-web ci-browser ci-build \
-	bluez-native apk-native test-apk-native release-tool release-assets release-test release-sign release-publish
+	bluez-native apk-native test-apk-native release-tool release-assets release-test release-sign release-publish \
+	r2-provision r2-release r2-upload
 
 help:
 	@echo 'Package version: $(VERSION)'
@@ -47,6 +50,9 @@ help:
 	@echo '  make release-test  verify complete assets with a disposable signing key (RUNNER_TEMP required)'
 	@echo '  make release-sign  sign complete assets with the configured production key'
 	@echo '  make release-publish upload, verify and publish the signed assets on GitHub'
+	@echo '  make r2-provision  prepare the R2 bucket and public hostname with cf'
+	@echo '  make r2-release    build both APKs, sign, provision and publish to R2'
+	@echo '  make r2-upload R2_RELEASE_DIR=...  publish an existing signed R2 bundle'
 	@echo '  make deploy        upload and upgrade both APKs on DEVICE=$(DEVICE)'
 	@echo '  make check-device  read-only: is the CowPlay LuCI view served by DEVICE_HTTP?'
 
@@ -219,18 +225,17 @@ test-apk-native:
 
 release-tool:
 	@test -n "$(RUNNER_TEMP)" && test -d "$(RUNNER_TEMP)"
-	$(DOCKER) pull $(BUILD_IMAGE)
+	$(DOCKER) image inspect $(BUILD_IMAGE) >/dev/null 2>&1 || $(DOCKER) pull --platform linux/arm64 $(BUILD_IMAGE)
 	@printf '%s\n' '#!/bin/sh' \
-		'exec $(DOCKER) run --rm --network none --user "$$(id -u):$$(id -g)" \' \
-		'  -v "$$GITHUB_WORKSPACE:$$GITHUB_WORKSPACE" -v "$$RUNNER_TEMP:$$RUNNER_TEMP" \' \
-		'  -w "$$GITHUB_WORKSPACE" $(BUILD_IMAGE) apk "$$@"' > "$(RELEASE_APK)"
+		'exec $(DOCKER) run --rm --platform linux/arm64 --network none --user "$$(id -u):$$(id -g)" \' \
+		'  -v "$(CURDIR):$(CURDIR)" -v "$(RUNNER_TEMP):$(RUNNER_TEMP)" \' \
+		'  -w "$(CURDIR)" $(BUILD_IMAGE) apk "$$@"' > "$(RELEASE_APK)"
 	@chmod 700 "$(RELEASE_APK)"
 
 release-assets:
 	python3 scripts/prepare-github-release.py --policy packaging/release-policy.json \
 		--core "$(CORE_APK)" --luci "$(LUCI_APK)" \
-		--linux-x86_64 "target/linux-dist/cowplay-$(VERSION)-linux-x86_64.tar.gz" \
-		--linux-arm64 "target/linux-dist/cowplay-$(VERSION)-linux-arm64.tar.gz" \
+		$(RELEASE_LINUX_ARGS) $(if $(RELEASE_MIRROR_LATEST),--mirror-latest "$(RELEASE_MIRROR_LATEST)") \
 		--sign-key "$(RELEASE_KEY)" --apk "$(RELEASE_APK)" --output "$(RELEASE_DIR)" --notes "$(RELEASE_NOTES)"
 
 release-test: release-tool
@@ -273,6 +278,31 @@ release-publish:
 		diff --recursive "$(RELEASE_DIR)" "$$downloaded"; \
 		gh release edit "$$tag" --notes-file "$(RELEASE_NOTES)" \
 			--draft=false --prerelease="$$prerelease" --latest="$$latest"
+
+r2-provision:
+	python3 scripts/cowplay-r2.py provision
+
+r2-release:
+	@set -eu; \
+		: "$${R2_HOST:?}" "$${CLOUDFLARE_API_TOKEN:?}" "$${RELEASE_SIGNING_KEY:?}" "$${EXPECTED_PUBLIC_KEY_SHA256:?}"; \
+		command -v cf >/dev/null || { echo 'Install the official Cloudflare CLI (cf)' >&2; exit 1; }; \
+		mkdir -p target/r2-release; \
+		work=$$(mktemp -d "target/r2-release/v$(patsubst %-r0,%,$(VERSION)).XXXXXX"); \
+		run=$$(mktemp -d "$(CURDIR)/target/r2-release/.sign.XXXXXX"); \
+		trap 'rm -f "$$run/apk"; rmdir "$$run"' EXIT; \
+		(unset RELEASE_SIGNING_KEY CLOUDFLARE_API_TOKEN R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_SESSION_TOKEN; \
+			$(MAKE) check-release web && $(MAKE) apk APK_DIR="$$work/apk"); \
+		(unset CLOUDFLARE_API_TOKEN R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_SESSION_TOKEN; \
+			$(MAKE) release-sign RUNNER_TEMP="$$run" APK_DIR="$$work/apk" RELEASE_DIR="$$work/assets" \
+				RELEASE_NOTES="$$work/release-notes.md" RELEASE_MIRROR_LATEST="$$work/latest.json" RELEASE_LINUX_ARGS=); \
+		echo "Reuse signed files with: make r2-upload R2_RELEASE_DIR=$$work"; \
+		unset RELEASE_SIGNING_KEY; \
+		$(MAKE) r2-upload R2_RELEASE_DIR="$$work"
+
+r2-upload:
+	@test -n "$(R2_RELEASE_DIR)" || { echo 'Set R2_RELEASE_DIR to the signed bundle directory' >&2; exit 1; }
+	@unset RELEASE_SIGNING_KEY; \
+		python3 scripts/cowplay-r2.py release --assets "$(R2_RELEASE_DIR)/assets" --latest "$(R2_RELEASE_DIR)/latest.json"
 
 deploy:
 	@[ -f $(CORE_APK) ] && [ -f $(LUCI_APK) ] || { echo 'run make build first' >&2; exit 1; }

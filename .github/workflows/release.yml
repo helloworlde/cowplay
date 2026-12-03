@@ -103,16 +103,59 @@ jobs:
     environment: release
     permissions:
       contents: write
+    env:
+      RELEASE_DIR: ${{ vars.COWPLAY_R2_HOST != '' && 'target/r2-stage/assets' || 'target/release-assets' }}
+      RELEASE_MIRROR_LATEST: ${{ vars.COWPLAY_R2_HOST != '' && 'target/r2-stage/latest.json' || '' }}
     steps:
       - *checkout-release
       - *download-apk
       - *download-linux
+      - name: Check required configuration for dual publishing
+        if: vars.COWPLAY_R2_HOST != ''
+        env:
+          COWPLAY_R2_TOKEN_CONFIGURED: ${{ secrets.COWPLAY_R2_API_TOKEN != '' }}
+        run: |
+          if [ "$COWPLAY_R2_TOKEN_CONFIGURED" != 'true' ]; then
+            echo '::error::Set COWPLAY_R2_API_TOKEN in the release environment'
+            exit 1
+          fi
       - name: Sign assets with the pinned production key
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.COWPLAY_RELEASE_SIGNING_KEY }}
           EXPECTED_PUBLIC_KEY_SHA256: ${{ vars.COWPLAY_RELEASE_PUBLIC_KEY_SHA256 }}
         run: make release-sign
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: vars.COWPLAY_R2_HOST != ''
+        with:
+          name: cowplay-signed-r2
+          path: target/r2-stage/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+          compression-level: 0
       - name: Upload, verify and publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: make release-publish
+  publish-r2:
+    if: vars.COWPLAY_R2_HOST != ''
+    needs: release
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    environment: release
+    steps:
+      - *checkout-release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cowplay-signed-r2
+          path: target/r2-stage
+      - uses: actions/setup-node@101b3474143230c3562bd21f0b3c3f8254784571
+        with:
+          node-version: '24'
+      - run: npm install --global cf@1.0.0-beta.12
+      - run: python3 scripts/test-r2-release.py
+      - name: Provision, publish and verify R2
+        env:
+          R2_HOST: ${{ vars.COWPLAY_R2_HOST }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.COWPLAY_R2_API_TOKEN }}
+        run: make r2-upload R2_RELEASE_DIR=target/r2-stage

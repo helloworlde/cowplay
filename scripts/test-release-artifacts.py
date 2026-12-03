@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import io
@@ -133,10 +134,13 @@ with tempfile.TemporaryDirectory(prefix='release-artifacts-', dir=project / 'tar
 
     mirror = tmp / 'mirror'
     latest = tmp / 'latest.json'
-    run(['python3', project / 'scripts/prepare-github-release.py', '--repository', 'example/cowplay', '--channel', 'dev',
+    repository = json.loads((project / 'packaging/release-policy.json').read_text())['repository']
+    run(['python3', project / 'scripts/prepare-github-release.py', '--repository', repository, '--channel', 'dev',
          '--core', inputs[0], '--luci', inputs[1], '--sign-key', key, '--upgrade-from', '0.3.14-r16',
          '--openwrt-release', '25.12.6', '--output', mirror, '--notes', tmp / 'mirror-notes.md',
+         '--linux-x86_64', linux[0], '--linux-arm64', linux[1],
          '--mirror-latest', latest, '--apk', args.apk, '--openssl', args.openssl])
+    assert {p.name for p in mirror.iterdir()} == expected_assets | {'cowplay-latest.sig'}
     catalog = json.loads(latest.read_bytes())
     assert catalog['version'] == '0.3.15-r0' and catalog['channel'] == 'dev'
     assert catalog['manifest'] == '/cowplay/releases/v0.3.15/cowplay-release.json'
@@ -145,6 +149,11 @@ with tempfile.TemporaryDirectory(prefix='release-artifacts-', dir=project / 'tar
     verify_catalog = [args.openssl, 'dgst', '-sha256', '-verify', mirror / 'release-key.pem',
                       '-signature', mirror / 'cowplay-latest.sig', latest]
     run(verify_catalog)
+    r2 = runpy.run_path(project / 'scripts/cowplay-r2.py')
+    assert r2['read_catalog'](latest) == catalog
+    hashes = r2['read_checksums'](mirror, catalog['version'], mirror / 'release-key.pem', openssl=args.openssl)
+    verified = r2['verify_assets'](mirror, catalog['version'], mirror / 'release-key.pem', hashes, openssl=args.openssl)
+    assert verified['cowplay-release.json'] == catalog['manifest_sha256']
     latest.write_text(latest.read_text().replace('"dev"', '"stable"'))
     run(verify_catalog, success=False)
 print('SIGNED_APK_LINUX_RELEASE_CHECKSUMS_FIRST_INSTALL_AND_TAMPER_REJECTION_PASSED')
