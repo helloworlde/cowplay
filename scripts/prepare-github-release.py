@@ -63,6 +63,7 @@ def main():
     parser.add_argument('--openwrt-release', action='append', default=[], help='Explicitly tested compatible firmware release; repeat as needed')
     parser.add_argument('--output', type=Path, required=True, help='New directory')
     parser.add_argument('--notes', type=Path, required=True, help='New release body file outside the asset directory')
+    parser.add_argument('--mirror-latest', type=Path, help='Write a new signed Caddy version catalog outside the asset directory')
     parser.add_argument('--apk', default='apk', help='APK v3 executable')
     parser.add_argument('--openssl', default='openssl')
     parser.add_argument('--linux-x86_64', type=Path)
@@ -91,6 +92,12 @@ def main():
         parser.error('output directory already exists; choose a new directory')
     if args.notes.exists() or args.notes.resolve().is_relative_to(args.output.resolve()):
         parser.error('notes must be a new file outside the asset directory')
+    if args.mirror_latest and (
+        args.mirror_latest.exists() or args.mirror_latest.is_symlink()
+        or args.mirror_latest.resolve().is_relative_to(args.output.resolve())
+        or args.mirror_latest.resolve() == args.notes.resolve()
+    ):
+        parser.error('mirror catalog must be a new file outside the asset directory and distinct from notes')
     metadata = []
     for source, name, arch in [(args.core, 'cowplay', 'aarch64_generic'), (args.luci, 'luci-app-cowplay', 'noarch')]:
         info = json.loads(run([args.apk, '--allow-untrusted', 'adbdump', '--format', 'json', source.resolve()]))['info']
@@ -136,6 +143,11 @@ def main():
         public = run([args.openssl, 'pkey', '-in', args.sign_key.resolve(), '-pubout'])
         (keys / 'release.pem').write_bytes(public)
         (args.output / 'release-key.pem').write_bytes(public)
+
+        def sign(file, signature):
+            run([args.openssl, 'dgst', '-sha256', '-sign', args.sign_key.resolve(), '-out', signature.resolve(), file.resolve()])
+            run([args.openssl, 'dgst', '-sha256', '-verify', keys / 'release.pem', '-signature', signature.resolve(), file.resolve()])
+
         packages = []
         for source, info in zip([args.core, args.luci], metadata):
             name = f"{info['name']}-{version}-{info['arch']}.apk"
@@ -152,9 +164,20 @@ def main():
         manifest = dict(schema=1, repository=args.repository, tag='v' + (version[:-3] if version.endswith('-r0') else version), version=version, platform='openwrt-apk', openwrt_releases=args.openwrt_release, arch='aarch64_generic', upgrade_from=args.upgrade_from, packages=packages)
         file = args.output / 'cowplay-release.json'
         file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
-        signature = args.output / 'cowplay-release.sig'
-        run([args.openssl, 'dgst', '-sha256', '-sign', args.sign_key.resolve(), '-out', signature.resolve(), file.resolve()])
-        run([args.openssl, 'dgst', '-sha256', '-verify', keys / 'release.pem', '-signature', signature.resolve(), file.resolve()])
+        sign(file, args.output / 'cowplay-release.sig')
+        if args.mirror_latest:
+            release_path = f"/cowplay/releases/{manifest['tag']}"
+            catalog = keys / 'latest.json'
+            catalog.write_text(json.dumps({
+                'version': version,
+                'channel': args.channel,
+                'manifest': f'{release_path}/cowplay-release.json',
+                'signature': f'{release_path}/cowplay-release.sig',
+                'manifest_sha256': hashlib.sha256(file.read_bytes()).hexdigest(),
+                'apk_index': f'{release_path}/packages.adb',
+                'checksums': f'{release_path}/SHA256SUMS',
+            }, indent=2) + '\n')
+            sign(catalog, args.output / 'cowplay-latest.sig')
         for name, source in linux_files.items():
             shutil.copyfile(source, args.output / name)
         command = None
@@ -173,9 +196,10 @@ def main():
             with file.open('rb') as stream:
                 checksums.append(hashlib.file_digest(stream, 'sha256').hexdigest() + '  ' + file.name)
         checksum_file.write_text('\n'.join(checksums) + '\n')
-        checksum_sig = args.output / 'SHA256SUMS.sig'
-        run([args.openssl, 'dgst', '-sha256', '-sign', args.sign_key.resolve(), '-out', checksum_sig.resolve(), checksum_file.resolve()])
-        run([args.openssl, 'dgst', '-sha256', '-verify', keys / 'release.pem', '-signature', checksum_sig.resolve(), checksum_file.resolve()])
+        sign(checksum_file, args.output / 'SHA256SUMS.sig')
+        if args.mirror_latest:
+            with args.mirror_latest.open('xb') as target:
+                target.write(catalog.read_bytes())
     args.notes.write_text(release_notes(manifest, hashlib.sha256(public).hexdigest(), command, args.channel))
     print(json.dumps(dict(tag=manifest['tag'], output=str(args.output.resolve()), files=sorted(p.name for p in args.output.iterdir()), public_key_sha256=hashlib.sha256(public).hexdigest()), indent=2))
 

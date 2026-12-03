@@ -63,6 +63,7 @@
           "tesla_climate_query",
           "tesla_climate_command",
           "update_check",
+          "update_set_url",
           "update_apply",
           "update_acknowledge"
         ]

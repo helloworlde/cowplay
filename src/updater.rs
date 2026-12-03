@@ -23,6 +23,7 @@ type Result<T> = std::result::Result<T, String>;
 const MAX_PACKAGE: u64 = 128 * 1024 * 1024;
 const MAX_JSON: usize = 1024 * 1024;
 const MAX_RELEASE_LIST: usize = 8 * 1024 * 1024;
+const MAX_UPDATE_URL: usize = 1024;
 const NAMES: [&str; 2] = ["cowplay", "luci-app-cowplay"];
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -56,6 +57,16 @@ impl Paths {
 #[serde(deny_unknown_fields)]
 struct Source {
     repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_url: Option<String>,
+}
+#[derive(Deserialize)]
+struct MirrorCatalog {
+    version: String,
+    channel: Channel,
+    manifest: String,
+    signature: String,
+    manifest_sha256: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +99,8 @@ struct Job {
     queued: u64,
     source: Source,
     #[serde(default)]
+    github_only: bool,
+    #[serde(default)]
     channel: Channel,
     tag: String,
     manifest: Option<Manifest>,
@@ -99,6 +112,11 @@ struct Job {
     applying: bool,
     old_pid: Option<u32>,
     cache_only: bool,
+}
+impl Job {
+    fn mirror(&self) -> Option<&str> {
+        if self.github_only { None } else { self.source.update_url.as_deref() }
+    }
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -231,8 +249,39 @@ fn source(p: &Paths) -> Result<Source> {
     }
     Ok(s)
 }
+fn mirror_path(path: &str) -> bool {
+    path.len() <= MAX_UPDATE_URL
+        && path.strip_prefix('/').is_some_and(|path| {
+            path.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+        })
+}
+fn mirror_url(input: &str) -> Result<reqwest::Url> {
+    let invalid = "更新地址应为 HTTPS JSON 地址，不含用户名、密码、查询参数或片段";
+    if input.len() > MAX_UPDATE_URL
+        || !input.starts_with("https://")
+        || input.bytes().any(|b| b.is_ascii_control() || b == b'\\')
+    {
+        return Err(invalid.into());
+    }
+    let url = reqwest::Url::parse(input).map_err(|_| invalid)?;
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !mirror_path(url.path())
+        || !url.path().ends_with(".json")
+    {
+        return Err(invalid.into());
+    }
+    Ok(url)
+}
 fn public(j: &Job) -> Value {
     json!({"id":j.id,"phase":j.phase,"message":j.message,"created":j.created,"repository":j.source.repository,
+        "update_url":j.source.update_url,"candidate_url":j.mirror(),
         "channel":j.channel,"tag":j.tag,"version":j.manifest.as_ref().map(|m| &m.version),"arch":j.manifest.as_ref().map(|m| &m.arch),
         "installed":j.installed,"backup":j.backup,"service_was_running":j.was_running,
         "packages":j.manifest.as_ref().map(|m| &m.packages),"recovery_required":j.applying && j.phase!="complete"})
@@ -404,7 +453,7 @@ fn host_allowed(url: &reqwest::Url) -> bool {
             )
         )
 }
-async fn client() -> Result<reqwest::Client> {
+fn client(mirror: bool) -> Result<reqwest::Client> {
     use rustls_pki_types::{CertificateDer, pem::PemObject};
     let mut roots = rustls::RootCertStore::empty();
     for file in [
@@ -421,6 +470,9 @@ async fn client() -> Result<reqwest::Client> {
     if roots.is_empty() {
         return Err("缺少系统 CA；请安装 ca-bundle".into());
     }
+    client_with_roots(roots, mirror)
+}
+fn client_with_roots(roots: rustls::RootCertStore, mirror: bool) -> Result<reqwest::Client> {
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -428,6 +480,17 @@ async fn client() -> Result<reqwest::Client> {
     .map_err(|e| e.to_string())?
     .with_root_certificates(roots)
     .with_no_client_auth();
+    let redirect = if mirror {
+        reqwest::redirect::Policy::none()
+    } else {
+        reqwest::redirect::Policy::custom(|a| {
+            if a.previous().len() < 5 && host_allowed(a.url()) {
+                a.follow()
+            } else {
+                a.error("发布下载重定向被拒绝")
+            }
+        })
+    };
     reqwest::Client::builder()
         .https_only(true)
         .no_proxy()
@@ -435,29 +498,26 @@ async fn client() -> Result<reqwest::Client> {
         .use_preconfigured_tls(tls)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(180))
-        .redirect(reqwest::redirect::Policy::custom(|a| {
-            if a.previous().len() < 5 && host_allowed(a.url()) {
-                a.follow()
-            } else {
-                a.error("发布下载重定向被拒绝")
-            }
-        }))
+        .redirect(redirect)
         .build()
         .map_err(|_| "无法初始化 HTTPS 客户端".into())
 }
-async fn download(http: &reqwest::Client, url: &str, path: &Path, limit: u64) -> Result<()> {
+async fn github_download(http: &reqwest::Client, url: &str, path: &Path, limit: u64) -> Result<()> {
     let parsed = reqwest::Url::parse(url).map_err(|_| "发布下载 URL 无效")?;
     if !host_allowed(&parsed) {
         return Err("拒绝非 GitHub HTTPS 下载地址".into());
     }
+    download(http, parsed, path, limit).await
+}
+async fn download(http: &reqwest::Client, url: reqwest::Url, path: &Path, limit: u64) -> Result<()> {
     let mut response = http
-        .get(parsed)
+        .get(url)
         .send()
         .await
-        .map_err(|e| format!("GitHub 请求失败：{}", e.without_url()))?;
+        .map_err(|e| format!("更新源请求失败：{}", e.without_url()))?;
     if !response.status().is_success() {
         return Err(format!(
-            "GitHub HTTP {}；请检查网络、公开仓库、发布状态或 API 限流",
+            "更新源 HTTP {}；请检查地址和发布状态",
             response.status().as_u16()
         ));
     }
@@ -485,25 +545,78 @@ async fn download(http: &reqwest::Client, url: &str, path: &Path, limit: u64) ->
     }
     file.sync_all().map_err(|e| e.to_string())
 }
-async fn verify_manifest(p: &Paths, dir: &Path) -> Result<Manifest> {
+async fn verify_signature(p: &Paths, dir: &Path, file: &str, signature: &str) -> Result<()> {
     required(
         p,
         "usr/bin/openssl",
-        &vec![
+        &[
             "dgst".into(),
             "-sha256".into(),
             "-verify".into(),
             p.at("etc/cowplay/release-key.pem").display().to_string(),
             "-signature".into(),
-            dir.join("cowplay-release.sig").display().to_string(),
-            dir.join("cowplay-release.json").display().to_string(),
+            dir.join(signature).display().to_string(),
+            dir.join(file).display().to_string(),
         ],
         15,
     )
     .await
-    .map_err(|_| "发布清单签名验证失败；尚未操作服务或安装软件包".to_owned())?;
+    .map(|_| ())
+}
+async fn verify_manifest(p: &Paths, dir: &Path) -> Result<Manifest> {
+    verify_signature(p, dir, "cowplay-release.json", "cowplay-release.sig")
+        .await
+        .map_err(|_| "发布清单签名验证失败；尚未操作服务或安装软件包".to_owned())?;
     serde_json::from_slice(&read(&dir.join("cowplay-release.json"), MAX_JSON)?)
         .map_err(|_| "发布清单 JSON 格式无效".into())
+}
+impl MirrorCatalog {
+    fn read(dir: &Path) -> Result<Self> {
+        serde_json::from_slice(&read(&dir.join("mirror-latest.json"), MAX_JSON)?)
+            .map_err(|_| "更新源未提供有效的版本目录".into())
+    }
+
+    fn assets(&self, endpoint: &reqwest::Url) -> Result<reqwest::Url> {
+        version(&self.version)?;
+        let invalid = "更新源的发布文件必须位于同一 HTTPS 来源的版本目录";
+        let (folder, name) = self.manifest.rsplit_once('/').ok_or(invalid)?;
+        if !mirror_path(folder)
+            || !folder.ends_with(&format!("/{}", release_tag(&self.version)))
+            || name != "cowplay-release.json"
+            || self.signature != format!("{folder}/cowplay-release.sig")
+        {
+            return Err(invalid.into());
+        }
+        endpoint.join(&format!("{folder}/")).map_err(|_| invalid.into())
+    }
+
+    fn verify_manifest_hash(&self, dir: &Path) -> Result<()> {
+        let manifest = read(&dir.join("cowplay-release.json"), MAX_JSON)?;
+        if format!("{:x}", Sha256::digest(manifest)) != self.manifest_sha256 {
+            return Err("发布清单与已签名的版本目录不一致".into());
+        }
+        Ok(())
+    }
+}
+async fn verify_mirror_catalog(p: &Paths, dir: &Path, channel: Channel) -> Result<MirrorCatalog> {
+    verify_signature(p, dir, "mirror-latest.json", "cowplay-latest.sig")
+        .await
+        .map_err(|_| "更新源版本目录签名验证失败".to_owned())?;
+    let catalog = MirrorCatalog::read(dir)?;
+    if catalog.channel != channel {
+        return Err("版本不属于所选渠道；正式版与开发版不能混用".into());
+    }
+    Ok(catalog)
+}
+async fn mirror_download(
+    http: &reqwest::Client,
+    assets: &reqwest::Url,
+    dir: &Path,
+    name: &str,
+    limit: u64,
+) -> Result<()> {
+    let url = assets.join(name).map_err(|_| "发布附件地址无效")?;
+    download(http, url, &dir.join(name), limit).await
 }
 fn select_release<'a>(info: &'a Value, tag: &str, channel: Channel) -> Result<&'a Value> {
     let matches = |release: &&Value| {
@@ -527,10 +640,51 @@ fn select_release<'a>(info: &'a Value, tag: &str, channel: Channel) -> Result<&'
     Ok(info)
 }
 async fn check(p: &Paths, j: &mut Job) -> Result<()> {
+    let http = client(j.mirror().is_some())?;
+    check_release(p, j, &http).await
+}
+async fn check_release(p: &Paths, j: &mut Job, http: &reqwest::Client) -> Result<()> {
     let (arch, release) = platform(p)?;
     j.installed = installed(p).await?;
     let dir = p.job(&j.id)?;
-    let http = client().await?;
+    if let Some(url) = j.mirror() {
+        j.tag = check_mirror(p, &dir, http, mirror_url(url)?, j.channel).await?;
+    } else {
+        check_github(j, &dir, http).await?;
+    }
+    let m = verify_manifest(p, &dir).await?;
+    validate(&m, &j.source, &j.tag, &arch, &release, &j.installed)?;
+    j.manifest = Some(m);
+    j.phase = "ready".into();
+    j.message = "发布清单签名已验证；安装前仍须下载并验证两个 APK".into();
+    if j.installed.len() == 2
+        && j.installed
+            .values()
+            .all(|v| Some(v) == j.manifest.as_ref().map(|m| &m.version))
+    {
+        j.phase = "current".into();
+        j.message = "核心与 LuCI 已是所选版本".into();
+    }
+    save(p, j)
+}
+async fn check_mirror(
+    p: &Paths,
+    dir: &Path,
+    http: &reqwest::Client,
+    endpoint: reqwest::Url,
+    channel: Channel,
+) -> Result<String> {
+    download(http, endpoint.clone(), &dir.join("mirror-latest.json"), MAX_JSON as u64).await?;
+    let assets = MirrorCatalog::read(dir)?.assets(&endpoint)?;
+    mirror_download(http, &assets, dir, "cowplay-latest.sig", 16384).await?;
+    let catalog = verify_mirror_catalog(p, dir, channel).await?;
+    for (name, limit) in [("cowplay-release.json", MAX_JSON as u64), ("cowplay-release.sig", 16384)] {
+        mirror_download(http, &assets, dir, name, limit).await?;
+    }
+    catalog.verify_manifest_hash(dir)?;
+    Ok(release_tag(&catalog.version))
+}
+async fn check_github(j: &mut Job, dir: &Path, http: &reqwest::Client) -> Result<()> {
     let endpoint = if !j.tag.is_empty() {
         format!("releases/tags/{}", j.tag)
     } else if j.channel == Channel::Dev {
@@ -538,8 +692,8 @@ async fn check(p: &Paths, j: &mut Job) -> Result<()> {
     } else {
         "releases/latest".to_owned()
     };
-    download(
-        &http,
+    github_download(
+        http,
         &format!(
             "https://api.github.com/repos/{}/{endpoint}",
             j.source.repository
@@ -577,8 +731,8 @@ async fn check(p: &Paths, j: &mut Job) -> Result<()> {
         if matches[0]["browser_download_url"] != expected {
             return Err("发布附件地址与可信仓库不符".into());
         }
-        download(
-            &http,
+        github_download(
+            http,
             &expected,
             &dir.join(name),
             if name.ends_with(".sig") {
@@ -589,20 +743,7 @@ async fn check(p: &Paths, j: &mut Job) -> Result<()> {
         )
         .await?;
     }
-    let m = verify_manifest(p, &dir).await?;
-    validate(&m, &j.source, &j.tag, &arch, &release, &j.installed)?;
-    j.manifest = Some(m);
-    j.phase = "ready".into();
-    j.message = "发布清单签名已验证；安装前仍须下载并验证两个 APK".into();
-    if j.installed.len() == 2
-        && j.installed
-            .values()
-            .all(|v| Some(v) == j.manifest.as_ref().map(|m| &m.version))
-    {
-        j.phase = "current".into();
-        j.message = "核心与 LuCI 已是所选版本".into();
-    }
-    save(p, j)
+    Ok(())
 }
 fn file_hash(path: &Path, expected: &Package) -> Result<()> {
     let mut file = fs::File::open(path).map_err(|_| "软件包下载缺失")?;
@@ -713,24 +854,8 @@ async fn install(p: &Paths, j: &mut Job) -> Result<()> {
             .saturating_mul(2)
             + 16 * 1024 * 1024,
     )?;
-    let http = client().await?;
-    download(&http, &format!("https://api.github.com/repos/{}/releases/tags/{}", j.source.repository, j.tag),
-        &dir.join("github-install.json"), MAX_JSON as u64).await?;
-    let release_info: Value = serde_json::from_slice(&read(&dir.join("github-install.json"), MAX_JSON)?)
-        .map_err(|_| "GitHub 返回的数据不是发布信息")?;
-    select_release(&release_info, &j.tag, j.channel)?;
-    for pkg in &m.packages {
-        download(
-            &http,
-            &format!(
-                "https://github.com/{}/releases/download/{}/{}",
-                j.source.repository, j.tag, pkg.file
-            ),
-            &dir.join(&pkg.file),
-            pkg.size,
-        )
-        .await?;
-    }
+    let http = client(j.mirror().is_some())?;
+    download_packages(p, j, &m, &http, &dir).await?;
     if j.cache_only {
         verify_packages(p, &dir, &m).await?;
         if installed(p).await? != j.installed {
@@ -749,6 +874,45 @@ async fn install(p: &Paths, j: &mut Job) -> Result<()> {
     } else {
         apply_verified(p, j, &m).await
     }
+}
+async fn download_packages(
+    p: &Paths,
+    j: &Job,
+    manifest: &Manifest,
+    http: &reqwest::Client,
+    dir: &Path,
+) -> Result<()> {
+    if let Some(url) = j.mirror() {
+        let catalog = verify_mirror_catalog(p, dir, j.channel).await?;
+        if catalog.version != manifest.version {
+            return Err("更新源选中的版本已变化，请重新检查".into());
+        }
+        catalog.verify_manifest_hash(dir)?;
+        let assets = catalog.assets(&mirror_url(url)?)?;
+        for pkg in &manifest.packages {
+            mirror_download(http, &assets, dir, &pkg.file, pkg.size).await?;
+        }
+        return Ok(());
+    }
+
+    github_download(http, &format!("https://api.github.com/repos/{}/releases/tags/{}", j.source.repository, j.tag),
+        &dir.join("github-install.json"), MAX_JSON as u64).await?;
+    let release_info: Value = serde_json::from_slice(&read(&dir.join("github-install.json"), MAX_JSON)?)
+        .map_err(|_| "GitHub 返回的数据不是发布信息")?;
+    select_release(&release_info, &j.tag, j.channel)?;
+    for pkg in &manifest.packages {
+        github_download(
+            http,
+            &format!(
+                "https://github.com/{}/releases/download/{}/{}",
+                j.source.repository, j.tag, pkg.file
+            ),
+            &dir.join(&pkg.file),
+            pkg.size,
+        )
+        .await?;
+    }
+    Ok(())
 }
 async fn apply_verified(p: &Paths, j: &mut Job, m: &Manifest) -> Result<()> {
     let dir = p.job(&j.id)?;
@@ -984,6 +1148,11 @@ fn space(p: &Paths, needed: u64) -> Result<()> {
 fn cleanup(p: &Paths, j: &Job) -> Result<()> {
     let dir = p.job(&j.id)?;
     let _ = fs::remove_file(dir.join("github.json"));
+    if !["ready", "current"].contains(&j.phase.as_str()) {
+        for name in ["mirror-latest.json", "cowplay-latest.sig"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+    }
     if !j.applying || j.phase == "complete" {
         if let Some(m) = &j.manifest {
             for pkg in &m.packages {
@@ -993,14 +1162,14 @@ fn cleanup(p: &Paths, j: &Job) -> Result<()> {
     }
     Ok(())
 }
-fn supersede(p: &Paths) -> Result<()> {
+fn supersede(p: &Paths, message: &str) -> Result<()> {
     let Ok(id) = fs::read_to_string(p.jobs().join("latest")) else {
         return Ok(());
     };
     let mut old = load(p, id.trim())?;
     if ["ready", "current"].contains(&old.phase.as_str()) {
         old.phase = "superseded".into();
-        old.message = "已有新的版本检查；请使用最新检查结果".into();
+        old.message = message.into();
         save(p, &old)?;
         let dir = p.job(&old.id)?;
         for name in ["github.json", "cowplay-release.json", "cowplay-release.sig"] {
@@ -1077,9 +1246,8 @@ fn status(p: &Paths) -> Result<Value> {
     let src = source(p);
     let latest = fs::read_to_string(p.jobs().join("latest")).ok();
     let Some(id) = latest else {
-        return Ok(
-            json!({"phase":"idle","repository":src.as_ref().ok().map(|s| &s.repository),"configuration_error":src.err()}),
-        );
+        return Ok(json!({"phase":"idle","repository":src.as_ref().ok().map(|s| &s.repository),
+            "update_url":src.as_ref().ok().and_then(|s| s.update_url.as_ref()),"configuration_error":src.err()}));
     };
     let mut j = load(p, id.trim())?;
     if p.jobs().join("active").exists()
@@ -1100,6 +1268,11 @@ fn status(p: &Paths) -> Result<Value> {
         }
     }
     let mut value = public(&j);
+    value["update_url"] = json!(src.as_ref().ok().and_then(|s| s.update_url.as_ref()));
+    if src.as_ref().is_ok_and(|s| s != &j.source) && ["ready", "current"].contains(&j.phase.as_str()) {
+        value["phase"] = json!("superseded");
+        value["message"] = json!("更新地址已变化；请重新检查版本");
+    }
     value["configuration_error"] = json!(src.err());
     value["locked"] = json!(p.jobs().join("active").exists());
     Ok(value)
@@ -1138,21 +1311,24 @@ fn bootstrap_at(p: &Paths, key: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-async fn cli_at(p: &Paths, action: &str, input: &Value) -> Result<Value> {
-    if action == "status" {
-        let mut value = status(p)?;
-        let cache = p.at("etc/cowplay/firmware-restore");
-        value["system_upgrade"] = json!({"prepared":cache.join("current").exists(), "blocked":cache.join("blocked").exists(), "result":read(&cache.join("result"),4096).ok().map(|b|String::from_utf8_lossy(&b).into_owned())});
-        if p.at("usr/bin/apk").exists() {
-            match installed(p).await {
-                Ok(current) => value["installed"] = json!(current),
-                Err(e) => {
-                    value["installed"] = json!({});
-                    value["installed_error"] = json!(e);
-                }
+async fn device_status(p: &Paths) -> Result<Value> {
+    let mut value = status(p)?;
+    let cache = p.at("etc/cowplay/firmware-restore");
+    value["system_upgrade"] = json!({"prepared":cache.join("current").exists(), "blocked":cache.join("blocked").exists(), "result":read(&cache.join("result"),4096).ok().map(|b|String::from_utf8_lossy(&b).into_owned())});
+    if p.at("usr/bin/apk").exists() {
+        match installed(p).await {
+            Ok(current) => value["installed"] = json!(current),
+            Err(e) => {
+                value["installed"] = json!({});
+                value["installed_error"] = json!(e);
             }
         }
-        return Ok(value);
+    }
+    Ok(value)
+}
+async fn cli_at(p: &Paths, action: &str, input: &Value) -> Result<Value> {
+    if action == "status" {
+        return device_status(p).await;
     }
     if unsafe { libc::geteuid() } != 0 && p.root == Path::new("/") {
         return Err("更新操作需要管理员权限".into());
@@ -1174,14 +1350,29 @@ async fn cli_at(p: &Paths, action: &str, input: &Value) -> Result<Value> {
     if p.jobs().join("active").exists() {
         return Err("已有更新任务，请先完成或检查恢复状态".into());
     }
+    if action == "set_url" {
+        let value = input["url"].as_str().ok_or("缺少更新地址")?.trim();
+        let update_url = if value.is_empty() { None } else { Some(mirror_url(value)?.to_string()) };
+        let mut configured = source(p)?;
+        if configured.update_url != update_url {
+            supersede(p, "更新地址已修改；请重新检查版本")?;
+            configured.update_url = update_url;
+            write(&p.at("etc/cowplay/releases.json"), &serde_json::to_vec(&configured).map_err(|e| e.to_string())?)?;
+        }
+        return device_status(p).await;
+    }
     let mut j = match action {
         "check" => {
             let s = source(p)?;
             let channel = input.get("channel").map(|value| serde_json::from_value(value.clone()))
                 .transpose().map_err(|_| "更新渠道必须为 stable 或 dev")?.unwrap_or_default();
             let tag = input["tag"].as_str().unwrap_or("");
-            if !tag.is_empty() {
+            // The signature-verified GitHub installer explicitly requests a tag.
+            let github_only = !tag.is_empty();
+            if github_only {
                 tag_version(tag)?;
+            } else if let Some(url) = &s.update_url {
+                mirror_url(url)?;
             }
             let mut random = [0; 16];
             fs::File::open("/dev/urandom")
@@ -1192,10 +1383,11 @@ async fn cli_at(p: &Paths, action: &str, input: &Value) -> Result<Value> {
             Job {
                 id,
                 phase: "checking".into(),
-                message: "正在检查 GitHub 发布及清单签名".into(),
+                message: "正在检查发布版本和清单签名".into(),
                 created: now(),
                 queued: now(),
                 source: s,
+                github_only,
                 channel,
                 tag: tag.into(),
                 manifest: None,
@@ -1214,6 +1406,9 @@ async fn cli_at(p: &Paths, action: &str, input: &Value) -> Result<Value> {
             if j.phase != "ready" && !(action == "prepare" && j.phase == "current") {
                 return Err("请先重新检查可安装版本".into());
             }
+            if source(p)? != j.source {
+                return Err("可信发布来源已变化，请重新检查版本".into());
+            }
             j.cache_only = action == "prepare";
             j.queued = now();
             j.phase = "queued".into();
@@ -1223,7 +1418,7 @@ async fn cli_at(p: &Paths, action: &str, input: &Value) -> Result<Value> {
         _ => return Err("未知更新操作".into()),
     };
     if action == "check" {
-        supersede(p)?;
+        supersede(p, "已有新的版本检查；请使用最新检查结果")?;
     }
     save(p, &j)?;
     write(&p.jobs().join("latest"), j.id.as_bytes())?;
@@ -1323,7 +1518,9 @@ mod tests {
             queued: now(),
             source: Source {
                 repository: "example/cowplay".into(),
+                update_url: None,
             },
+            github_only: false,
             channel: Channel::Stable,
             tag: "v0.3.15".into(),
             manifest: Some(manifest()),
@@ -1472,6 +1669,151 @@ esac
     fn events(p: &Paths) -> String {
         fs::read_to_string(p.at("events")).unwrap_or_default()
     }
+    fn test_signing_key(p: &Paths) -> PathBuf {
+        let openssl = if Path::new("/opt/homebrew/bin/openssl").exists() {
+            "/opt/homebrew/bin/openssl"
+        } else {
+            "/usr/bin/openssl"
+        };
+        std::os::unix::fs::symlink(openssl, p.at("usr/bin/openssl")).unwrap();
+        let key = p.at("test-private.key");
+        assert!(std::process::Command::new(openssl)
+            .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out"])
+            .arg(&key).output().unwrap().status.success());
+        assert!(std::process::Command::new(openssl)
+            .args(["pkey", "-in"]).arg(&key)
+            .args(["-pubout", "-out"]).arg(p.at("etc/cowplay/release-key.pem"))
+            .output().unwrap().status.success());
+        key
+    }
+    fn sign_for_test(p: &Paths, key: &Path, file: &Path, signature: &Path) {
+        assert!(std::process::Command::new(p.at("usr/bin/openssl"))
+            .args(["dgst", "-sha256", "-sign"]).arg(key).arg("-out").arg(signature).arg(file)
+            .output().unwrap().status.success());
+    }
+
+    #[tokio::test]
+    async fn saving_update_url_preserves_trust_and_supersedes_an_existing_candidate() {
+        let (_tmp, p, mut j) = fixture();
+        let url = "https://update.example.test:10443/cowplay/api/latest.json";
+        let key = read(&p.at("etc/cowplay/release-key.pem"), 4096).unwrap();
+        assert_eq!(device_status(&p).await.unwrap()["update_url"], Value::Null);
+        for invalid in [
+            "http://update.example.test/latest.json",
+            "https://user:credential@update.example.test/latest.json",
+            "https://update.example.test/latest.json?token=example",
+            "https://update.example.test/latest.json#channel",
+            "https://update.example.test/path/",
+        ] {
+            assert!(cli_at(&p, "set_url", &json!({"url":invalid})).await.is_err());
+        }
+        let saved = cli_at(&p, "set_url", &json!({"url":url})).await.unwrap();
+        assert_eq!(saved["update_url"], url);
+        assert_eq!(saved["installed"]["cowplay"], "0.3.14-r16");
+        assert_eq!(source(&p).unwrap().repository, "example/cowplay");
+        assert_eq!(read(&p.at("etc/cowplay/release-key.pem"), 4096).unwrap(), key);
+        j.source = source(&p).unwrap();
+        j.phase = "ready".into();
+        save(&p, &j).unwrap();
+        write(&p.jobs().join("latest"), j.id.as_bytes()).unwrap();
+        write(&p.jobs().join("active"), j.id.as_bytes()).unwrap();
+        assert!(cli_at(&p, "set_url", &json!({"url":""})).await.is_err());
+        release_active(&p, &j).unwrap();
+        let reset = cli_at(&p, "set_url", &json!({"url":""})).await.unwrap();
+        assert_eq!(reset["update_url"], Value::Null);
+        assert_eq!(reset["phase"], "superseded");
+        assert!(cli_at(&p, "apply", &json!({"id":j.id})).await.is_err());
+        assert_eq!(source(&p).unwrap().update_url, None);
+    }
+
+    #[tokio::test]
+    async fn mirror_checks_signed_catalog_and_downloads_the_selected_packages() {
+        use std::io::{BufRead, BufReader};
+
+        let (_tmp, p, mut j) = fixture();
+        let key = test_signing_key(&p);
+        let release = p.at("mirror-release");
+        fs::create_dir(&release).unwrap();
+        let manifest = j.manifest.take().unwrap();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        fs::write(release.join("cowplay-release.json"), &bytes).unwrap();
+        sign_for_test(&p, &key, &release.join("cowplay-release.json"), &release.join("cowplay-release.sig"));
+        let release_path = "/cowplay/releases/v0.3.15";
+        let catalog = json!({
+            "version":manifest.version,"channel":"dev",
+            "manifest":format!("{release_path}/cowplay-release.json"),
+            "signature":format!("{release_path}/cowplay-release.sig"),
+            "manifest_sha256":format!("{:x}", Sha256::digest(&bytes)),
+        });
+        let latest = serde_json::to_vec(&catalog).unwrap();
+        fs::write(release.join("latest.json"), &latest).unwrap();
+        sign_for_test(&p, &key, &release.join("latest.json"), &release.join("cowplay-latest.sig"));
+        let mut served = BTreeMap::from([("/cowplay/api/latest.json".to_owned(), latest.clone())]);
+        let dir = p.job(&j.id).unwrap();
+        for name in ["cowplay-release.json", "cowplay-release.sig", "cowplay-latest.sig"] {
+            served.insert(format!("{release_path}/{name}"), fs::read(release.join(name)).unwrap());
+        }
+        for name in ["cowplay-release.json", "cowplay-release.sig"].into_iter().chain(manifest.packages.iter().map(|pkg| pkg.file.as_str())) {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        for pkg in &manifest.packages {
+            served.insert(format!("{release_path}/{}", pkg.file), b"test".to_vec());
+        }
+        let served = Arc::new(served);
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let tls = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (tls, served) = (Arc::clone(&tls), Arc::clone(&served));
+                tokio::task::spawn_blocking(move || {
+                    let socket = socket.into_std().unwrap();
+                    socket.set_nonblocking(false).unwrap();
+                    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut stream = rustls::StreamOwned::new(rustls::ServerConnection::new(tls).unwrap(), socket);
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut request = String::new();
+                    reader.read_line(&mut request).unwrap();
+                    let path = request.split_whitespace().nth(1).unwrap();
+                    let mut header = String::new();
+                    while reader.read_line(&mut header).unwrap() > 0 && header != "\r\n" { header.clear(); }
+                    if path == "/redirect.json" {
+                        stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /cowplay/api/latest.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    } else {
+                        let body = &served[path];
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                        stream.write_all(body).unwrap();
+                    }
+                    stream.flush().unwrap();
+                });
+            }
+        });
+        let client = client_with_roots(roots, true).unwrap();
+        j.source.update_url = Some(format!("{origin}/cowplay/api/latest.json"));
+        j.tag.clear();
+        j.channel = Channel::Dev;
+        check_release(&p, &mut j, &client).await.unwrap();
+        assert_eq!(j.phase, "ready");
+        assert_eq!(j.tag, "v0.3.15");
+        assert!(verify_mirror_catalog(&p, &dir, Channel::Stable).await.is_err());
+        let mut altered = catalog;
+        altered["channel"] = json!("stable");
+        fs::write(dir.join("mirror-latest.json"), serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert!(verify_mirror_catalog(&p, &dir, Channel::Stable).await.err().unwrap().contains("签名"));
+        fs::write(dir.join("mirror-latest.json"), latest).unwrap();
+        assert!(events(&p).is_empty(), "check must not stop or install software");
+        download_packages(&p, &j, &manifest, &client, &dir).await.unwrap();
+        assert!(verify_packages(&p, &dir, &manifest).await.is_ok());
+        assert!(download(&client, mirror_url(&format!("{origin}/redirect.json")).unwrap(), &dir.join("redirect"), 4096)
+            .await.unwrap_err().contains("HTTP 302"));
+        server.abort();
+    }
     #[test]
     fn release_tags_are_canonical() {
         assert_eq!(release_tag("0.0.1-r0"), "v0.0.1");
@@ -1570,7 +1912,7 @@ esac
         m.upgrade_from = serde_json::from_value(policy["upgrade_from"].clone()).unwrap();
         assert!(!m.upgrade_from.is_empty(), "remote updates need reviewed source versions");
         for p in &mut m.packages { p.file = format!("{}-{}-{}.apk", p.name, m.version, p.arch); }
-        let source = Source { repository: m.repository.clone() };
+        let source = Source { repository: m.repository.clone(), update_url: None };
         let valid = |manifest: &Manifest, old: &str| validate(manifest, &source, &m.tag, "aarch64_generic", "25.12.6", &NAMES.iter().map(|name| ((*name).into(), old.into())).collect());
         for old in &m.upgrade_from {
             valid(&m, old).unwrap();
@@ -1759,53 +2101,11 @@ esac
     async fn detached_manifest_signature_and_trust_fail_closed() {
         let (_tmp, p, j) = fixture();
         let dir = p.job(&j.id).unwrap();
-        let openssl = if Path::new("/opt/homebrew/bin/openssl").exists() {
-            "/opt/homebrew/bin/openssl"
-        } else {
-            "/usr/bin/openssl"
-        };
-        std::os::unix::fs::symlink(openssl, p.at("usr/bin/openssl")).unwrap();
-        let key = dir.join("test-private.key");
-        let cmd = |args: &[&str]| {
-            assert!(
-                std::process::Command::new(openssl)
-                    .args(args)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        };
-        cmd(&[
-            "genpkey",
-            "-algorithm",
-            "RSA",
-            "-pkeyopt",
-            "rsa_keygen_bits:2048",
-            "-out",
-            key.to_str().unwrap(),
-        ]);
-        cmd(&[
-            "pkey",
-            "-in",
-            key.to_str().unwrap(),
-            "-pubout",
-            "-out",
-            p.at("etc/cowplay/release-key.pem").to_str().unwrap(),
-        ]);
+        let key = test_signing_key(&p);
         let manifest = dir.join("cowplay-release.json");
         let sig = dir.join("cowplay-release.sig");
         fs::write(&manifest, serde_json::to_vec(&j.manifest.unwrap()).unwrap()).unwrap();
-        cmd(&[
-            "dgst",
-            "-sha256",
-            "-sign",
-            key.to_str().unwrap(),
-            "-out",
-            sig.to_str().unwrap(),
-            manifest.to_str().unwrap(),
-        ]);
+        sign_for_test(&p, &key, &manifest, &sig);
         assert!(verify_manifest(&p, &dir).await.is_ok());
         fs::write(&manifest, b"{}").unwrap();
         assert!(verify_manifest(&p, &dir).await.is_err());
@@ -1931,7 +2231,7 @@ esac; done
             let client = builder.build().unwrap();
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join("asset");
-            let result = download(
+            let result = github_download(
                 &client,
                 "https://github.com/example/cowplay/releases/download/v0.3.15/asset",
                 &dest,

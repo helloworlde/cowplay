@@ -25,6 +25,7 @@
 .cw-row > .cw-actions { padding: 0; }
 .cw-actions { display: flex; gap: .5em; align-items: center; flex-wrap: wrap; padding: .5em 0; }
 .cw-actions .cbi-button { margin: 0; }
+.cw-update-url { flex: 1 1 22em; min-width: 0; }
 .cw-end { justify-content: flex-end; }
 .cw-table-wrap { max-width: 100%; overflow-x: auto; }
 .cw-table { width: 100%; }

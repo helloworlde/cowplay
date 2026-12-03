@@ -88,7 +88,7 @@ async fn main() -> cowplay::RuntimeResult<()> {
             drop(manager);drop(board);
             println!("BLUETOOTH_CHECK_STOPPED; owned children released");
         },
-        _=>return Err("usage: cowplay probe | verify-image IMAGE [arm64|x86_64] | import-dashplay SOURCE NEW_DESTINATION | migrate-state OLD_DIR NEW_DIR | serve CONFIG.json | ctl METHOD | update check|status|apply|prepare|acknowledge | bluetooth-check STATE_DIR EXISTING_BDADDR_FILE [SECONDS]".into()),
+        _=>return Err("usage: cowplay probe | verify-image IMAGE [arm64|x86_64] | import-dashplay SOURCE NEW_DESTINATION | migrate-state OLD_DIR NEW_DIR | serve CONFIG.json | ctl METHOD | update check|status|set_url|apply|prepare|acknowledge | bluetooth-check STATE_DIR EXISTING_BDADDR_FILE [SECONDS]".into()),
     }
     Ok(())
 }

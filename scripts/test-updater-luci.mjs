@@ -95,6 +95,39 @@ try {
  await b.evaluate("(async()=>{window.releaseOldUpdateStatus();await window.pendingOldUpdateStatus;window.restoreUpdateStatus()})()");
  assert.equal(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('0.3.15-r0 / aarch64_generic')"),true);
  checks.push('a late update_status response cannot overwrite a newer candidate');
+ const mirror='https://updates.example.test:10443/cowplay/api/latest.json';
+ const editAddress=async url=>b.evaluate(`(()=>{
+  const input=document.querySelector('[aria-label="更新地址"]');
+  input.value=${JSON.stringify(url)};
+  input.dispatchEvent(new Event('input',{bubbles:true}));
+ })()`);
+ const selectDev=()=>b.evaluate("(()=>{const e=document.querySelector('[aria-label=\"更新渠道\"]');e.value='dev';e.dispatchEvent(new Event('change',{bubbles:true}));})()");
+ await selectDev();
+ await editAddress(mirror);
+ const canInstall=()=>b.evaluate("[...document.querySelectorAll('[data-cw-updater] button')].some(e=>e.textContent==='安装所选版本'&&!e.disabled&&!e.hidden)");
+ assert.equal(await canInstall(),false,'editing the address disables the candidate');
+ await refresh();
+ assert.equal(await b.evaluate("document.querySelector('[aria-label=\"更新地址\"]').value"),mirror,'refresh preserves the pending address');
+ await click('保存更新地址');
+ await b.wait(()=>b.evaluate("[...document.querySelectorAll('[data-cw-updater] button')].some(e=>e.textContent==='检查更新'&&!e.disabled)"),'saved mirror address');
+ assert.equal(await canInstall(),false,'saving the address supersedes the old candidate');
+ assert.equal(await b.evaluate("document.querySelector('[aria-label=\"更新渠道\"]').value"),'dev','saving preserves the selected channel');
+ assert.ok((await calls()).some(c=>c.method==='update_set_url'&&c.args.url===mirror));
+ await b.call('Page.reload');
+ await b.wait(()=>b.evaluate(`document.querySelector('[aria-label="更新地址"]')?.value===${JSON.stringify(mirror)}`),'mirror survives reload');
+ assert.equal(await b.evaluate("document.querySelector('[aria-label=\"GitHub 发布标签\"]').getClientRects().length"),0);
+ await selectDev();
+ await click('检查更新');
+ await b.wait(canInstall,'mirror candidate is installable after a new check');
+ assert.deepEqual((await calls()).filter(c=>c.method==='update_check').at(-1).args,{tag:'',channel:'dev'});
+ await click('安装所选版本');
+ await b.wait(()=>b.evaluate(`document.querySelector('.cw-operation-confirmation')?.textContent.includes(${JSON.stringify(mirror)})`),'confirm the candidate download source');
+ await luciConfirmation(b,'cancel');
+ await editAddress('');
+ await click('保存更新地址');
+ await b.wait(()=>b.evaluate("[...document.querySelectorAll('[data-cw-updater] button')].some(e=>e.textContent==='检查 GitHub 版本'&&!e.disabled)"),'clear address to restore GitHub');
+ assert.equal((await calls()).filter(c=>c.method==='update_set_url').at(-1).args.url,'');
+ checks.push('save, reload, and clear mirror address; checking and installing are bound to the saved address');
  assert.deepEqual(b.errors,[]);console.log(JSON.stringify({runtime:process.env.LUCI_DEVICE_APPEND==='1'?'pinned upstream plus observed append replay':'pinned upstream',checks,shots,errors:b.errors},null,2));
 } catch(e) { console.log(JSON.stringify({error:String(e),errors:b.errors,text:await b.evaluate('document.body.innerText'),shot:await b.shot('updater-failure')}));throw e; }
 finally {await b.close();await luci.close();await service.close();}
