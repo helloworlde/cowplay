@@ -1,0 +1,72 @@
+name: Recover CowPlay r43 R2
+
+on:
+  push:
+    branches: [codex/r43-r2-recover]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  recover-r2:
+    if: github.repository == 'helloworlde/cowplay' && github.event.created
+    runs-on: macos-15
+    timeout-minutes: 12
+    environment: release
+    concurrency: cowplay-r43-r2-recovery
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          ref: 86ecb5d05760b1a9574fd6b444a2ba8cedf4c0d5
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cowplay-signed-r2
+          path: target/r2-stage
+          run-id: 47077278266
+          github-token: ${{ github.token }}
+      - uses: actions/setup-node@101b3474143230c3562bd21f0b3c3f8254784571
+        with:
+          node-version: '24'
+      - run: npm install --global cf@1.0.0-beta.12
+      - name: Verify public network and publish the retained r43 bundle
+        env:
+          R2_HOST: ${{ vars.COWPLAY_R2_HOST }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.COWPLAY_R2_API_TOKEN }}
+        run: |
+          set -eu
+          test "$R2_HOST" = cowplay-dev.hellowood.dev
+          curl --version | head -n 1
+          curl --disable --silent --show-error --noproxy '*' --proto '=https' --max-time 12 \
+            --output /dev/null --write-out 'Public latest before upload: HTTP %{http_code}; challenge=%header{cf-mitigated}\n' \
+            https://cowplay-dev.hellowood.dev/cowplay/api/latest.json
+          python3 - <<'PY'
+          import re
+          import runpy
+          import sys
+
+          module = runpy.run_path("scripts/cowplay-r2.py")
+          remote, error = module["Remote"], module["ReleaseError"]
+          get = remote.get
+
+          def observed_get(self, key, output, *, optional=False):
+              try:
+                  return get(self, key, output, optional=optional)
+              except error:
+                  destination = "authenticated S3 origin" if self.auth else "public download origin"
+                  code = None
+                  if self.auth and output.is_file():
+                      with output.open("rb") as body:
+                          code = re.search(rb"<Code>([A-Za-z0-9]{1,40})</Code>", body.read(4096))
+                  detail = ": " + code[1].decode("ascii") if code else ""
+                  print(f"Read failed at {destination} for {key}{detail}", file=sys.stderr)
+                  raise
+
+          remote.get = observed_get
+          sys.argv = [
+              "scripts/cowplay-r2.py", "release",
+              "--assets", "target/r2-stage/assets", "--latest", "target/r2-stage/latest.json",
+          ]
+          module["main"]()
+          PY
