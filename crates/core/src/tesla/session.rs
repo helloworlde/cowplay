@@ -507,9 +507,9 @@ impl Client {
             )
             .map_err(|_| Error::Authentication)?;
         if p.last_response.is_some_and(|previous| counter <= previous) {
-            return Err(Error::Authentication);
+            return Ok(None);
         }
-        if operation == 1 {
+        if operation == 1 && fault == 0 {
             self.pending.as_mut().unwrap().last_response = Some(counter);
             return Ok(None);
         }

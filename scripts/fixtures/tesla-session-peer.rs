@@ -198,6 +198,9 @@ struct Peer {
     hold_charge: AtomicBool,
     charge_held: AtomicBool,
     release_charge: tokio::sync::Notify,
+    reject_control: AtomicBool,
+    fail_driver_read: AtomicBool,
+    drop_control_ack: AtomicBool,
 }
 impl Peer {
     fn response(&self, wire: &[u8]) -> Option<Vec<u8>> {
@@ -295,7 +298,9 @@ impl Peer {
         } else {
             let action = request.nested(2);
             let get = action.nested(1);
-            if get.has(2) {
+            if [10, 12, 14].iter().any(|field| action.has(*field)) && self.reject_control.swap(false, Ordering::SeqCst) {
+                b(1, &i(1, 1))
+            } else if get.has(2) {
                 assert_eq!(role, 5, "monitor reads keep the read-only identity");
                 if self.hold_charge.swap(false, Ordering::SeqCst) {
                     self.charge_held.store(true, Ordering::SeqCst);
@@ -330,9 +335,9 @@ impl Peer {
             } else if get.has(3) {
                 assert!(role==3||role==5,"climate reads use Monitor or explicitly enrolled Driver");
                 if role==5 {self.monitor_climate.fetch_add(1,Ordering::SeqCst);} else {self.climate.fetch_add(1,Ordering::SeqCst);}
+                if role==3 && self.fail_driver_read.swap(false,Ordering::SeqCst) { b(1,&i(1,1)) } else {
                 let (driver, passenger) = *self.temperatures.lock().unwrap();
                 join(vec![
-                    b(1, &[]),
                     b(
                         2,
                         &b(
@@ -352,12 +357,13 @@ impl Peer {
                         ),
                     ),
                 ])
+                }
             } else if action.has(10) {
                 assert_eq!(role, 3, "read-only identities cannot control the vehicle");
                 self.controls.fetch_add(1, Ordering::SeqCst);
                 self.hvac
                     .store(action.nested(10).int(1) != 0, Ordering::SeqCst);
-                b(1, &[])
+                Vec::new()
             } else if action.has(14) {
                 assert_eq!(role, 3, "Monitor cannot change temperature");
                 let temperature = action.nested(14);
@@ -366,17 +372,18 @@ impl Peer {
                 assert!((15.0..=28.0).contains(&driver) && (15.0..=28.0).contains(&passenger));
                 self.controls.fetch_add(1, Ordering::SeqCst);
                 *self.temperatures.lock().unwrap() = (driver, passenger);
-                b(1, &[])
+                Vec::new()
             } else if action.has(12) {
                 assert_eq!(role,3,"Monitor cannot control maximum defrost");
                 assert_eq!(action.nested(12).int(2),0,"no manual override");
                 self.controls.fetch_add(1,Ordering::SeqCst);
                 self.max_defrost.store(action.nested(12).int(1)!=0,Ordering::SeqCst);
-                b(1,&[])
+                Vec::new()
             } else {
                 panic!("unexpected synthetic command")
             }
         };
+        if domain==3 && [10,12,14].iter().any(|field|request.nested(2).has(*field)) && self.drop_control_ack.swap(false,Ordering::SeqCst) { return None; }
         let counter = 1u32.to_be_bytes();
         let response_flags = 0u32.to_be_bytes();
         let fault = 0u32.to_be_bytes();
@@ -580,7 +587,10 @@ async fn main() {
     let server = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         loop {
-            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, _) = tokio::select! {
+                accepted = listener.accept() => accepted.unwrap(),
+                completed = connections.join_next(), if !connections.is_empty() => { completed.unwrap().unwrap(); continue; }
+            };
             let p = remote.clone();
             let n = name.clone();
             connections.spawn(async move {
@@ -598,8 +608,12 @@ async fn main() {
                     )
                     .unwrap()
                     .build()
-                    .await
-                    .unwrap();
+                    .await;
+                let bus = match bus {
+                    Ok(bus) => bus,
+                    Err(zbus::Error::InputOutput(error)) if error.kind()==std::io::ErrorKind::BrokenPipe => return,
+                    Err(error) => panic!("synthetic bus handshake failed: {error}"),
+                };
                 while !requested.load(Ordering::SeqCst) {
                     tokio::task::yield_now().await;
                 }
@@ -760,6 +774,35 @@ async fn main() {
         baseline,
         "no reconnect during monitor/Driver/readback handoff"
     );
+    let writes = peer.controls.load(Ordering::SeqCst);
+    peer.reject_control.store(true,Ordering::SeqCst);
+    manager.command(Command::ClimateCommand(f50_core::tesla::ClimateCommand::Power{on:false})).await.unwrap();
+    wait("explicit vehicle rejection",|| manager.status().climate.last_command_status=="rejected").await;
+    assert_eq!(peer.controls.load(Ordering::SeqCst),writes);
+    manager.command(Command::ClimateQuery).await.unwrap();
+    wait("fresh Driver state after rejection",||manager.status().climate.fresh).await;
+    peer.fail_driver_read.store(true,Ordering::SeqCst);
+    manager.command(Command::ClimateCommand(f50_core::tesla::ClimateCommand::Power{on:false})).await.unwrap();
+    wait("confirmed ACK without readback",||manager.status().climate.phase=="readback_failed").await;
+    assert_eq!(manager.status().climate.last_command_status,"confirmed");
+    assert!(manager.status().climate.state.is_none());
+    assert_eq!(peer.controls.load(Ordering::SeqCst),writes+1);
+    manager.command(Command::ClimateQuery).await.unwrap();
+    wait("fresh Driver state before lost ACK",||manager.status().climate.fresh).await;
+    peer.drop_control_ack.store(true,Ordering::SeqCst);
+    manager.command(Command::ClimateCommand(f50_core::tesla::ClimateCommand::Power{on:true})).await.unwrap();
+    wait("lost ACK remains unknown",||manager.status().climate.last_command_status=="unconfirmed").await;
+    assert!(peer.hvac.load(Ordering::SeqCst),"a lost ACK can follow a successfully applied command");
+    assert_eq!(manager.status().climate.error_code,Some("timeout"));
+    assert!(manager.status().climate.state.is_none());
+    assert_eq!(peer.controls.load(Ordering::SeqCst),writes+2);
+    manager.command(Command::Disconnect).await.unwrap();
+    manager.command(Command::Connect).await.unwrap();
+    wait("monitor reconnect",||feed.snapshot().values.soc_pct==Some(68.0)).await;
+    manager.command(Command::ClimateQuery).await.unwrap();
+    wait("Driver read after reconnect",||manager.status().climate.fresh).await;
+    assert_eq!(peer.controls.load(Ordering::SeqCst),writes+2,"reconnect and readback never replay a control");
+    let disconnects=peer.disconnects.load(Ordering::SeqCst);
     stop.send(true).unwrap();
     actor.await.unwrap();
     assert_eq!(
@@ -768,10 +811,10 @@ async fn main() {
         "complete service cleanup must not report uncertainty"
     );
     assert!(!peer.connected.load(Ordering::SeqCst));
-    assert_eq!(peer.disconnects.load(Ordering::SeqCst), baseline.1 + 1);
+    assert_eq!(peer.disconnects.load(Ordering::SeqCst), disconnects + 1);
     server.abort();
-    let _ = server.await;
+    assert!(server.await.unwrap_err().is_cancelled(),"unexpected synthetic peer failures must fail the integration test");
     println!(
-        "PRODUCTION_TESLA_SESSION_PASSED monitor, Driver enrollment/authentication, power, maximum defrost, single/dual-zone temperature controls and range rejection, ACK, actual readback, continued monitor, one shared GATT link, explicit cleanup"
+        "PRODUCTION_TESLA_SESSION_PASSED monitor, Driver enrollment/authentication, default-success power/defrost/temperature ACKs and real readback, explicit rejection, failed readback, lost ACK, reconnect without write replay, shared GATT handoff, explicit cleanup"
     );
 }
