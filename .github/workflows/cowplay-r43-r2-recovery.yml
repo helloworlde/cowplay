@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   recover-r2:
-    if: github.repository == 'helloworlde/cowplay' && github.event.created
+    if: github.repository == 'helloworlde/cowplay'
     runs-on: macos-15
     timeout-minutes: 12
     environment: release
@@ -30,43 +30,55 @@ jobs:
         with:
           node-version: '24'
       - run: npm install --global cf@1.0.0-beta.12
-      - name: Verify public network and publish the retained r43 bundle
+      - name: Recover the retained signed r43 bundle
         env:
           R2_HOST: ${{ vars.COWPLAY_R2_HOST }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.COWPLAY_R2_API_TOKEN }}
+          RECOVERY_PHASE: stage
         run: |
-          set -eu
-          test "$R2_HOST" = cowplay-dev.hellowood.dev
-          curl --version | head -n 1
-          curl --disable --silent --show-error --noproxy '*' --proto '=https' --max-time 12 \
-            --output /dev/null --write-out 'Public latest before upload: HTTP %{http_code}; challenge=%header{cf-mitigated}\n' \
-            https://cowplay-dev.hellowood.dev/cowplay/api/latest.json
           python3 - <<'PY'
-          import re
+          import os
           import runpy
-          import sys
+          from pathlib import Path
 
-          module = runpy.run_path("scripts/cowplay-r2.py")
-          remote, error = module["Remote"], module["ReleaseError"]
-          get = remote.get
+          r2 = runpy.run_path("scripts/cowplay-r2.py")
+          phase = os.environ["RECOVERY_PHASE"]
+          source = Path("target/r2-stage")
+          latest = source / "latest.json"
+          key = Path("packaging/release-key.pem")
+          catalog = r2["read_catalog"](latest)
+          if (r2["configured_host"]() != "cowplay-dev.hellowood.dev" or
+              catalog.get("version") != "0.0.2-r43" or catalog.get("channel") != "dev" or
+              phase not in ("stage", "activate")):
+              raise SystemExit("The retained bundle does not match the approved development release")
 
-          def observed_get(self, key, output, *, optional=False):
-              try:
-                  return get(self, key, output, optional=optional)
-              except error:
-                  destination = "authenticated S3 origin" if self.auth else "public download origin"
-                  code = None
-                  if self.auth and output.is_file():
-                      with output.open("rb") as body:
-                          code = re.search(rb"<Code>([A-Za-z0-9]{1,40})</Code>", body.read(4096))
-                  detail = ": " + code[1].decode("ascii") if code else ""
-                  print(f"Read failed at {destination} for {key}{detail}", file=sys.stderr)
-                  raise
+          class Staged(Exception):
+              pass
 
-          remote.get = observed_get
-          sys.argv = [
-              "scripts/cowplay-r2.py", "release",
-              "--assets", "target/r2-stage/assets", "--latest", "target/r2-stage/latest.json",
-          ]
-          module["main"]()
+          class RecoveryOrigin:
+              def __init__(self, source):
+                  self.source = source
+                  self.get = source.get
+
+              def put(self, key, file, reply, condition):
+                  if key == r2["LATEST"]:
+                      if phase == "stage":
+                          raise Staged()
+                      if condition != ("If-None-Match", "*"):
+                          raise RuntimeError("Recovery must not replace a different active catalog")
+                  elif phase == "activate":
+                      # Returning false makes publish verify the existing object's bytes.
+                      # Activation must never write to the previously verified attachment set.
+                      return False
+                  return self.source.put(key, file, reply, condition)
+
+          authenticated = RecoveryOrigin(r2["cloudflare_origin"]("cowplay-dev.hellowood.dev", "dev"))
+          try:
+              tag = r2["publish"](source / "assets", latest, authenticated, key, lambda _: authenticated)
+          except Staged:
+              print("Signed r43 assets staged and verified through authenticated S3. No latest pointer written.")
+          else:
+              if phase == "stage":
+                  raise SystemExit("The stage expected an empty latest catalog")
+              print(f"Activated signed {tag} after confirming all staged bytes. Public read-back is verified separately.")
           PY
