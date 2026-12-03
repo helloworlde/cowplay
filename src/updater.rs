@@ -24,6 +24,7 @@ const MAX_PACKAGE: u64 = 128 * 1024 * 1024;
 const MAX_JSON: usize = 1024 * 1024;
 const MAX_RELEASE_LIST: usize = 8 * 1024 * 1024;
 const MAX_UPDATE_URL: usize = 1024;
+const MIRROR_CATALOG_PATH: &str = "/cowplay/api/latest.json";
 const NAMES: [&str; 2] = ["cowplay", "luci-app-cowplay"];
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -258,26 +259,70 @@ fn mirror_path(path: &str) -> bool {
             })
         })
 }
-fn mirror_url(input: &str) -> Result<reqwest::Url> {
-    let invalid = "更新地址应为 HTTPS JSON 地址，不含用户名、密码、查询参数或片段";
+fn https_update_url(input: &str) -> Result<reqwest::Url> {
+    let invalid = "更新源必须使用 HTTPS，地址不能包含用户名、密码、查询参数或片段";
     if input.len() > MAX_UPDATE_URL
-        || !input.starts_with("https://")
-        || input.bytes().any(|b| b.is_ascii_control() || b == b'\\')
+        || input.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
     {
         return Err(invalid.into());
     }
     let url = reqwest::Url::parse(input).map_err(|_| invalid)?;
-    if url.host().is_none()
+    if url.scheme() != "https"
+        || url.host().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || !mirror_path(url.path())
-        || !url.path().ends_with(".json")
     {
         return Err(invalid.into());
     }
     Ok(url)
+}
+fn mirror_url(input: &str) -> Result<reqwest::Url> {
+    let url = https_update_url(input)?;
+    if !mirror_path(url.path()) || !url.path().ends_with(".json") {
+        return Err("镜像版本目录地址无效".into());
+    }
+    Ok(url)
+}
+fn update_url_from_host(input: &str, previous: Option<&str>) -> Result<Option<String>> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+
+    let mut url = if input.contains("://") {
+        let url = https_update_url(input)?;
+        // Keep accepting the full catalog URLs used by r42 and its RPC clients.
+        if url.path() != "/" {
+            return Ok(Some(mirror_url(input)?.into()));
+        }
+        url
+    } else {
+        let invalid = "请填写主机或主机:端口，例如 github.com";
+        if input.bytes().any(|b| b"/?#@".contains(&b)) {
+            return Err(invalid.into());
+        }
+        let origin = if let Ok(ip) = input.parse::<std::net::Ipv6Addr>() {
+            format!("https://[{ip}]")
+        } else {
+            format!("https://{input}")
+        };
+        https_update_url(&origin).map_err(|_| invalid)?
+    };
+    if matches!(url.host_str(), Some("github.com" | "www.github.com" | "api.github.com")) {
+        if url.port_or_known_default() != Some(443) {
+            return Err("GitHub 更新使用 HTTPS 443 端口".into());
+        }
+        return Ok(None);
+    }
+    if let Some(previous) = previous.and_then(|value| mirror_url(value).ok())
+        .filter(|previous| previous.origin() == url.origin())
+    {
+        return Ok(Some(previous.into()));
+    }
+    url.set_path(MIRROR_CATALOG_PATH);
+    Ok(Some(url.into()))
 }
 fn public(j: &Job) -> Value {
     json!({"id":j.id,"phase":j.phase,"message":j.message,"created":j.created,"repository":j.source.repository,
@@ -1351,9 +1396,9 @@ async fn cli_at(p: &Paths, action: &str, input: &Value) -> Result<Value> {
         return Err("已有更新任务，请先完成或检查恢复状态".into());
     }
     if action == "set_url" {
-        let value = input["url"].as_str().ok_or("缺少更新地址")?.trim();
-        let update_url = if value.is_empty() { None } else { Some(mirror_url(value)?.to_string()) };
+        let value = input["url"].as_str().ok_or("缺少更新主机")?;
         let mut configured = source(p)?;
+        let update_url = update_url_from_host(value, configured.update_url.as_deref())?;
         if configured.update_url != update_url {
             supersede(p, "更新地址已修改；请重新检查版本")?;
             configured.update_url = update_url;
@@ -1695,6 +1740,7 @@ esac
     #[tokio::test]
     async fn saving_update_url_preserves_trust_and_supersedes_an_existing_candidate() {
         let (_tmp, p, mut j) = fixture();
+        let host = "update.example.test:10443";
         let url = "https://update.example.test:10443/cowplay/api/latest.json";
         let key = read(&p.at("etc/cowplay/release-key.pem"), 4096).unwrap();
         assert_eq!(device_status(&p).await.unwrap()["update_url"], Value::Null);
@@ -1707,7 +1753,7 @@ esac
         ] {
             assert!(cli_at(&p, "set_url", &json!({"url":invalid})).await.is_err());
         }
-        let saved = cli_at(&p, "set_url", &json!({"url":url})).await.unwrap();
+        let saved = cli_at(&p, "set_url", &json!({"url":host})).await.unwrap();
         assert_eq!(saved["update_url"], url);
         assert_eq!(saved["installed"]["cowplay"], "0.3.14-r16");
         assert_eq!(source(&p).unwrap().repository, "example/cowplay");
@@ -1719,11 +1765,42 @@ esac
         write(&p.jobs().join("active"), j.id.as_bytes()).unwrap();
         assert!(cli_at(&p, "set_url", &json!({"url":""})).await.is_err());
         release_active(&p, &j).unwrap();
-        let reset = cli_at(&p, "set_url", &json!({"url":""})).await.unwrap();
+        let reset = cli_at(&p, "set_url", &json!({"url":"github.com"})).await.unwrap();
         assert_eq!(reset["update_url"], Value::Null);
         assert_eq!(reset["phase"], "superseded");
         assert!(cli_at(&p, "apply", &json!({"id":j.id})).await.is_err());
         assert_eq!(source(&p).unwrap().update_url, None);
+    }
+
+    #[test]
+    fn update_hosts_resolve_github_cloudflare_and_custom_mirrors() {
+        for host in ["", "github.com", "GITHUB.COM", "www.github.com", "api.github.com:443", "https://github.com/"] {
+            assert_eq!(update_url_from_host(host, None).unwrap(), None, "{host}");
+        }
+        for (host, expected) in [
+            ("cowplay.account.workers.dev", "https://cowplay.account.workers.dev/cowplay/api/latest.json"),
+            ("cowplay.pages.dev", "https://cowplay.pages.dev/cowplay/api/latest.json"),
+            ("updates.example.test", "https://updates.example.test/cowplay/api/latest.json"),
+            ("198.51.100.7:10443", "https://198.51.100.7:10443/cowplay/api/latest.json"),
+            ("[2001:db8::7]:10443", "https://[2001:db8::7]:10443/cowplay/api/latest.json"),
+            ("2001:db8::7", "https://[2001:db8::7]/cowplay/api/latest.json"),
+            ("https://updates.example.test/legacy/current.json", "https://updates.example.test/legacy/current.json"),
+        ] {
+            assert_eq!(update_url_from_host(host, None).unwrap().as_deref(), Some(expected), "{host}");
+        }
+        for invalid in [
+            "github.com:10443", "http://updates.example.test", "user@updates.example.test",
+            "updates.example.test/path", "updates.example.test?query", "updates.example.test#fragment",
+        ] {
+            assert!(update_url_from_host(invalid, None).is_err(), "{invalid}");
+        }
+        let legacy = "https://legacy.example.test/alternate/current.json";
+        for same_host in ["LEGACY.EXAMPLE.TEST", "legacy.example.test:443", "https://legacy.example.test/"] {
+            assert_eq!(update_url_from_host(same_host, Some(legacy)).unwrap().as_deref(), Some(legacy));
+        }
+        let explicit = "https://legacy.example.test/new/current.json";
+        assert_eq!(update_url_from_host(explicit, Some(legacy)).unwrap().as_deref(), Some(explicit));
+        assert_eq!(update_url_from_host("github.com", Some(legacy)).unwrap(), None);
     }
 
     #[tokio::test]
@@ -1795,7 +1872,7 @@ esac
             }
         });
         let client = client_with_roots(roots, true).unwrap();
-        j.source.update_url = Some(format!("{origin}/cowplay/api/latest.json"));
+        j.source.update_url = update_url_from_host(origin.trim_start_matches("https://"), None).unwrap();
         j.tag.clear();
         j.channel = Channel::Dev;
         check_release(&p, &mut j, &client).await.unwrap();

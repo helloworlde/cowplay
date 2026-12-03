@@ -34,7 +34,17 @@ async function rpc(m){if(m.method==='list')return {jsonrpc:'2.0',id:m.id,result:
  if(method==='update_status')r={...updateState};
  if(method==='update_set_url'){
   if(updateState.locked)r={error:'已有更新任务'};
-  else{updateState={...updateState,update_url:args.url||null,phase:'superseded',message:'更新地址已修改；请重新检查版本'};r={...updateState};}
+  else{
+   const host=args.url.trim();
+   const endpoint=host?new URL(host.includes('://')?host:'https://'+host):null;
+   let updateUrl=null;
+   if(endpoint&&(!['github.com','www.github.com','api.github.com'].includes(endpoint.host)||endpoint.pathname!=='/')){
+    if(endpoint.pathname==='/')endpoint.pathname='/cowplay/api/latest.json';
+    updateUrl=endpoint.href;
+   }
+   updateState={...updateState,update_url:updateUrl,phase:'superseded',message:'更新主机已修改，请重新检查版本'};
+   r={...updateState};
+  }
  }
  if(method==='update_check'){updateState={...updateState,id:'synthetic-release-'+(++updateSequence),phase:'ready',version:'0.3.15-r0',arch:'aarch64_generic',tag:args.tag||'v0.3.15',channel:args.channel||'stable',candidate_url:args.tag?null:updateState.update_url,message:'发布清单签名已验证；安装前仍须下载并验证两个 APK',locked:false};r={...updateState};}
  if(method==='update_apply'){if(args.id!==updateState.id)r={error:'任务已变化'};else{updateState={...updateState,phase:'installing',locked:true,message:'正在安装两个软件包；请勿断电或操作服务'};r={...updateState};}}
