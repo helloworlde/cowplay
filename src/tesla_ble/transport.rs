@@ -262,25 +262,48 @@ impl Link {
         let chunks = Frames::chunks(message, 20)?;
         if *stop.borrow() { return Err("Tesla BLE write cancelled".into()); }
         if !self.can_reuse() { return Err("Tesla BLE incomplete frame before write".into()); }
-        before_write()?;
-        self.write_complete.store(false, std::sync::atomic::Ordering::Release);
-        for bytes in chunks {
+        for (index, bytes) in chunks.into_iter().enumerate() {
             if *stop.borrow() {
                 return Err("Tesla BLE write cancelled".into());
             }
             let options = HashMap::from([("type", Value::from("request"))]);
             let args = (bytes, options);
-            tokio::select! {biased;_=stop.changed()=>return Err("Tesla BLE write cancelled".into()),r=async { sending(); tx.call::<_,_,()>("WriteValue",&args).await }=>r?}
+            tokio::select! { biased;
+                _ = stop.changed() => return Err("Tesla BLE write cancelled".into()),
+                result = async {
+                    before_write()?;
+                    if index == 0 {
+                        self.write_complete.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    sending();
+                    tx.call::<_, _, ()>("WriteValue", &args).await?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+                } => result?,
+            }
         }
         self.write_complete.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
     pub async fn receive(&mut self, stop: &mut watch::Receiver<bool>) -> Result<Vec<u8>> {
+        self.receive_until_paused(stop, || false).await?
+            .ok_or_else(|| "Tesla BLE read cancelled".into())
+    }
+    pub(super) async fn receive_until_paused(
+        &mut self,
+        stop: &mut watch::Receiver<bool>,
+        handoff: impl Fn() -> bool,
+    ) -> Result<Option<Vec<u8>>> {
         loop {
-            if let Some(packet) = self.ready.pop_front() {
-                return Ok(packet);
+            let stopped = *stop.borrow() || stop.has_changed().is_err();
+            if stopped {
+                if !handoff() || self.frames.is_idle() { return Ok(None); }
+            } else if let Some(packet) = self.ready.pop_front() {
+                return Ok(Some(packet));
             }
-            let message = tokio::select! {biased;_=stop.changed()=>return Err("Tesla BLE read cancelled".into()),m=next(&mut self.signals)=>m};
+            let message = tokio::select! { biased;
+                _ = stop.changed(), if !stopped => continue,
+                message = next(&mut self.signals) => message,
+            };
             let message = message.ok_or("Tesla BLE stream ended")??;
             let header = message.header();
             if header.interface().map(|s| s.as_str()) != Some("org.freedesktop.DBus.Properties")
@@ -351,6 +374,23 @@ impl Link {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+    #[tokio::test]
+    async fn retirement_stops_remaining_command_fragments() {
+        let (_server, bus, remote) = super::super::gatt::tests::fixture().await;
+        let (_stop, mut stop) = watch::channel(false);
+        let mut link = Link::using_bus(bus, ":1.42".into(), "S0000000000000000C", &mut stop)
+            .await.unwrap();
+        let (phone, generation) = watch::channel(true);
+        let result = link.send_checked(&[7; 67], &mut stop, &|| {
+            if f50_server::vehicle::current_phone(&generation) { Ok(()) }
+            else { Err("test phone retired".into()) }
+        }, &|| { phone.send_replace(false); }).await;
+        assert_eq!(result.unwrap_err().to_string(), "test phone retired");
+        assert_eq!(remote.writes.lock().unwrap().len(), 1);
+        assert!(!link.can_reuse(), "a partially sent command requires cleanup");
+        link.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn actual_gatt_transport_discovers_writes_receives_and_releases_its_target() {
         let (_server, bus, remote) = super::super::gatt::tests::fixture().await;

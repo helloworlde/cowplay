@@ -56,7 +56,7 @@ impl VehicleState {
         let mut changed = Vec::new();
         for (iid, value) in fields {
             // Retain the control's selection when telemetry expires. Actual climate
-            // remains unknown in the Feed; live_climate_write still requires it.
+            // remains unknown in the Feed.
             let value = if [HVAC_ON,MAX_DEFROST,519,533,520,534].contains(&iid) {
                 value.or_else(|| if new_vehicle {Some(match iid {HVAC_ON|MAX_DEFROST=>Value::Bool(false),519|533=>Value::Bool(true),_=>Value::Real(21.0)})} else {self.values.get(&iid).cloned()})
             } else { value };
@@ -85,10 +85,7 @@ impl VehicleState {
         }
         update_notify(changed).into_iter().collect()
     }
-    pub fn live_climate_write(
-        message: &[u8],
-        current: Option<&ClimateState>,
-    ) -> Option<(Option<i64>, Result<ClimateCommand, ()>, bool, [bool; 2])> {
+    pub fn live_climate_write(message: &[u8]) -> Option<(Option<i64>, Result<ClimateCommand, ()>)> {
         let request = live_request(message)?;
         if request.get("command").and_then(Value::as_str) != Some("writeRequest") {
             return None;
@@ -109,7 +106,6 @@ impl VehicleState {
             {
                 return Err(());
             }
-            let current = current.ok_or(())?;
             if written.len() == 1 && written[0].0.as_int() == Some(HVAC_ON) {
                 let Value::Bool(on) = written[0].1 else {
                     return Err(());
@@ -118,56 +114,30 @@ impl VehicleState {
             }
             if written.len() == 1 && written[0].0.as_int() == Some(MAX_DEFROST) {
                 let Value::Bool(on) = written[0].1 else { return Err(()) };
-                current.defrost_mode.ok_or(())?;
                 return Ok(ClimateCommand::MaxDefrost { on });
             }
-            let (min, max) = current
-                .min_temp_celsius
-                .zip(current.max_temp_celsius)
-                .filter(|(a, b)| {
-                    a.is_finite() && b.is_finite() && *a >= 0.0 && *b <= 50.0 && a <= b
-                })
-                .ok_or(())?;
-            let (mut driver, mut passenger) =
-                (current.driver_temp_celsius, current.passenger_temp_celsius);
-            let mut seen = BTreeSet::new();
+            let (mut driver, mut passenger) = (None, None);
             for (key, value) in written {
-                let iid = key.as_int().filter(|i| [520, 534].contains(i)).ok_or(())?;
-                if !seen.insert(iid) {
-                    return Err(());
-                }
+                let zone = match key.as_int() {
+                    Some(520) => &mut driver,
+                    Some(534) => &mut passenger,
+                    _ => return Err(()),
+                };
                 let value = match value {
                     Value::Int(v) => *v as f64,
                     Value::Real(v) => *v,
                     _ => return Err(()),
                 };
-                if !value.is_finite() || value < f64::from(min) || value > f64::from(max) {
+                if zone.replace(value as f32).is_some() {
                     return Err(());
                 }
-                let value = value as f32;
-                if iid == 520 {
-                    driver = Some(value);
-                } else {
-                    passenger = Some(value);
-                }
             }
-            let (driver_celsius, passenger_celsius) = driver
-                .zip(passenger)
-                .filter(|(a, b)| {
-                    [*a, *b]
-                        .iter()
-                        .all(|v| v.is_finite() && *v >= min && *v <= max)
-                })
-                .ok_or(())?;
             Ok(ClimateCommand::SetTemperature {
-                driver_celsius,
-                passenger_celsius,
+                driver_celsius: driver,
+                passenger_celsius: passenger,
             })
         })();
-        // Scope follows the requested characteristic even when its current
-        // measurement is absent and command construction fails.
-        let zones = [520, 534].map(|zone| written.iter().any(|(id, _)| id.as_int() == Some(zone)));
-        Some((transaction, command, written.iter().any(|(id,_)| id.as_int()==Some(MAX_DEFROST)), zones))
+        Some((transaction, command))
     }
     pub fn live_climate_response(message: &[u8], success: bool) -> Vec<u8> {
         let request = live_request(message).unwrap();

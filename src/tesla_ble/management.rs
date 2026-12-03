@@ -3,7 +3,7 @@ use super::{
     worker::{self, Config},
 };
 use f50_core::tesla::{ClimateCommand, ClimateState, EnrollmentPermission, Identity};
-use f50_server::vehicle::{ClimateDispatch, ClimateReply, ClimateRequest, Feed, Snapshot, now_ms};
+use f50_server::vehicle::{ClimateDispatch, ClimateReply, ClimateRequest, Feed, Snapshot, current_phone, now_ms};
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
@@ -143,7 +143,21 @@ enum Operation {
     Pair,
     ClimatePair,
     ClimateQuery,
+    ClimateReadback,
     ClimateCommand(ClimateCommand),
+}
+impl Operation {
+    fn uses_driver(self) -> bool {
+        matches!(self, Self::ClimatePair | Self::ClimateQuery | Self::ClimateReadback | Self::ClimateCommand(_))
+    }
+
+    fn background(self) -> bool {
+        matches!(self, Self::Poll | Self::ClimateReadback)
+    }
+
+    fn yields_to_write(self) -> bool {
+        self.background() || self == Self::ClimateQuery
+    }
 }
 struct Active {
     operation: Operation,
@@ -219,7 +233,7 @@ impl Manager {
         let vehicle = self.feed.snapshot();
         let enabled = s.saved.as_ref().is_some_and(|c| c.enabled);
         let mut climate = s.climate.clone();
-        climate.fresh = climate.fresh(now_ms());
+        climate.fresh = vehicle.connected && climate.fresh(now_ms());
         if !climate.fresh && climate.state.is_some() && climate.phase == "ready" {
             climate.phase = "stale";
         }
@@ -296,26 +310,23 @@ impl Manager {
                     )
                     .await
                     .map(|_| Outcome::Done),
-                    Operation::ClimateQuery | Operation::ClimateCommand(_) => {
+                    Operation::ClimateQuery | Operation::ClimateReadback | Operation::ClimateCommand(_) => {
                         let command = match operation {
                             Operation::ClimateCommand(c) => Some(c),
                             _ => None,
                         };
-                        let (sent, acknowledged) = dispatch.map_or((None, None), |dispatch| {
-                            (Some(dispatch.sent), Some(dispatch.acknowledged))
-                        });
-                        super::climate::run_shared(config, cancel, &bus, adapter, command, || {
+                        super::climate::run_shared(config, cancel, command, || {
                             manager.state.lock().unwrap().climate.authorized = true;
                         }, || {
-                            if let Some(command) = command { manager.validate_command(&Command::ClimateCommand(command)).map_err(Into::into) } else { Ok(()) }
+                            if dispatch.as_ref().is_some_and(|dispatch| !current_phone(&dispatch.phone)) {
+                                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+                            }
+                            Ok(())
                         }, || {
                             manager.state.lock().unwrap().climate.last_command_status = "pending";
-                            if let Some(sent) = &sent { sent.store(true, std::sync::atomic::Ordering::Release); }
+                            if let Some(dispatch) = &dispatch { dispatch.sent.store(true, std::sync::atomic::Ordering::Release); }
                         }, || {
                             manager.state.lock().unwrap().climate.last_command_status = "confirmed";
-                            if let Some(acknowledged) = acknowledged { let _ = acknowledged.send(()); }
-                        }, || {
-                            manager.state.lock().unwrap().climate.authorized = false;
                         }, sessions)
                         .await
                         .map(Outcome::ClimateReport)
@@ -367,21 +378,24 @@ impl Manager {
                     } else if result.is_ok() && interrupts { native.take(); }
                     let _ = request.reply.send(result.map(|_| self.status()));
                 }
-                // A native write waits for the in-flight native read and cleanup.
-                request = climate_requests.recv(), if native.is_none() => {
-                    let Some(mut request) = request else { break; };
-                    if active.as_ref().is_some_and(|a| a.operation != Operation::Poll)
-                        || self.native_operation(&request, true).is_none() { request.not_started(); continue; }
+                request = climate_requests.recv(), if active.as_ref().is_none_or(|a| a.operation.yields_to_write()) => {
+                    let Some(mut request) = request else { break };
+                    if !request.valid(self.feed.climate().context)
+                        || self.validate_command(&Command::ClimateCommand(request.command)).is_err() {
+                        request.not_started();
+                        continue;
+                    }
                     if self.handoff_active(&mut active).await.is_err() { request.not_started(); continue; }
-                    let Some(operation) = self.native_operation(&request, true) else {
-                        request.not_started(); self.resume(&mut active, &runner); continue;
-                    };
-                    let dispatch = if matches!(operation, Operation::ClimateCommand(_)) { request.dispatch.take() } else { None };
-                    self.start(operation, &mut active, &runner, dispatch);
+                    if !request.valid(self.feed.climate().context) {
+                        request.not_started();
+                        self.resume(&mut active, &runner);
+                        continue;
+                    }
+                    self.start(Operation::ClimateCommand(request.command), &mut active, &runner, request.dispatch.take());
                     if active.is_some() { native = Some(request); } else { request.not_started(); }
                 }
                 _ = async { match native.as_mut() {
-                    Some(request) => { tokio::select! { _ = request.reply.closed() => {}, _ = request.grant.changed() => {} } },
+                    Some(request) => { tokio::select! { _ = request.reply.closed() => {}, _ = request.phone.changed() => {} } },
                     None => std::future::pending().await,
                 }} => {
                     native.take();
@@ -406,28 +420,34 @@ impl Manager {
                     let operation = active.as_ref().unwrap().operation;
                     if self.stop_active(&mut active).await.is_ok() {
                         if matches!(operation, Operation::Pair) { self.phase("pairing_timeout", "failed"); }
-                        else { self.climate_finished(operation, false, None); self.state.lock().unwrap().climate.error_code = Some("timeout"); self.resume(&mut active, &runner); }
+                        else {
+                            self.climate_finished(operation, Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()));
+                            self.resume(&mut active, &runner);
+                        }
                     }
                     if let Some(request) = native.take() {
-                        if operation == Operation::ClimateQuery && request.command.is_some() { request.not_started(); }
-                        else { self.reply_native(request); }
+                        self.reply_native(request);
                     }
                 }
                 result = async { match active.as_mut() { Some(a) => (&mut a.task).await, None => std::future::pending().await } } => {
                     let operation = active.take().unwrap().operation;
                     let confirmed = result.is_ok();
-                    let _ = self.completed(operation, result);
-                    if let Some(mut request) = native.take() {
-                        if operation == Operation::ClimateQuery && request.command.is_some() {
-                            self.publish_climate();
-                            if let Some(write @ Operation::ClimateCommand(_)) = self.native_operation(&request, false) {
-                                self.start(write, &mut active, &runner, request.dispatch.take());
-                                if active.is_some() { native = Some(request); continue; }
-                            }
-                            request.not_started();
-                        } else { self.reply_native(request); }
+                    let completed = self.completed(operation, result);
+                    let readback = matches!(operation, Operation::ClimateCommand(_)) && completed.is_ok()
+                        && self.state.lock().unwrap().climate.phase == "reading_back";
+                    if let Some(request) = native.take() {
+                        self.reply_native(request);
                     }
-                    if (operation == Operation::Pair && confirmed) || matches!(operation, Operation::ClimatePair | Operation::ClimateQuery | Operation::ClimateCommand(_)) { self.resume(&mut active, &runner); }
+                    if readback && completed.is_ok() && self.sessions.retained() {
+                        self.start(Operation::ClimateReadback, &mut active, &runner, None);
+                    } else if (operation == Operation::Pair && confirmed) || operation.uses_driver() {
+                        if readback {
+                            let mut s = self.state.lock().unwrap();
+                            s.climate.phase = "readback_failed";
+                            s.climate.error_code = Some("vehicle_disconnected");
+                        }
+                        self.resume(&mut active, &runner);
+                    }
                 }
             }
         }
@@ -441,21 +461,17 @@ impl Manager {
     }
     fn publish_climate(&self) {
         let s = self.state.lock().unwrap();
-        let allowed = s.saved.as_ref().is_some_and(|c| c.enabled) && !s.disconnected && !s.cleanup_failed && s.climate.authorized;
-        self.feed.publish_climate(allowed, s.climate.state.clone(), s.climate.received_ms);
+        let driver_ready = s.saved.as_ref().is_some_and(|c| c.enabled) && !s.disconnected && !s.cleanup_failed && s.climate.key_ready;
+        self.feed.publish_climate(driver_ready, s.climate.state, s.climate.received_ms);
     }
     fn reply_native(&self, request: ClimateRequest) {
         self.publish_climate();
         let climate = self.feed.climate();
-        let valid = request.valid(climate.context);
-        let readback = climate.current().is_some();
-        let reply = if request.command.is_none() {
-            ClimateReply::Read(valid && readback)
-        } else if valid {
+        let reply = if request.valid(climate.context) {
             match self.state.lock().unwrap().climate.last_command_status {
                 "not_sent" => ClimateReply::NotSent,
                 "rejected" => ClimateReply::Rejected,
-                "confirmed" => ClimateReply::Confirmed { readback },
+                "confirmed" => ClimateReply::Confirmed,
                 _ => ClimateReply::Unconfirmed,
             }
         } else {
@@ -529,10 +545,7 @@ impl Manager {
             self.feed.status(false, false, "disabled");
             return;
         }
-        let climate = matches!(
-            operation,
-            Operation::ClimatePair | Operation::ClimateQuery | Operation::ClimateCommand(_)
-        );
+        let climate = operation.uses_driver();
         if if climate {
             !s.climate.key_ready
         } else {
@@ -556,9 +569,10 @@ impl Manager {
             s.climate.phase = match operation {
                 Operation::ClimatePair => "pairing",
                 Operation::ClimateQuery => "querying",
+                Operation::ClimateReadback => "reading_back",
                 _ => "command_pending",
             };
-            s.phase = Some(s.climate.phase);
+            if operation != Operation::ClimateReadback { s.phase = Some(s.climate.phase); }
             if operation == Operation::ClimatePair { s.climate.authorized = false; }
             if matches!(operation, Operation::ClimateCommand(_)) {
                 s.climate.last_command_status = "not_sent";
@@ -639,59 +653,51 @@ impl Manager {
             } else {
                 self.phase("pairing_failed", "failed");
             }
-        } else if matches!(
-            operation,
-            Operation::ClimatePair | Operation::ClimateQuery | Operation::ClimateCommand(_)
-        ) {
+        } else if operation.uses_driver() {
             let (result, cleanup_failed) = match result {
-                Ok(Outcome::ClimateReport(report)) => (report.result.map(Some), report.cleanup_failed),
+                Ok(Outcome::ClimateReport(report)) => (report.result, report.cleanup_failed),
                 #[cfg(test)]
-                Ok(Outcome::Climate(state)) => (Ok(Some(super::climate::Reading {
-                    state, authorization_lost: false, error_code: None, vehicle_fault: None, reusable: false,
-                })), false),
+                Ok(Outcome::Climate(state)) => (Ok(state), false),
                 Ok(Outcome::Done) => (Ok(None), false),
                 Err(error) => (Err(error), false),
             };
-            let success = result.is_ok();
-            {
-                let mut s = self.state.lock().unwrap();
-                if let Err(error) = &result {
-                    let (code, fault) = super::climate::failure_reason(error.as_ref());
-                    s.climate.error_code = Some(code);
-                    s.climate.vehicle_fault = fault;
-                    let rejected = matches!(error.downcast_ref::<f50_core::tesla::Error>(),
-                        Some(f50_core::tesla::Error::Rejected | f50_core::tesla::Error::NotAuthorized))
-                        || fault.is_some_and(|n| n != 0 && n != 25);
-                    if matches!(operation, Operation::ClimateCommand(_)) && rejected && s.climate.last_command_status == "pending" {
-                        s.climate.last_command_status = "rejected";
-                    }
-                } else if let Ok(Some(report)) = &result {
-                    s.climate.error_code = report.error_code;
-                    s.climate.vehicle_fault = report.vehicle_fault;
-                }
-            }
-            let result_privilege_denied = result.as_ref().err().is_some_and(|e| e.downcast_ref::<f50_core::tesla::Error>() == Some(&f50_core::tesla::Error::VehicleFault(7)));
-            let authorization_lost = match &result {
-                Ok(Some(report)) => report.authorization_lost,
-                Err(error) => matches!(error.downcast_ref::<f50_core::tesla::Error>(), Some(f50_core::tesla::Error::NotAuthorized | f50_core::tesla::Error::Authentication)),
-                _ => false,
-            };
-            let reading = result.ok().flatten().and_then(|report| report.state);
-            self.climate_finished(operation, success, reading);
-            if result_privilege_denied { self.state.lock().unwrap().climate.phase = "insufficient_privileges"; }
-            if authorization_lost { self.state.lock().unwrap().climate.authorized = false; }
+            self.climate_finished(operation, result);
             if cleanup_failed { return self.cleanup_error(); }
         } else if self.feed.snapshot().phase == "connecting" {
             self.phase("configuration_error", "idle");
         }
         Ok(())
     }
-    fn climate_finished(&self, operation: Operation, success: bool, reading: Option<ClimateState>) {
+    fn climate_finished(&self, operation: Operation, result: Result<Option<ClimateState>>) {
+        use f50_core::tesla::Error as ProtocolError;
         let mut s = self.state.lock().unwrap();
         s.deadline = None;
+        let success = result.is_ok();
         s.climate.phase = if success { "ready" } else { "failed" };
-        if success {
+        if let Err(error) = &result {
+            let (code, fault) = super::climate::failure_reason(error.as_ref());
+            s.climate.error_code = Some(code);
+            s.climate.vehicle_fault = fault;
+            let protocol = error.downcast_ref::<ProtocolError>();
+            if matches!(protocol, Some(ProtocolError::NotAuthorized | ProtocolError::Authentication)) {
+                s.climate.authorized = false;
+            }
+            if operation == Operation::ClimateReadback {
+                s.climate.phase = "readback_failed";
+            } else if fault == Some(7) {
+                s.climate.phase = "insufficient_privileges";
+            } else if operation == Operation::ClimateQuery {
+                s.climate.phase = "query_failed";
+            }
+            let rejected = matches!(protocol, Some(ProtocolError::Rejected | ProtocolError::NotAuthorized))
+                || fault.is_some_and(|n| n != 0 && n != 25);
+            if matches!(operation, Operation::ClimateCommand(_)) && rejected && s.climate.last_command_status == "pending" {
+                s.climate.last_command_status = "rejected";
+            }
+        } else {
             s.climate.authorized = true;
+            s.climate.error_code = None;
+            s.climate.vehicle_fault = None;
         }
         match operation {
             Operation::ClimatePair => {
@@ -702,20 +708,18 @@ impl Manager {
                 s.climate.last_command_status = if success || s.climate.last_command_status == "confirmed" { "confirmed" }
                     else if matches!(s.climate.last_command_status, "not_sent" | "rejected") { s.climate.last_command_status }
                     else { "unconfirmed" };
-                if success {
-                    if let Some(state) = reading { s.climate.state = Some(state); s.climate.received_ms = Some(now_ms()); }
-                    else { s.climate.clear_reading(); s.climate.phase = "readback_failed"; }
-                } else { s.climate.clear_reading(); }
             }
-            Operation::ClimateQuery => {
-                if let Some(state) = reading {
-                    s.climate.state = Some(state);
-                    s.climate.received_ms = Some(now_ms());
-                } else {
-                    s.climate.clear_reading();
-                }
+            Operation::ClimateQuery | Operation::ClimateReadback => {}
+            _ => return,
+        }
+        if let Ok(Some(state)) = result {
+            s.climate.state = Some(state);
+            s.climate.received_ms = Some(now_ms());
+        } else if operation != Operation::ClimatePair {
+            s.climate.clear_reading();
+            if success && matches!(operation, Operation::ClimateCommand(_)) {
+                s.climate.phase = "reading_back";
             }
-            _ => {}
         }
     }
     fn resume(
@@ -758,24 +762,26 @@ impl Manager {
                 && current.saved.as_ref().is_some_and(|s| fingerprint(&s.private_key).ok() == current.fingerprint)
                 && climate_status(current.saved.as_ref()).public_key_fingerprint == current.climate.public_key_fingerprint
         } else { false };
-        if same_configuration && operation == Some(Operation::Poll) {
+        if same_configuration && operation.is_some_and(Operation::background) {
             let vehicle = self.feed.snapshot();
             if vehicle.connected || matches!(vehicle.phase, "connecting" | "authorizing") { return Ok(()); }
         }
         if matches!(command, Command::Cancel) && !operation.is_some_and(|o| o != Operation::Poll) {
             return Ok(());
         }
-        if matches!(
-            command,
-            Command::ClimatePair | Command::ClimateQuery | Command::ClimateCommand(_)
-        ) && operation.is_some_and(|o| o != Operation::Poll)
-        {
+        let writing = matches!(command, Command::ClimateCommand(_));
+        let uses_link = writing || matches!(command, Command::ClimateQuery);
+        if (uses_link || matches!(command, Command::ClimatePair))
+            && operation.is_some_and(|op| !(op.background() || writing && op.yields_to_write())) {
             return Err("Tesla任务正在进行；请等待完成或先取消".into());
         }
         self.validate_command(&command)?;
-        if matches!(command, Command::ClimateQuery | Command::ClimateCommand(_)) && operation == Some(Operation::Poll) { self.handoff_active(active).await?; }
-        else { self.stop_active(active).await?; }
-        if !matches!(command, Command::ClimateQuery | Command::ClimateCommand(_)) { self.close_session().await?; }
+        if uses_link {
+            self.handoff_active(active).await?;
+        } else {
+            self.stop_active(active).await?;
+            self.close_session().await?;
+        }
         if matches!(command, Command::Configure { .. } | Command::Connect | Command::Disconnect | Command::Pair | Command::Cancel | Command::ClimatePair) {
             self.feed.reset_climate();
         }
@@ -936,39 +942,6 @@ impl Manager {
         }
         Ok(())
     }
-    fn native_operation(&self, request: &ClimateRequest, allow_refresh: bool) -> Option<Operation> {
-        let climate = self.feed.climate();
-        if !request.authorized_for(&climate) || self.state.lock().unwrap().disconnected { return None; }
-        let command = if allow_refresh && climate.current().is_none()
-            && matches!(request.command, Some(ClimateCommand::SetTemperature { .. }))
-        {
-            Command::ClimateQuery
-        } else {
-            self.native_command(request).ok()?
-        };
-        self.validate_command(&command).ok()?;
-        match command {
-            Command::ClimateQuery => Some(Operation::ClimateQuery),
-            Command::ClimateCommand(command) => Some(Operation::ClimateCommand(command)),
-            _ => None,
-        }
-    }
-    fn native_command(&self, request: &ClimateRequest) -> std::result::Result<Command, String> {
-        let Some(mut command) = request.command else { return Ok(Command::ClimateQuery); };
-        if let ClimateCommand::SetTemperature { driver_celsius, passenger_celsius } = &mut command {
-            let climate = self.feed.climate();
-            let snapshot = self.feed.snapshot();
-            let current = climate.current().and_then(|_| climate.displayed(&snapshot))
-                .ok_or("空调数据未确认新鲜；请先刷新车辆数据")?;
-            if !request.temperature_zones[0] {
-                *driver_celsius = current.driver_temp_celsius.ok_or("驾驶位温度未知；请先刷新空调数据")?;
-            }
-            if !request.temperature_zones[1] {
-                *passenger_celsius = current.passenger_temp_celsius.ok_or("副驾温度未知；请先刷新空调数据")?;
-            }
-        }
-        Ok(Command::ClimateCommand(command))
-    }
     fn validate_command(&self, command: &Command) -> std::result::Result<(), String> {
         if !matches!(
             command,
@@ -986,36 +959,11 @@ impl Manager {
         if !matches!(command, Command::ClimatePair) && !s.climate.key_ready {
             return Err("请先显式申请空调所需的Driver权限".into());
         }
-        if let Command::ClimateCommand(command) = command {
-            if !s.climate.authorized {
-                return Err("请先刷新空调数据验证Driver授权".into());
-            }
-            if matches!(command, ClimateCommand::MaxDefrost { .. }) && (!s.climate.fresh(now_ms()) || s.climate.state.as_ref().and_then(|s|s.defrost_mode).is_none()) {
-                return Err("最大除霜状态未知或已过期；请先刷新车辆数据".into());
-            }
-            if let ClimateCommand::SetTemperature {
-                driver_celsius,
-                passenger_celsius,
-            } = command
-            {
-                let bounds = s
-                    .climate
-                    .state
-                    .as_ref()
-                    .and_then(|c| c.min_temp_celsius.zip(c.max_temp_celsius));
-                if !s.climate.fresh(now_ms()) {
-                    return Err("空调数据未确认新鲜；请先刷新车辆数据".into());
-                }
-                let (min, max) = bounds
-                    .filter(|(min, max)| min.is_finite() && max.is_finite() && min <= max)
-                    .ok_or("车辆温度范围未知；请先刷新空调数据")?;
-                if [*driver_celsius, *passenger_celsius]
-                    .iter()
-                    .any(|t| !t.is_finite() || !(0.0..=50.0).contains(t) || *t < min || *t > max)
-                {
-                    return Err("温度超出车辆当前支持的范围".into());
-                }
-            }
+        if !matches!(command, Command::ClimatePair) && (s.disconnected || !self.feed.snapshot().connected) {
+            return Err(match command {
+                Command::ClimateQuery => "车辆未连接，无法读取空调状态",
+                _ => "车辆未连接，空调命令未发送",
+            }.into());
         }
         Ok(())
     }

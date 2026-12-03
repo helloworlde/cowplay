@@ -4,18 +4,18 @@ use std::sync::{Arc, Mutex, atomic::AtomicBool};
 use tokio::sync::{mpsc, oneshot, watch};
 mod readings;
 pub use readings::{DisplayReading,FIELDS,GROUPS};
+pub(crate) const CLIMATE_QUEUE_CAPACITY: usize = 8;
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct ClimateSnapshot {
     pub context: u64,
-    pub authorization_epoch: u64,
-    pub authorized: bool,
+    pub driver_ready: bool,
     pub state: Option<ClimateState>,
     pub received_ms: Option<u64>,
 }
 impl ClimateSnapshot {
     pub fn current(&self) -> Option<&ClimateState> {
-        self.state.as_ref().filter(|s| self.authorized && self.received_ms.is_some_and(|at| s.fresh(at, now_ms())))
+        self.state.as_ref().filter(|s| self.received_ms.is_some_and(|at| s.fresh(at, now_ms())))
     }
     pub fn displayed<'a>(&'a self, snapshot: &'a Snapshot) -> Option<&'a ClimateState> {
         match (snapshot.values.climate.as_ref(), self.current()) {
@@ -26,41 +26,36 @@ impl ClimateSnapshot {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClimateReply {
-    Read(bool),
     NotSent,
     Rejected,
     Unconfirmed,
-    Confirmed { readback: bool },
+    Confirmed,
 }
 pub struct ClimateDispatch {
+    pub phone: watch::Receiver<bool>,
     pub sent: Arc<AtomicBool>,
-    pub acknowledged: oneshot::Sender<()>,
 }
 pub struct ClimateResponse {
     pub reply: oneshot::Receiver<ClimateReply>,
     pub sent: Arc<AtomicBool>,
-    pub acknowledged: Option<oneshot::Receiver<()>>,
 }
 pub struct ClimateRequest {
     pub context: u64,
-    authorization_epoch: u64,
-    pub command: Option<ClimateCommand>,
-    pub temperature_zones: [bool; 2],
-    pub grant: watch::Receiver<Option<u64>>,
+    pub command: ClimateCommand,
+    pub phone: watch::Receiver<bool>,
     pub reply: oneshot::Sender<ClimateReply>,
     pub dispatch: Option<ClimateDispatch>,
 }
 impl ClimateRequest {
     pub fn valid(&self, context: u64) -> bool {
-        self.context == context && *self.grant.borrow() == Some(self.context) && !self.grant.has_changed().unwrap_or(true) && !self.reply.is_closed()
-    }
-    pub fn authorized_for(&self, climate: &ClimateSnapshot) -> bool {
-        climate.authorized && self.authorization_epoch == climate.authorization_epoch && self.valid(climate.context)
+        self.context == context && current_phone(&self.phone) && !self.reply.is_closed()
     }
     pub fn not_started(self) {
-        let reply = if self.command.is_some() { ClimateReply::NotSent } else { ClimateReply::Read(false) };
-        let _ = self.reply.send(reply);
+        let _ = self.reply.send(ClimateReply::NotSent);
     }
+}
+pub fn current_phone(phone: &watch::Receiver<bool>) -> bool {
+    *phone.borrow() && matches!(phone.has_changed(), Ok(false))
 }
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Snapshot {
@@ -110,8 +105,7 @@ impl Feed {
         let (changed, _) = watch::channel(snapshot.clone());
         let (retry, _) = watch::channel(0);
         let (climate, _) = watch::channel(ClimateSnapshot::default());
-        // One background read and up to two writes can be admitted before the actor polls.
-        let (climate_requests, climate_receiver) = mpsc::channel(3);
+        let (climate_requests, climate_receiver) = mpsc::channel(CLIMATE_QUEUE_CAPACITY);
         Arc::new(Self {
             state: Mutex::new(State {
                 snapshot,
@@ -127,11 +121,10 @@ impl Feed {
     }
     pub fn climate(&self) -> ClimateSnapshot { self.climate.borrow().clone() }
     pub fn subscribe_climate(&self) -> watch::Receiver<ClimateSnapshot> { self.climate.subscribe() }
-    pub fn publish_climate(&self, authorized: bool, state: Option<ClimateState>, received_ms: Option<u64>) {
+    pub fn publish_climate(&self, driver_ready: bool, state: Option<ClimateState>, received_ms: Option<u64>) {
         self.climate.send_if_modified(|s| {
-            if s.authorized == authorized && s.state == state && s.received_ms == received_ms { return false; }
-            if s.authorized && !authorized { s.authorization_epoch = s.authorization_epoch.wrapping_add(1); }
-            s.authorized = authorized; s.state = state; s.received_ms = received_ms; true
+            if s.driver_ready == driver_ready && s.state == state && s.received_ms == received_ms { return false; }
+            s.driver_ready = driver_ready; s.state = state; s.received_ms = received_ms; true
         });
         if let Some((value,at))=state.zip(received_ms) {
             self.modify(|s|s.snapshot.remember_climate(f50_core::vehicle::Reading {value,received_ms:at,sample_received_ms:at,sampled_ms:value.sampled_ms,sampled_time_trusted:value.sampled_ms.is_some()}));
@@ -141,17 +134,13 @@ impl Feed {
         self.climate.send_modify(|s| *s = ClimateSnapshot { context: s.context.wrapping_add(1), ..Default::default() });
     }
     pub fn take_climate_requests(&self) -> Option<mpsc::Receiver<ClimateRequest>> { self.climate_receiver.lock().unwrap().take() }
-    pub fn request_climate(&self, expected: &ClimateSnapshot, command: Option<ClimateCommand>, grant: watch::Receiver<Option<u64>>, temperature_zones: [bool; 2]) -> Option<ClimateResponse> {
-        let snapshot = self.climate();
-        if snapshot.context != expected.context || snapshot.authorization_epoch != expected.authorization_epoch
-            || *grant.borrow() != Some(snapshot.context) || grant.has_changed().unwrap_or(true)
-            || !snapshot.authorized || (command.is_some() && snapshot.current().is_none()) { return None; }
+    pub fn request_climate(&self, context: u64, command: ClimateCommand, phone: watch::Receiver<bool>) -> Option<ClimateResponse> {
+        if self.climate.borrow().context != context || !current_phone(&phone) { return None; }
         let (reply, receiver) = oneshot::channel();
-        let (acknowledged, ack) = oneshot::channel();
         let sent = Arc::new(AtomicBool::new(false));
-        let dispatch = command.map(|_| ClimateDispatch { sent: sent.clone(), acknowledged });
-        self.climate_requests.try_send(ClimateRequest { context: snapshot.context, authorization_epoch: snapshot.authorization_epoch, command, temperature_zones, grant, reply, dispatch }).ok()?;
-        Some(ClimateResponse { reply: receiver, sent, acknowledged: command.map(|_| ack) })
+        let dispatch = Some(ClimateDispatch { phone: phone.clone(), sent: sent.clone() });
+        self.climate_requests.try_send(ClimateRequest { context, command, phone, reply, dispatch }).ok()?;
+        Some(ClimateResponse { reply: receiver, sent })
     }
     pub fn snapshot(&self) -> Snapshot {
         self.tick();
@@ -291,7 +280,8 @@ mod tests {
         let now=now_ms();
         let climate = f50_core::vehicle::ClimateState {inside_temp_celsius:Some(24.0),sampled_ms:Some(now),..Default::default()};
         feed.apply(Update::Climate(f50_core::vehicle::Reading { value:climate,received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true }));
-        assert!(feed.snapshot().values.climate.is_some());assert!(!feed.climate().authorized);
+        assert!(feed.snapshot().values.climate.is_some());
+        assert!(!feed.climate().driver_ready);
         assert_eq!(feed.snapshot().values.soc_pct, Some(68.0));
         feed.status(true, false, "disconnected");
         feed.status(true, true, "authorizing");

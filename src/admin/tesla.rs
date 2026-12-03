@@ -10,9 +10,6 @@ struct Configure {
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UltraControl { enabled: bool, session: u64, context: u64, #[serde(default)] max_defrost: bool }
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ClimateRequest {
     action: String,
     on: Option<bool>,
@@ -38,11 +35,6 @@ fn status(a: &Admin, status: crate::tesla_ble::management::Status) -> Result<Val
 pub(crate) async fn dispatch(a: &Admin, method: &str, args: &Value) -> Result<Value, String> {
     let command = match method {
         "tesla_status" => return status(a, a.tesla.status()),
-        "tesla_ultra_control" => {
-            let request: UltraControl = serde_json::from_value(args.clone()).map_err(|_| "原生空调授权需要有效的 enabled、session、context 和可选 max_defrost".to_owned())?;
-            a.hub.set_ultra_climate_scope(request.enabled, request.session, request.context, request.max_defrost).map_err(str::to_owned)?;
-            return status(a, a.tesla.status());
-        }
         "tesla_configure" => {
             let config: Configure = serde_json::from_value(args.clone())
                 .map_err(|_| "Tesla配置仅接受VIN和enabled".to_owned())?;
@@ -68,13 +60,15 @@ pub(crate) async fn dispatch(a: &Admin, method: &str, args: &Value) -> Result<Va
                 c.passenger_celsius,
             ) {
                 ("power", Some(on), None, None) => ClimateCommand::Power { on },
-                ("temperature", None, Some(driver_celsius), Some(passenger_celsius)) => {
+                ("temperature", None, driver_celsius, passenger_celsius)
+                    if driver_celsius.is_some() || passenger_celsius.is_some() =>
+                {
                     ClimateCommand::SetTemperature {
                         driver_celsius,
                         passenger_celsius,
                     }
                 }
-                _ => return Err("空调仅支持开关或驾驶/副驾温度".into()),
+                _ => return Err("请提供空调开关或至少一个目标温度".into()),
             };
             return status(a, a.tesla.climate_command(command, c.expected_vin).await?);
         }
@@ -94,6 +88,8 @@ mod tests {
         for args in [
             serde_json::json!({"action":"power","on":true}),
             serde_json::json!({"action":"temperature","driver_celsius":23,"passenger_celsius":24}),
+            serde_json::json!({"action":"temperature","driver_celsius":23}),
+            serde_json::json!({"action":"temperature","passenger_celsius":24}),
         ] {
             assert!(serde_json::from_value::<ClimateRequest>(args.clone()).is_ok());
             let mut targeted = args;
@@ -104,14 +100,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_native_consent_does_not_expand_to_maximum_defrost() {
-        let legacy=serde_json::json!({"enabled":true,"session":7,"context":3});
-        assert!(!serde_json::from_value::<UltraControl>(legacy.clone()).unwrap().max_defrost);
-        let mut expanded=legacy;expanded["max_defrost"]=serde_json::json!(true);
-        assert!(serde_json::from_value::<UltraControl>(expanded.clone()).unwrap().max_defrost);
-        expanded["max_defrost"]=serde_json::json!(1);
-        assert!(serde_json::from_value::<UltraControl>(expanded).is_err());
-        assert!(serde_json::from_value::<UltraControl>(serde_json::json!({"enabled":true,"session":7,"context":3,"all_controls":true})).is_err());
-    }
 }

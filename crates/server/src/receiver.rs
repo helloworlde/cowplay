@@ -657,7 +657,7 @@ async fn connection(
     hub.set_ultra_probe(probe.as_ref());
     let mut probe_tasks = std::collections::BTreeMap::<u8, tokio::task::AbortHandle>::new();
     if probe.is_some() {
-        crate::diag::diag().event("info", "ultra", "Ultra只读车辆数据；缺失或过期读数不可用");
+        crate::diag::diag().event("info", "ultra", "Ultra车辆数据与空调控制已启用");
     }
     let mut audio_tasks = std::collections::BTreeMap::<u8, tokio::task::AbortHandle>::new();
     let mut audio_ids = std::collections::HashSet::new();
@@ -1281,6 +1281,7 @@ async fn connection(
     }}=>result,
     };
     // Switching completes only after every old media socket/task has released ownership.
+    if let Some(probe) = &probe { probe.retire(); }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     result

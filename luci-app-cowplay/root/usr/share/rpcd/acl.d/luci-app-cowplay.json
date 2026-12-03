@@ -62,7 +62,6 @@
           "tesla_climate_pair",
           "tesla_climate_query",
           "tesla_climate_command",
-          "tesla_ultra_control",
           "update_check",
           "update_apply",
           "update_acknowledge"

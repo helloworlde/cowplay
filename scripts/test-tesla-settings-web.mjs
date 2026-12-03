@@ -65,7 +65,7 @@ try{
  await b.wait(()=>b.evaluate("document.querySelector('#tesla-settings').dataset.panel==='vehicle'"),'successful pairing automatically opens vehicle management without a transient success phase');
  await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-0').textContent.includes('68')"),'automatic vehicle readings rendered');
  for(const [id,value] of [[6,'12345.6'],[7,'97.4'],[8,'-23.0'],[9,'D'],[10,'24.5'],[11,'-3.5'],[12,'21.0'],[13,'22.0']])assert.ok((await b.evaluate(`document.querySelector('#tesla-reading-${id}').textContent`)).includes(value),'native core reading '+id);
- assert.equal(await b.evaluate("document.querySelector('#tesla-climate-on').disabled&&document.querySelector('#tesla-ultra-allow').disabled"),true,'Monitor temperatures never unlock control');
+ assert.equal(await b.evaluate("document.querySelector('#tesla-climate-on').disabled&&!document.querySelector('#tesla-ultra-allow')"),true,'Monitor temperatures never unlock control');
  for(const key of ['speed_kph','gear','power_kw'])state.vehicle.telemetry[key].sampled_ms=Date.now()-11000;
  state.vehicle.telemetry.climate.sampled_ms=null;await click('#tesla-refresh');
  await b.wait(()=>b.evaluate("document.querySelector('#tesla-reading-7').textContent.includes('过期')&&document.querySelector('#tesla-reading-10').textContent.includes('采样时间未知')"),'stale speed and unknown temperature sample retain values and times');
@@ -95,9 +95,9 @@ try{
  const beforeRoute=calls.filter(x=>x.method==='tesla_disconnect').length;await click('#tesla-disconnect');await b.wait(()=>b.evaluate("!!document.querySelector('.action-confirmation[open]')"),'confirmation before changing native settings');await b.evaluate("location.hash='settings/audio';document.querySelector('.confirmation-accept').click()");await b.wait(()=>b.evaluate("!document.querySelector('.action-confirmation')"),'route clears confirmation');assert.equal(calls.filter(x=>x.method==='tesla_disconnect').length,beforeRoute,'confirm accepted after changing route must issue zero writes');await click('#settings-tab-tesla');await b.wait(()=>b.evaluate("!!document.querySelector('#tesla-panel-controls')"),'return after cancelled confirmation');
  state.climate.key_ready=true;await click('#tesla-panel-controls');await click('#tesla-refresh');await b.wait(()=>b.evaluate("!document.querySelector('#tesla-climate-query').disabled"),'native climate controls');await click('#tesla-climate-query');await b.wait(()=>b.evaluate("document.querySelector('#tesla-climate-values').textContent.includes('21.0')"),'climate reading');await shot('03-tesla-controls-1254x784');
  await input('#tesla-climate-driver','22.5');await click('#tesla-refresh');await b.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');assert.equal(await b.evaluate("document.querySelector('#tesla-climate-driver').value"),'22.5','poll preserves the target-temperature draft');
- await click('#tesla-climate-temperature');await confirm();
+ await click('#tesla-climate-temperature');
  await b.wait(()=>calls.some(call=>call.method==='tesla_climate_command'),'manual target temperatures sent');
- assert.deepEqual(calls.filter(call=>call.method==='tesla_climate_command').at(-1).args,{action:'temperature',driver_celsius:22.5,passenger_celsius:22,expected_vin:state.vin});
+ assert.deepEqual(calls.filter(call=>call.method==='tesla_climate_command').at(-1).args,{action:'temperature',driver_celsius:22.5,expected_vin:state.vin});
  assert.equal(await b.evaluate('document.documentElement.scrollWidth<=innerWidth'),true);
  await click('#settings-tab-audio');await b.wait(()=>b.evaluate("document.querySelector('.s-pane h1').textContent==='声音与通话'&&!document.querySelector('#tesla-management')"),'microphone setting beside Tesla');await shot('04-microphone-settings-reference-1254x784');
  const reads=calls.filter(x=>x.method==='tesla_status').length;await new Promise(r=>setTimeout(r,2300));assert.equal(calls.filter(x=>x.method==='tesla_status').length,reads,'leaving Tesla stops its polling');

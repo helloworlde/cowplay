@@ -10,6 +10,7 @@ pub use session::{Client, EnrollmentPermission, Identity};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Malformed,
+    InvalidTemperature,
     Authentication,
     NotAuthorized,
     VehicleFault(u32),

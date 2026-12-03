@@ -110,7 +110,7 @@ fn response_with_status(c: &Client, plain: &[u8], counter: u32, operation: u64, 
 
 #[test]
 fn authenticated_default_success_ack_and_climate_data_follow_official_protobuf_defaults() {
-    for command in [ClimateCommand::Power { on: false }, ClimateCommand::SetTemperature { driver_celsius: 21.5, passenger_celsius: 22.0 }, ClimateCommand::MaxDefrost { on: true }] {
+    for command in [ClimateCommand::Power { on: false }, ClimateCommand::SetTemperature { driver_celsius: Some(21.5), passenger_celsius: Some(22.0) }, ClimateCommand::MaxDefrost { on: true }] {
         for body in [Vec::new(), proto::nested(1, &[])] {
             let mut c = synthetic_session();
             c.climate_command(command).unwrap();

@@ -1,4 +1,5 @@
 use super::*;
+use f50_core::vehicle::ClimateCommand;
 use livi::opack::{self, dict, Value};
 
 fn request(command: &str, values: Value) -> Vec<u8> {
@@ -13,6 +14,11 @@ fn request_id(command: &str, values: Value, transaction: i64) -> Vec<u8> {
             ("values", values),
         ])))),
     ]))
+}
+
+fn write_climate(probe: &Probe, lane: u8, body: &[u8]) -> io::Result<Option<Option<NativePending>>> {
+    let channel = probe.outgoing.lock().unwrap()[&lane].clone();
+    probe.native_write(lane, &channel, body)
 }
 
 fn opened(bytes: &[u8]) -> Value {
@@ -57,7 +63,8 @@ async fn core_monitor_readings_keep_history_and_times_without_granting_control()
         let written=opened(&probe.state.lock().unwrap().handle(Lane::High,&request("writeRequest",Value::Dict(vec![(Value::Int(id),Value::Int(1))])))[0].1);
         assert_eq!(iid(written.get("errors").unwrap(),id),Some(&Value::Int(-6727)));
     }
-    assert!(!feed.climate().authorized);assert!(probe.set_climate_control(true,feed.climate().context).is_err());
+    assert!(!feed.climate().driver_ready);
+    assert_eq!(probe.climate_control()["allowed"], false);
     probe.state.lock().unwrap().handle(Lane::High,&request("registerRequest",Value::Array(ids.map(Value::Int).to_vec())));
     feed.read_failed(f50_core::vehicle::Category::Drive,true);feed.read_failed(f50_core::vehicle::Category::Climate,true);probe.refresh().unwrap();
     let mut invalidated=Vec::new();while let Ok(message)=outgoing.try_recv(){let value=opened(&message);if let Some(v)=value.get("values").and_then(Value::as_dict){invalidated.extend(v.iter().cloned());}}
@@ -70,6 +77,7 @@ async fn core_monitor_readings_keep_history_and_times_without_granting_control()
 }
 
 fn climate_reading(feed: &feed::Feed) {
+    feed.status(true, true, "reading");
     let now = feed::now_ms();
     feed.publish_climate(true, Some(f50_core::vehicle::ClimateState {
         hvac_on: Some(false), driver_temp_celsius: Some(21.0), passenger_temp_celsius: Some(22.0),
@@ -129,7 +137,7 @@ async fn stale_tire_pressure_remains_readable_without_false_active_sensor_notifi
 }
 
 #[tokio::test]
-async fn native_single_zone_write_keeps_the_other_zone_from_the_same_fresh_measurement_shown() {
+async fn native_single_zone_write_leaves_the_other_zone_unspecified() {
     use f50_core::vehicle::{ClimateCommand,ClimateState,Reading,Update};
     let feed=feed::Feed::new();feed.status(true,true,"reading");
     let now=feed::now_ms();
@@ -139,13 +147,11 @@ async fn native_single_zone_write_keeps_the_other_zone_from_the_same_fresh_measu
     feed.apply(Update::Climate(Reading{value:monitor,received_ms:now,sample_received_ms:now,sampled_ms:Some(now),sampled_time_trusted:true}));
     let mut requests=feed.take_climate_requests().unwrap();let probe=Probe::with_feed(feed.clone());
     let (sender,_outgoing)=mpsc::channel(16);probe.outgoing.lock().unwrap().insert(0,sender);
-    probe.set_climate_control(true,feed.climate().context).unwrap();
     let response=opened(&probe.state.lock().unwrap().handle(Lane::High,&request("readRequest",Value::Array(vec![Value::Int(534)])))[0].1);
     assert_eq!(iid(response.get("values").unwrap(),534),Some(&Value::Real(25.0)));
-    let pending=probe.native_write(0,&request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.0))]))).unwrap().unwrap().unwrap();
+    let pending=write_climate(&probe, 0,&request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.0))]))).unwrap().unwrap().unwrap();
     let command=requests.try_recv().unwrap();
-    assert_eq!(command.temperature_zones,[true,false]);
-    assert_eq!(command.command,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:25.0}),"an unchanged zone must not be restored to an older Driver reading");
+    assert_eq!(command.command,ClimateCommand::SetTemperature{driver_celsius:Some(23.0),passenger_celsius:None},"the write must leave the unwritten zone to the vehicle");
     drop(pending);
 }
 
@@ -169,11 +175,10 @@ fn climate_characteristic(description: &Value, id: i64) -> &Value {
 async fn native_maximum_defrost_uses_official_control_while_fan_auto_and_windows_stay_read_only() {
     use f50_core::vehicle::{ClimateState,ClimateCommand,DefrostMode};
     for (mode,on) in [(Some(DefrostMode::Normal),true),(Some(DefrostMode::Max),false),(None,true)] {
-        let feed=feed::Feed::new();let now=feed::now_ms();
+        let feed=feed::Feed::new();feed.status(true,true,"reading");let now=feed::now_ms();
         let measured=ClimateState{sampled_ms:Some(now),fan_level:Some(3),auto_on:Some(true),front_defroster_on:Some(true),rear_defroster_on:Some(false),defrost_mode:mode,..Default::default()};
         feed.publish_climate(true,Some(measured),Some(now));let mut requests=feed.take_climate_requests().unwrap();
         let probe=Probe::with_feed(feed.clone());let (sender,mut outgoing)=mpsc::channel(16);probe.outgoing.lock().unwrap().insert(0,sender);
-        probe.set_climate_scope(true,feed.climate().context,true).unwrap();
         let description=climate_description(&probe);
         for id in [524,525,530,541,545] {assert_eq!(climate_characteristic(&description,id).get("writable"),Some(&Value::Bool(false)));}
         assert_eq!(climate_characteristic(&description,517).get("writable"),Some(&Value::Bool(true)));
@@ -190,8 +195,9 @@ async fn native_maximum_defrost_uses_official_control_while_fan_auto_and_windows
             assert_eq!(iid(unchanged.get("values").unwrap(),525),Some(&Value::Int(3)));
             assert_eq!(iid(unchanged.get("values").unwrap(),530),Some(&Value::Bool(true)),"rejected fan writes must not disable the measured auto state");
         }
-        let pending=probe.native_write(0,&request("writeRequest",Value::Dict(vec![(Value::Int(517),Value::Bool(on))]))).unwrap().unwrap();
-        if mode.is_some() {assert!(pending.is_some());assert_eq!(requests.try_recv().unwrap().command,Some(ClimateCommand::MaxDefrost{on}));} else {assert!(pending.is_none());assert!(requests.try_recv().is_err());}
+        let pending=write_climate(&probe, 0,&request("writeRequest",Value::Dict(vec![(Value::Int(517),Value::Bool(on))]))).unwrap().unwrap();
+        assert!(pending.is_some());
+        assert_eq!(requests.try_recv().unwrap().command, ClimateCommand::MaxDefrost { on });
         drop(pending);
         while outgoing.try_recv().is_ok() {}
         probe.state.lock().unwrap().handle(Lane::High,&request("registerRequest",Value::Array([525,530,541,545].map(Value::Int).to_vec())));
@@ -203,42 +209,43 @@ async fn native_maximum_defrost_uses_official_control_while_fan_auto_and_windows
     }
 }
 
+
 #[tokio::test]
-async fn maximum_defrost_requires_explicit_scope_and_reauthorization_retires_queued_commands() {
-    use f50_core::vehicle::{ClimateCommand,ClimateState,DefrostMode};
-    let feed=feed::Feed::new();let now=feed::now_ms();
-    feed.publish_climate(true,Some(ClimateState{sampled_ms:Some(now),defrost_mode:Some(DefrostMode::Off),..Default::default()}),Some(now));
-    let mut requests=feed.take_climate_requests().unwrap();let probe=Probe::with_feed(feed.clone());
-    let (tx,mut replies)=mpsc::channel(16);probe.outgoing.lock().unwrap().insert(0,tx);
-    let context=feed.climate().context;
-    let write=|id,transaction|request_id("writeRequest",Value::Dict(vec![(Value::Int(id),Value::Bool(true))]),transaction);
-    let max=write(517,42);
-    probe.set_climate_control(true,context).unwrap();
-    assert_eq!(probe.climate_control()["max_defrost_allowed"],false);
-    let old_read=probe.start_native(context,probe.native.subscribe(),None,None,[false;2]).unwrap();
-    let old_request=requests.recv().await.unwrap();
-    probe.set_climate_scope(true,context,true).unwrap();
-    assert!(!old_request.valid(context));
-    old_request.reply.send(ClimateReply::Read(true)).unwrap();probe.native_finished(0,old_read,ClimateReply::Read(true)).unwrap();
-    assert_eq!(probe.climate_control()["max_defrost_allowed"],true,"an old background read cannot revoke a new grant");
-    probe.set_climate_control(true,context).unwrap();
-    assert!(probe.native_write(0,&max).unwrap().unwrap().is_none());
-    assert_eq!(iid(opened(&replies.recv().await.unwrap()).get("errors").unwrap(),517),Some(&Value::Int(-6727)));
-    assert!(requests.try_recv().is_err(),"legacy grants cannot queue maximum defrost");
-    probe.set_climate_scope(true,context,true).unwrap();
-    let pending=probe.native_write(0,&max).unwrap().unwrap().unwrap();let sent=requests.recv().await.unwrap();
-    assert!(sent.valid(context));assert_eq!(sent.command,Some(ClimateCommand::MaxDefrost{on:true}));
-    probe.set_climate_control(true,context).unwrap();
-    assert!(!sent.valid(context),"scope reduction retires already queued commands");
-    sent.reply.send(ClimateReply::Confirmed { readback: true }).unwrap();probe.native_finished(0,pending,ClimateReply::Confirmed { readback: true }).unwrap();
-    assert_eq!(iid(opened(&replies.recv().await.unwrap()).get("errors").unwrap(),517),Some(&Value::Int(-6727)),"late ACK cannot confirm a retired grant");
-    // A prior success cache must also remain subordinate to the current scope.
-    probe.native_replies.lock().unwrap().insert(42,NativeTransaction {context,body:max.clone(),grant:probe.native.subscribe(),original_lane:0,response:Some(VehicleState::live_climate_response(&max,true)),waiters:[None,None]});
-    feed.publish_climate(true,Some(ClimateState{sampled_ms:Some(now),..Default::default()}),Some(now));
-    assert!(probe.native_write(0,&max).unwrap().unwrap().is_none());
-    assert_eq!(iid(opened(&replies.recv().await.unwrap()).get("errors").unwrap(),517),Some(&Value::Int(-6727)));
-    let power=probe.native_write(0,&write(514,43)).unwrap().unwrap().unwrap();
-    assert_eq!(requests.recv().await.unwrap().command,Some(ClimateCommand::Power{on:true}),"legacy power control remains operable");drop(power);
+async fn retired_transport_cannot_write_on_the_replacement_lane() {
+    let feed = feed::Feed::new();
+    climate_reading(&feed);
+    let mut requests = feed.take_climate_requests().unwrap();
+    let probe = Probe::with_feed(feed);
+    let (old, _old_replies) = mpsc::channel(16);
+    let (new, _new_replies) = mpsc::channel(16);
+    probe.outgoing.lock().unwrap().insert(0, new);
+    let body = request("writeRequest", Value::Dict(vec![(Value::Int(517), Value::Bool(true))]));
+    assert!(probe.native_write(0, &old, &body).is_err());
+    assert!(requests.try_recv().is_err());
+    let pending = write_climate(&probe, 0, &body).unwrap().unwrap().unwrap();
+    assert_eq!(requests.try_recv().unwrap().command, ClimateCommand::MaxDefrost { on: true });
+    drop(pending);
+}
+
+#[tokio::test]
+async fn losing_one_lane_does_not_cancel_the_other_lanes_temperature_write() {
+    let feed = feed::Feed::new();
+    climate_reading(&feed);
+    let mut requests = feed.take_climate_requests().unwrap();
+    let probe = Probe::with_feed(feed.clone());
+    let (first, _first_replies) = mpsc::channel(16);
+    let (second, mut second_replies) = mpsc::channel(16);
+    probe.outgoing.lock().unwrap().extend([(0, first.clone()), (1, second)]);
+    let first_lane = Registration { probe: probe.clone(), lane: 0, sender: first };
+    let body = request("writeRequest", Value::Dict(vec![(Value::Int(520), Value::Real(23.5))]));
+    let pending = write_climate(&probe, 1, &body).unwrap().unwrap().unwrap();
+    let sent = requests.try_recv().unwrap();
+    drop(first_lane);
+    assert!(sent.valid(feed.climate().context));
+    let result = ClimateReply::Confirmed;
+    sent.reply.send(result).unwrap();
+    probe.native_finished(1, pending, result).unwrap();
+    assert_eq!(iid(opened(&second_replies.recv().await.unwrap()).get("errors").unwrap(), 520), Some(&Value::Int(0)));
 }
 
 #[test]
@@ -284,26 +291,49 @@ fn offline_climate_panel_has_operable_control_values_without_vehicle_commands() 
 }
 
 #[tokio::test]
-async fn climate_feedback_follows_attempts_and_driver_readiness_not_monitor_connection() {
-    let feed=feed::Feed::new();
-    let mut commands=feed.take_climate_requests().unwrap();
-    let probe=Probe::with_feed(feed.clone());
-    let (sender,mut replies)=mpsc::channel(16);
-    probe.outgoing.lock().unwrap().insert(0,sender);
-    assert_eq!(probe.climate_control()["feedback"]["sequence"],0);
-    let body=request("writeRequest",Value::Dict(vec![(Value::Int(514),Value::Bool(true))]));
-    assert!(probe.native_write(0,&body).unwrap().unwrap().is_none());
-    let response=opened(&replies.recv().await.unwrap());
-    assert_ne!(iid(response.get("errors").unwrap(),514),Some(&Value::Int(0)));
+async fn connected_native_temperature_needs_no_manual_grant_or_climate_read() {
+    let feed = feed::Feed::new();
+    feed.status(true, true, "reading");
+    feed.publish_climate(true, None, None);
+    let mut requests = feed.take_climate_requests().unwrap();
+    let probe = Probe::with_feed(feed);
+    let (sender, _replies) = mpsc::channel(16);
+    probe.outgoing.lock().unwrap().insert(0, sender);
+    let body = request("writeRequest", Value::Dict(vec![(Value::Int(520), Value::Real(23.5))]));
+    let pending = write_climate(&probe, 0, &body).unwrap().unwrap();
+    assert!(pending.is_some(), "connected vehicle with a Driver identity accepts a direct temperature adjustment");
+    assert!(requests.try_recv().is_ok());
+}
+
+
+#[tokio::test]
+async fn climate_feedback_distinguishes_disconnection_from_missing_driver_identity() {
+    let feed = feed::Feed::new();
+    let mut commands = feed.take_climate_requests().unwrap();
+    let probe = Probe::with_feed(feed.clone());
+    let (sender, mut replies) = mpsc::channel(16);
+    probe.outgoing.lock().unwrap().insert(0, sender);
+    assert_eq!(probe.climate_control()["feedback"]["sequence"], 0);
+    let body = request("writeRequest", Value::Dict(vec![(Value::Int(514), Value::Bool(true))]));
+    assert!(write_climate(&probe, 0, &body).unwrap().unwrap().is_none());
+    let response = opened(&replies.recv().await.unwrap());
+    assert_ne!(iid(response.get("errors").unwrap(), 514), Some(&Value::Int(0)));
     assert!(probe.climate_control()["feedback"]["message"].as_str().unwrap().contains("车辆未连接"));
     assert!(commands.try_recv().is_err());
-    climate_reading(&feed); // Driver is ready while the read-only Monitor is paused.
-    assert!(!feed.snapshot().connected);
-    assert!(probe.native_write(0,&body).unwrap().unwrap().is_none());
+
+    feed.status(true, true, "reading");
+    let needs_key = request_id("writeRequest", Value::Dict(vec![(Value::Int(514), Value::Bool(true))]), 43);
+    assert!(write_climate(&probe, 0, &needs_key).unwrap().unwrap().is_none());
     replies.recv().await.unwrap();
-    assert!(probe.climate_control()["feedback"]["message"].as_str().unwrap().contains("温控未授权"));
+    assert!(probe.climate_control()["feedback"]["message"].as_str().unwrap().contains("Driver 授权"));
     assert!(commands.try_recv().is_err());
-    assert_eq!(probe.climate_control()["feedback"]["sequence"],2);
+    assert_eq!(probe.climate_control()["feedback"]["sequence"], 2);
+
+    feed.reset_climate();
+    climate_reading(&feed);
+    assert!(write_climate(&probe, 0, &body).unwrap().unwrap().is_none());
+    assert_ne!(iid(opened(&replies.recv().await.unwrap()).get("errors").unwrap(), 514), Some(&Value::Int(0)));
+    assert!(commands.try_recv().is_err(), "an old failed command cannot write on a different vehicle");
 }
 
 #[test]
@@ -355,68 +385,75 @@ fn live_climate_temperature_zones_keep_read_only_on_state() {
     }
 }
 
+
 #[test]
-fn native_climate_rejects_unknown_stale_missing_and_mixed_controls() {
-    let feed=feed::Feed::new(); climate_reading(&feed);
-    let snapshot=feed.climate(); let current=snapshot.current().unwrap();
-    let write=|values| request("writeRequest",Value::Dict(values));
-    let one=write(vec![(Value::Int(520),Value::Real(23.5))]);
-    assert_eq!(VehicleState::live_climate_write(&one,Some(current)).unwrap().1,Ok(ClimateCommand::SetTemperature{driver_celsius:23.5,passenger_celsius:22.0}));
-    for (values,zones,expected) in [
-        (vec![(Value::Int(520),Value::Int(15))],[true,false],(15.0,22.0)),
-        (vec![(Value::Int(534),Value::Real(28.0))],[false,true],(21.0,28.0)),
-        (vec![(Value::Int(520),Value::Real(15.5)),(Value::Int(534),Value::Real(27.5))],[true,true],(15.5,27.5)),
+fn native_climate_parses_explicit_zones_and_rejects_unsupported_or_mixed_controls() {
+    let write = |values| request("writeRequest", Value::Dict(values));
+    for (values, driver_celsius, passenger_celsius) in [
+        (vec![(Value::Int(520), Value::Int(15))], Some(15.0), None),
+        (vec![(Value::Int(534), Value::Real(28.0))], None, Some(28.0)),
+        (vec![(Value::Int(520), Value::Real(15.5)), (Value::Int(534), Value::Real(27.5))], Some(15.5), Some(27.5)),
     ] {
-        let parsed=VehicleState::live_climate_write(&write(values),Some(current)).unwrap();
-        assert_eq!(parsed.1,Ok(ClimateCommand::SetTemperature{driver_celsius:expected.0,passenger_celsius:expected.1}));
-        assert_eq!(parsed.3,zones);
+        assert_eq!(
+            VehicleState::live_climate_write(&write(values)).unwrap().1,
+            Ok(ClimateCommand::SetTemperature { driver_celsius, passenger_celsius })
+        );
     }
-    assert!(VehicleState::live_climate_write(&one,None).unwrap().1.is_err());
-    let missing=f50_core::vehicle::ClimateState{passenger_temp_celsius:None,..current.clone()};
-    assert!(VehicleState::live_climate_write(&one,Some(&missing)).unwrap().1.is_err());
     for values in [
-        vec![(Value::Int(520),Value::Real(100.0))],
-        vec![(Value::Int(520),Value::str("23"))],
-        vec![(Value::Int(520),Value::Real(23.0)),(Value::Int(520),Value::Real(24.0))],
-        vec![(Value::Int(514),Value::Bool(true)),(Value::Int(520),Value::Real(23.0))],
-        vec![(Value::Int(520),Value::Real(23.0)),(Value::Int(525),Value::Int(5))],
-    ] { assert!(VehicleState::live_climate_write(&write(values),Some(current)).unwrap().1.is_err()); }
-    let probe=Probe::with_feed(feed); let mut state=probe.state.lock().unwrap();
-    let response=opened(&state.handle(Lane::High,&request("readRequest",Value::Array(vec![Value::Int(514),Value::Int(520),Value::Int(525)])))[0].1);
-    assert_eq!(iid(response.get("values").unwrap(),520),Some(&Value::Real(21.0)));
-    assert_eq!(iid(response.get("values").unwrap(),525),Some(&Value::Null),"unsupported fan has no fabricated value");
+        vec![(Value::Int(520), Value::str("23"))],
+        vec![(Value::Int(520), Value::Real(23.0)), (Value::Int(520), Value::Real(24.0))],
+        vec![(Value::Int(514), Value::Bool(true)), (Value::Int(520), Value::Real(23.0))],
+        vec![(Value::Int(520), Value::Real(23.0)), (Value::Int(525), Value::Int(5))],
+    ] { assert!(VehicleState::live_climate_write(&write(values)).unwrap().1.is_err()); }
+    assert!(VehicleState::live_climate_write(&write(vec![(Value::Int(525), Value::Int(5))])).is_none());
 }
 
+
 #[tokio::test]
-async fn native_grants_bind_verified_session_and_vehicle_and_cancelled_transactions_do_not_repeat() {
-    let feed=feed::Feed::new(); climate_reading(&feed);
-    let mut requests=feed.take_climate_requests().unwrap();
-    let probe=Probe::with_feed(feed.clone()); let (tx,mut replies)=mpsc::channel(16); probe.outgoing.lock().unwrap().insert(0,tx);
-    let (hub,_)=crate::Hub::new("synthetic-token".into(),"https://car.example.test".into()); hub.set_ultra_probe(Some(&probe));
-    let session=hub.media_generation(); let context=feed.climate().context;
-    assert!(hub.set_ultra_climate_control(true,session,context).is_err());
-    hub.phone_active.store(true,Ordering::Release);hub.phone_verified.store(true,Ordering::Release);
-    let body=request("writeRequest",Value::Dict(vec![(Value::Int(514),Value::Bool(true))]));
-    assert!(probe.native_write(0,&body).unwrap().unwrap().is_none());replies.recv().await.unwrap();assert!(requests.try_recv().is_err());
-    hub.set_ultra_climate_control(true,session,context).unwrap();
-    let pending=probe.native_write(0,&body).unwrap().unwrap().unwrap();let sent=requests.recv().await.unwrap();assert!(sent.valid(context));
-    drop(pending);assert!(sent.reply.is_closed());drop(sent);
-    probe.revoke_climate_control();hub.set_ultra_climate_control(true,session,context).unwrap();
-    assert!(probe.native_write(0,&body).unwrap().unwrap().is_none());let replay=opened(&replies.recv().await.unwrap());assert_ne!(iid(replay.get("errors").unwrap(),514),Some(&Value::Int(0)));assert!(requests.try_recv().is_err(),"an uncertain transaction cannot execute twice");
-    let mut fresh_write=opened(&body);let Value::Dict(fields)=&mut fresh_write else { unreachable!() };fields.iter_mut().find(|(k,_)| k.as_str()==Some("transactionID")).unwrap().1=Value::Int(43);
-    let fresh_body=opack::encode(&dict([("pluginID",Value::Int(0)),("pluginData",Value::Data(opack::encode(&fresh_write)))]));
-    let pending=probe.native_write(0,&fresh_body).unwrap().unwrap().unwrap();requests.recv().await.unwrap().reply.send(ClimateReply::Confirmed { readback: true }).unwrap();
-    probe.native_finished(0,pending,ClimateReply::Confirmed { readback: true }).unwrap();let confirmed=opened(&replies.recv().await.unwrap());assert_eq!(iid(confirmed.get("errors").unwrap(),514),Some(&Value::Int(0)));
-    assert_eq!(feed.climate().current().unwrap().hvac_on,Some(false),"a command ACK never invents the measured HVAC state");
-    feed.publish_climate(true,None,None);
-    assert!(probe.native_write(0,&fresh_body).unwrap().unwrap().is_none());let replay=opened(&replies.recv().await.unwrap());assert_eq!(iid(replay.get("errors").unwrap(),514),Some(&Value::Int(0)));assert!(requests.try_recv().is_err(),"confirmed responses replay even while actual state awaits readback");
-    feed.reset_climate();climate_reading(&feed);
-    assert!(hub.set_ultra_climate_control(true,session,context).is_err(),"stale vehicle confirmation rejected");
-    hub.set_ultra_climate_control(true,session,feed.climate().context).unwrap();
-    hub.pause_phone().unwrap();assert!(probe.native.borrow().is_none(),"phone pause revokes before socket cleanup");
-    assert!(hub.set_ultra_climate_control(true,session,feed.climate().context).is_err(),"a pausing phone cannot be reauthorized");
-    hub.reset();assert!(probe.native.borrow().is_none(),"a retained old Probe has no grant");
-    assert!(hub.set_ultra_climate_control(true,session,feed.climate().context).is_err());
+async fn native_writes_follow_the_current_phone_and_vehicle_without_resending_transactions() {
+    let (hub, _commands) = crate::Hub::new("synthetic-token".into(), "https://car.example.test".into());
+    let feed = hub.vehicle.clone();
+    climate_reading(&feed);
+    let mut requests = feed.take_climate_requests().unwrap();
+    let probe = Probe::with_feed(feed.clone());
+    let (tx, mut replies) = mpsc::channel(16);
+    probe.outgoing.lock().unwrap().insert(0, tx);
+    hub.set_ultra_probe(Some(&probe));
+
+    let body = |id| request_id("writeRequest", Value::Dict(vec![(Value::Int(514), Value::Bool(true))]), id);
+    let abandoned = write_climate(&probe, 0, &body(41)).unwrap().unwrap().unwrap();
+    let sent = requests.recv().await.unwrap();
+    assert!(sent.valid(feed.climate().context));
+    drop(abandoned);
+    assert!(sent.reply.is_closed());
+    assert!(write_climate(&probe, 0, &body(41)).unwrap().unwrap().is_none());
+    assert_ne!(iid(opened(&replies.recv().await.unwrap()).get("errors").unwrap(), 514), Some(&Value::Int(0)));
+    assert!(requests.try_recv().is_err(), "a cancelled transaction cannot execute twice");
+
+    let pending = write_climate(&probe, 0, &body(42)).unwrap().unwrap().unwrap();
+    let result = ClimateReply::Confirmed;
+    requests.recv().await.unwrap().reply.send(result).unwrap();
+    probe.native_finished(0, pending, result).unwrap();
+    assert_eq!(iid(opened(&replies.recv().await.unwrap()).get("errors").unwrap(), 514), Some(&Value::Int(0)));
+    assert_eq!(feed.climate().current().unwrap().hvac_on, Some(false), "ACK does not invent a measurement");
+    feed.publish_climate(true, None, None);
+    assert!(write_climate(&probe, 0, &body(42)).unwrap().unwrap().is_none());
+    assert_eq!(iid(opened(&replies.recv().await.unwrap()).get("errors").unwrap(), 514), Some(&Value::Int(0)));
+
+    feed.reset_climate();
+    climate_reading(&feed);
+    assert!(write_climate(&probe, 0, &body(42)).unwrap().unwrap().is_none());
+    assert_ne!(iid(opened(&replies.recv().await.unwrap()).get("errors").unwrap(), 514), Some(&Value::Int(0)));
+    let pending = write_climate(&probe, 0, &body(43)).unwrap().unwrap().unwrap();
+    let sent = requests.recv().await.unwrap();
+    hub.pause_phone().unwrap();
+    assert!(!sent.valid(feed.climate().context));
+    assert_eq!(probe.climate_control()["allowed"], false);
+    sent.reply.send(result).unwrap();
+    probe.native_finished(0, pending, result).unwrap();
+    assert!(replies.try_recv().is_err(), "a retired phone receives no late reply");
+    assert!(write_climate(&probe, 0, &body(44)).unwrap().unwrap().is_none());
+    assert!(requests.try_recv().is_err(), "the old phone cannot start another write");
 }
 
 #[tokio::test]
@@ -425,31 +462,28 @@ async fn native_temperature_ack_without_readback_reports_unknown_measurements() 
     let mut requests=feed.take_climate_requests().unwrap();
     let probe=Probe::with_feed(feed.clone());let (tx,mut replies)=mpsc::channel(16);
     probe.outgoing.lock().unwrap().insert(0,tx);
-    probe.set_climate_control(true,feed.climate().context).unwrap();
     let body=request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.5))]));
-    let pending=probe.native_write(0,&body).unwrap().unwrap().unwrap();
+    let pending=write_climate(&probe, 0,&body).unwrap().unwrap().unwrap();
     let sent=requests.recv().await.unwrap();
     feed.publish_climate(true,None,None);
-    sent.reply.send(ClimateReply::Confirmed { readback: false }).unwrap();
-    probe.native_finished(0,pending,ClimateReply::Confirmed { readback: false }).unwrap();
+    sent.reply.send(ClimateReply::Confirmed).unwrap();
+    probe.native_finished(0,pending,ClimateReply::Confirmed).unwrap();
     let response=opened(&replies.recv().await.unwrap());
     assert_eq!(iid(response.get("errors").unwrap(),520),Some(&Value::Int(0)),"the ACK remains confirmed");
     assert!(feed.climate().current().is_none(),"the requested temperature is not a measurement");
-    assert!(probe.climate_control()["feedback"]["message"].as_str().unwrap().contains("状态读回失败"));
+    assert_eq!(probe.climate_control()["feedback"]["message"].as_str(), Some("车辆已确认温控命令"));
     assert!(requests.try_recv().is_err(),"missing readback never retries a control command");
 }
 
 #[tokio::test]
-async fn native_incomplete_workflow_never_denies_an_ack_or_repeats_a_write() {
+async fn native_reports_an_unconfirmed_write_without_retrying() {
     let feed=feed::Feed::new();climate_reading(&feed);
     let mut requests=feed.take_climate_requests().unwrap();
     let probe=Probe::with_feed(feed.clone());let (tx,mut replies)=mpsc::channel(16);
     probe.outgoing.lock().unwrap().insert(0,tx);
-    probe.set_climate_control(true,feed.climate().context).unwrap();
     let body=request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.5))]));
-    let pending=probe.native_write(0,&body).unwrap().unwrap().unwrap();
+    let pending=write_climate(&probe, 0,&body).unwrap().unwrap().unwrap();
     let sent=requests.recv().await.unwrap();
-    feed.reset_climate();
     sent.reply.send(ClimateReply::Unconfirmed).unwrap();
     probe.native_finished(0,pending,ClimateReply::Unconfirmed).unwrap();
     let response=opened(&replies.recv().await.unwrap());
@@ -469,16 +503,15 @@ async fn repeated_temperature_waits_for_one_final_reply_per_lane() {
     let (high, mut high_replies) = mpsc::channel(16);
     let (normal, mut normal_replies) = mpsc::channel(16);
     probe.outgoing.lock().unwrap().extend([(0, high), (1, normal)]);
-    probe.set_climate_control(true, feed.climate().context).unwrap();
     let body = request("writeRequest", Value::Dict(vec![(Value::Int(520), Value::Real(23.5))]));
-    let pending = probe.native_write(0, &body).unwrap().unwrap().unwrap();
+    let pending = write_climate(&probe, 0, &body).unwrap().unwrap().unwrap();
     let sent = requests.try_recv().unwrap();
     for lane in [0, 1, 0] {
-        assert!(probe.native_write(lane, &body).unwrap().unwrap().is_none());
+        assert!(write_climate(&probe, lane, &body).unwrap().unwrap().is_none());
     }
     assert!(high_replies.try_recv().is_err());
     assert!(normal_replies.try_recv().is_err());
-    let reply = ClimateReply::Confirmed { readback: true };
+    let reply = ClimateReply::Confirmed;
     sent.reply.send(reply).unwrap();
     probe.native_finished(0, pending, reply).unwrap();
     for replies in [&mut high_replies, &mut normal_replies] {
@@ -490,61 +523,61 @@ async fn repeated_temperature_waits_for_one_final_reply_per_lane() {
 }
 
 #[tokio::test]
-async fn background_read_failure_keeps_consent_but_lost_driver_authorization_retires_it() {
+async fn a_replaced_duplicate_lane_does_not_receive_the_old_reply() {
     let feed = feed::Feed::new();
     climate_reading(&feed);
-    let probe = Probe::with_feed(feed.clone());
-    let (tx, mut replies) = mpsc::channel(16);
-    probe.outgoing.lock().unwrap().insert(0, tx);
     let mut requests = feed.take_climate_requests().unwrap();
-    let context = feed.climate().context;
-    probe.set_climate_control(true, context).unwrap();
-    let pending = probe.start_native(context, probe.native.subscribe(), None, None, [false; 2]).unwrap();
-    requests.try_recv().unwrap().reply.send(ClimateReply::Read(false)).unwrap();
-    probe.native_finished(0, pending, ClimateReply::Read(false)).unwrap();
-    assert_eq!(probe.climate_control()["allowed"], true);
-
+    let probe = Probe::with_feed(feed);
+    let (high, mut high_replies) = mpsc::channel(16);
+    let (normal, mut old_replies) = mpsc::channel(16);
+    probe.outgoing.lock().unwrap().extend([(0, high), (1, normal.clone())]);
     let body = request("writeRequest", Value::Dict(vec![(Value::Int(520), Value::Real(23.5))]));
-    let pending = probe.native_write(0, &body).unwrap().unwrap().unwrap();
+    let pending = write_climate(&probe, 0, &body).unwrap().unwrap().unwrap();
     let sent = requests.try_recv().unwrap();
-    feed.publish_climate(false, None, None);
-    probe.refresh().unwrap();
-    assert_eq!(probe.climate_control()["allowed"], false);
-    // A restored Driver session cannot revive earlier CarPlay consent, even if the
-    // loss and restoration are observed together. The old request still owns its ACK.
-    climate_reading(&feed);
-    assert!(!sent.authorized_for(&feed.climate()));
-    let reply = ClimateReply::Confirmed { readback: false };
+    assert!(write_climate(&probe, 1, &body).unwrap().unwrap().is_none());
+
+    let (new_lane, mut new_replies) = mpsc::channel(16);
+    {
+        let mut outgoing = probe.outgoing.lock().unwrap();
+        outgoing.insert(1, new_lane);
+        probe.lanes[1].send_replace(true);
+    }
+    let reply = ClimateReply::Confirmed;
     sent.reply.send(reply).unwrap();
     probe.native_finished(0, pending, reply).unwrap();
-    let response = opened(&replies.try_recv().unwrap());
+    let response = opened(&high_replies.try_recv().unwrap());
     assert_eq!(iid(response.get("errors").unwrap(), 520), Some(&Value::Int(0)));
-    assert_eq!(probe.climate_control()["allowed"], false);
-    assert!(probe.native.borrow().is_none());
+    assert!(old_replies.try_recv().is_err());
+    assert!(new_replies.try_recv().is_err());
+
+    assert!(write_climate(&probe, 1, &body).unwrap().unwrap().is_none());
+    let response = opened(&new_replies.try_recv().unwrap());
+    assert_eq!(iid(response.get("errors").unwrap(), 520), Some(&Value::Int(0)));
+    assert!(requests.try_recv().is_err(), "the duplicate never reaches the vehicle again");
 }
 
+
 #[tokio::test]
-async fn native_transaction_limit_reports_recovery_without_losing_replay_protection() {
-    let feed=feed::Feed::new();climate_reading(&feed);
-    let mut requests=feed.take_climate_requests().unwrap();
-    let probe=Probe::with_feed(feed.clone());let (tx,mut replies)=mpsc::channel(16);
-    probe.outgoing.lock().unwrap().insert(0,tx);
-    let context=feed.climate().context;probe.set_climate_control(true,context).unwrap();
-    let values=Value::Dict(vec![(Value::Int(520),Value::Real(23.5))]);
-    for id in 0..256 {
-        let body=request_id("writeRequest",values.clone(),id);
-        probe.native_replies.lock().unwrap().insert(id,NativeTransaction {context,body:body.clone(),grant:probe.native.subscribe(),original_lane:0,response:Some(VehicleState::live_climate_response(&body,true)),waiters:[None,None]});
+async fn new_temperature_commands_outlive_reply_history_without_replaying_old_writes() {
+    let feed = feed::Feed::new();
+    climate_reading(&feed);
+    let mut requests = feed.take_climate_requests().unwrap();
+    let probe = Probe::with_feed(feed);
+    let (tx, mut replies) = mpsc::channel(16);
+    probe.outgoing.lock().unwrap().insert(0, tx);
+    let body = |id| request_id("writeRequest", Value::Dict(vec![(Value::Int(520), Value::Real(23.5))]), id);
+    let result = ClimateReply::Confirmed;
+    for id in 0..=CLIMATE_REPLY_HISTORY as i64 {
+        let pending = write_climate(&probe, 0, &body(id)).unwrap().unwrap().unwrap();
+        requests.try_recv().unwrap().reply.send(result).unwrap();
+        probe.native_finished(0, pending, result).unwrap();
+        assert_eq!(iid(opened(&replies.recv().await.unwrap()).get("errors").unwrap(), 520), Some(&Value::Int(0)));
     }
-    let body=request_id("writeRequest",values.clone(),256);
-    assert!(probe.native_write(0,&body).unwrap().unwrap().is_none());
-    let response=opened(&replies.recv().await.unwrap());
-    assert_ne!(iid(response.get("errors").unwrap(),520),Some(&Value::Int(0)));
-    assert!(probe.climate_control()["feedback"]["message"].as_str().unwrap().contains("已达上限"));
-    let replay=request_id("writeRequest",values,0);
-    assert!(probe.native_write(0,&replay).unwrap().unwrap().is_none());
-    let response=opened(&replies.recv().await.unwrap());
-    assert_eq!(iid(response.get("errors").unwrap(),520),Some(&Value::Int(0)));
-    assert!(requests.try_recv().is_err(),"neither new nor old transactions can retransmit after saturation");
+    assert!(write_climate(&probe, 0, &body(0)).unwrap().unwrap().is_none());
+    assert_ne!(iid(opened(&replies.recv().await.unwrap()).get("errors").unwrap(), 520), Some(&Value::Int(0)));
+    assert!(write_climate(&probe, 0, &body(CLIMATE_REPLY_HISTORY as i64)).unwrap().unwrap().is_none());
+    assert_eq!(iid(opened(&replies.recv().await.unwrap()).get("errors").unwrap(), 520), Some(&Value::Int(0)));
+    assert!(requests.try_recv().is_err(), "cached and evicted IDs cannot send again");
 }
 
 #[tokio::test]
@@ -556,18 +589,17 @@ async fn native_pending_keeps_same_lane_readable_and_eof_closes_the_vehicle_requ
     let mut cipher=ControlCipher::new(derive(&shared,salt.as_bytes(),b"DataStream-Input-Encryption-Key").unwrap(),derive(&shared,salt.as_bytes(),b"DataStream-Output-Encryption-Key").unwrap());
     let task=tokio::spawn(stream(listener,address.ip(),shared,seed,probe.clone(),0));let mut socket=TcpStream::connect(address).await.unwrap();
     tokio::time::timeout(Duration::from_secs(1),async{while !probe.connected_channels()[0]{tokio::task::yield_now().await;}}).await.unwrap();
-    probe.set_climate_control(true,feed.climate().context).unwrap();
     let write=request("writeRequest",Value::Dict(vec![(Value::Int(514),Value::Bool(true))]));
     socket.write_all(&cipher.encrypt(&package(ASYNC,COMMAND,0,&write).unwrap()).unwrap()).await.unwrap();
     let mut pending=tokio::time::timeout(Duration::from_secs(1),requests.recv()).await.unwrap().unwrap();
     socket.write_all(&cipher.encrypt(&package(ASYNC,COMMAND,0,&request("readRequest",Value::Array(vec![Value::Int(514)]))).unwrap()).unwrap()).await.unwrap();
     let response=receive(&mut socket,&mut cipher).await;assert_eq!(opened(&response[32..]).get("command").and_then(Value::as_str),Some("readResponse"));
     drop(socket);tokio::time::timeout(Duration::from_secs(1),task).await.unwrap().unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(1),pending.reply.closed()).await.unwrap();assert!(pending.grant.borrow().is_none());
+    tokio::time::timeout(Duration::from_secs(1),pending.reply.closed()).await.unwrap();assert!(!pending.valid(feed.climate().context));
 }
 
 #[tokio::test]
-async fn consecutive_temperature_writes_get_separate_early_acks_and_no_duplicate_reply_after_readback() {
+async fn consecutive_temperature_writes_get_one_reply_each_without_a_readback() {
     let feed = feed::Feed::new();
     climate_reading(&feed);
     let mut requests = feed.take_climate_requests().unwrap();
@@ -585,33 +617,25 @@ async fn consecutive_temperature_writes_get_separate_early_acks_and_no_duplicate
     tokio::time::timeout(Duration::from_secs(1), async {
         while !probe.connected_channels()[0] { tokio::task::yield_now().await; }
     }).await.unwrap();
-    probe.set_climate_control(true, feed.climate().context).unwrap();
     let write = |transaction, target| {
         request_id("writeRequest", Value::Dict(vec![(Value::Int(520), Value::Real(target))]), transaction)
     };
-    for (id, target) in [(41, 21.5), (42, 22.0)] {
+    let writes = (0..=feed::CLIMATE_QUEUE_CAPACITY).map(|index| (41 + index as i64, 21.5 + index as f64 * 0.5));
+    for (id, target) in writes.clone() {
         socket.write_all(&cipher.encrypt(&package(ASYNC, COMMAND, 0, &write(id, target)).unwrap()).unwrap()).await.unwrap();
     }
-    let mut first = tokio::time::timeout(Duration::from_secs(1), requests.recv()).await.unwrap().unwrap();
-    let mut second = tokio::time::timeout(Duration::from_secs(1), requests.recv()).await.unwrap().unwrap();
-    assert_eq!(first.command, Some(ClimateCommand::SetTemperature { driver_celsius: 21.5, passenger_celsius: 22.0 }));
-    assert_eq!(second.command, Some(ClimateCommand::SetTemperature { driver_celsius: 22.0, passenger_celsius: 22.0 }));
-    socket.write_all(&cipher.encrypt(&package(ASYNC, COMMAND, 0, &write(43, 22.5)).unwrap()).unwrap()).await.unwrap();
     let full = opened(&receive(&mut socket, &mut cipher).await[32..]);
-    assert_eq!(full.get("transactionID"), Some(&Value::Int(43)));
+    assert_eq!(full.get("transactionID"), Some(&Value::Int(41 + feed::CLIMATE_QUEUE_CAPACITY as i64)));
     assert_eq!(iid(full.get("errors").unwrap(), 520), Some(&Value::Int(-6727)));
-    assert!(requests.try_recv().is_err());
-    for (id, request) in [(41, &mut first), (42, &mut second)] {
-        let dispatch = request.dispatch.take().unwrap();
-        dispatch.sent.store(true, Ordering::Release);
-        dispatch.acknowledged.send(()).unwrap();
+    feed.publish_climate(true, None, None);
+    for (id, target) in writes.take(feed::CLIMATE_QUEUE_CAPACITY) {
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request.command, ClimateCommand::SetTemperature { driver_celsius: Some(target as f32), passenger_celsius: None });
+        request.reply.send(ClimateReply::Confirmed).unwrap();
         let message = opened(&receive(&mut socket, &mut cipher).await[32..]);
         assert_eq!(message.get("transactionID"), Some(&Value::Int(id)));
         assert_eq!(iid(message.get("errors").unwrap(), 520), Some(&Value::Int(0)));
-        assert!(!request.reply.is_closed(), "ACK leaves the independent readback pending");
     }
-    first.reply.send(ClimateReply::Confirmed { readback: false }).unwrap();
-    second.reply.send(ClimateReply::Confirmed { readback: true }).unwrap();
     let read = request("readRequest", Value::Array(vec![Value::Int(520)]));
     socket.write_all(&cipher.encrypt(&package(ASYNC, COMMAND, 0, &read).unwrap()).unwrap()).await.unwrap();
     let message = opened(&receive(&mut socket, &mut cipher).await[32..]);
@@ -621,27 +645,6 @@ async fn consecutive_temperature_writes_get_separate_early_acks_and_no_duplicate
     task.await.unwrap().unwrap();
 }
 
-#[test]
-fn native_grant_does_not_hold_ultra_lock_while_waiting_for_phone_selection() {
-    let (hub,_commands)=crate::Hub::new("synthetic-token".into(),"https://car.example.test".into());
-    let probe=Probe::new();hub.set_ultra_probe(Some(&probe));
-    hub.phone_active.store(true,Ordering::Release);hub.phone_verified.store(true,Ordering::Release);
-    let epoch=hub.phones.epoch();let session=hub.media_generation();
-    let (worker,clear)=hub.phones.while_current(epoch,||{
-        let (started,ready)=std::sync::mpsc::channel();let granting=hub.clone();
-        let worker=std::thread::spawn(move||{started.send(()).unwrap();granting.set_ultra_climate_control(true,session,0)});
-        ready.recv_timeout(Duration::from_secs(1)).unwrap();
-        let mut clear=true;
-        for _ in 0..10_000 {
-            if hub.ultra_probe.try_lock().is_err() {clear=false;break;}
-            std::thread::yield_now();
-        }
-        if clear {assert!(hub.end_session(),"display commit can revoke while holding phone selection");}
-        (worker,clear)
-    }).unwrap();
-    assert!(worker.join().unwrap().is_err());
-    assert!(clear,"grant must acquire phone state before the Ultra mutex");
-}
 
 async fn receive(socket: &mut TcpStream, cipher: &mut ControlCipher) -> Vec<u8> {
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -886,48 +889,27 @@ async fn normal_only_lane_keeps_values_and_reports_disconnection_and_recovery(){
     task.abort();assert!(task.await.unwrap_err().is_cancelled());
 }
 
-#[tokio::test]
-async fn native_temperature_waits_behind_background_read_without_being_rejected() {
-    use f50_core::vehicle::ClimateCommand;
-    let feed=feed::Feed::new();climate_reading(&feed);
-    let mut requests=feed.take_climate_requests().unwrap();
-    let probe=Probe::with_feed(feed.clone());let (tx,mut replies)=mpsc::channel(16);
-    probe.outgoing.lock().unwrap().insert(0,tx);
-    let context=feed.climate().context;probe.set_climate_control(true,context).unwrap();
-    let read=probe.start_native(context,probe.native.subscribe(),None,None,[false;2]).unwrap();
-    let reading=requests.recv().await.unwrap();
-    let body=request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.0))]));
-    let pending=probe.native_write(0,&body).unwrap().unwrap();
-    assert!(pending.is_some(),"background telemetry must not reject a user's temperature selection");
-    let pending=pending.unwrap();
-    reading.reply.send(ClimateReply::Read(true)).unwrap();probe.native_finished(0,read,ClimateReply::Read(true)).unwrap();
-    let command=requests.recv().await.unwrap();
-    assert_eq!(command.command,Some(ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0}));
-    assert!(command.valid(context));command.reply.send(ClimateReply::Confirmed { readback: true }).unwrap();
-    probe.native_finished(0,pending,ClimateReply::Confirmed { readback: true }).unwrap();
-    let response=opened(&replies.recv().await.unwrap());
-    assert_eq!(iid(response.get("errors").unwrap(),520),Some(&Value::Int(0)));
-    assert!(requests.try_recv().is_err(),"a user command is sent once");
-}
 
 #[tokio::test]
-async fn native_write_on_other_lane_survives_a_background_read_and_replies_on_its_lane() {
+async fn native_write_on_other_lane_works_with_stale_readings_and_replies_on_its_lane() {
     let feed=feed::Feed::new();climate_reading(&feed);let mut requests=feed.take_climate_requests().unwrap();
     let probe=Probe::with_feed(feed.clone());let shared=[23;32];
     let cipher=|seed|{let salt=format!("DataStream-Salt{seed}");ControlCipher::new(derive(&shared,salt.as_bytes(),b"DataStream-Input-Encryption-Key").unwrap(),derive(&shared,salt.as_bytes(),b"DataStream-Output-Encryption-Key").unwrap())};
     let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
     let write_task=tokio::spawn(stream(listener,address.ip(),shared,10,probe.clone(),1));let mut write_socket=TcpStream::connect(address).await.unwrap();let mut write_cipher=cipher(10);
     tokio::time::timeout(Duration::from_secs(1),async{while !probe.connected_channels()[1]{tokio::task::yield_now().await;}}).await.unwrap();
-    probe.set_climate_control(true,feed.climate().context).unwrap();
     let snapshot=feed.climate();feed.publish_climate(true,snapshot.state,Some(feed::now_ms()-11_000));
     let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
-    let read_task=tokio::spawn(stream(listener,address.ip(),shared,9,probe.clone(),0));let read_socket=TcpStream::connect(address).await.unwrap();
-    let read=tokio::time::timeout(Duration::from_secs(2),requests.recv()).await.unwrap().unwrap();assert!(read.command.is_none());
+    let read_task=tokio::spawn(stream(listener,address.ip(),shared,9,probe.clone(),0));let mut read_socket=TcpStream::connect(address).await.unwrap();
+    let mut read_cipher=cipher(9);
+    let read=request("readRequest", Value::Array(vec![Value::Int(520)]));
+    read_socket.write_all(&read_cipher.encrypt(&package(ASYNC,COMMAND,0,&read).unwrap()).unwrap()).await.unwrap();
+    assert_eq!(opened(&receive(&mut read_socket, &mut read_cipher).await[32..]).get("command").and_then(Value::as_str), Some("readResponse"));
     let body=request("writeRequest",Value::Dict(vec![(Value::Int(520),Value::Real(23.0))]));
     write_socket.write_all(&write_cipher.encrypt(&package(ASYNC,COMMAND,0,&body).unwrap()).unwrap()).await.unwrap();
     let write=tokio::time::timeout(Duration::from_secs(1),requests.recv()).await.unwrap().unwrap();
-    assert_eq!(write.command,Some(f50_core::vehicle::ClimateCommand::SetTemperature{driver_celsius:23.0,passenger_celsius:22.0}));
-    read.reply.send(ClimateReply::Read(true)).unwrap();write.reply.send(ClimateReply::Confirmed { readback: true }).unwrap();
+    assert_eq!(write.command,ClimateCommand::SetTemperature{driver_celsius:Some(23.0),passenger_celsius:None});
+    write.reply.send(ClimateReply::Confirmed).unwrap();
     let response=receive(&mut write_socket,&mut write_cipher).await;let response=opened(&response[32..]);
     assert_eq!(response.get("command").and_then(Value::as_str),Some("writeResponse"));
     assert_eq!(iid(response.get("errors").unwrap(),520),Some(&Value::Int(0)));

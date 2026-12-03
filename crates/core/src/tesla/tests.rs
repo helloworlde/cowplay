@@ -216,22 +216,35 @@ fn climate_queries_and_whitelisted_commands_match_pinned_official_fields() {
     );
     assert_eq!(
         ClimateCommand::SetTemperature {
-            driver_celsius: 21.5,
-            passenger_celsius: 22.0
+            driver_celsius: Some(21.5),
+            passenger_celsius: Some(22.0),
         }
         .payload()
         .unwrap(),
         session::tests::hex("1210720e2a021a00350000ac413d0000b041")
     );
-    for temperature in [f32::NAN, f32::INFINITY, -1.0, 50.1] {
-        for (driver_celsius, passenger_celsius) in [(temperature, 21.0), (21.0, temperature)] {
+    for (driver_celsius, passenger_celsius, wire) in [
+        (Some(21.5), None, "120b72092a021a00350000ac41"),
+        (None, Some(22.0), "120b72092a021a003d0000b041"),
+    ] {
+        assert_eq!(
+            ClimateCommand::SetTemperature { driver_celsius, passenger_celsius }.payload().unwrap(),
+            session::tests::hex(wire),
+        );
+    }
+    assert_eq!(
+        ClimateCommand::SetTemperature { driver_celsius: None, passenger_celsius: None }.payload(),
+        Err(Error::InvalidTemperature),
+    );
+    for temperature in [f32::NAN, f32::INFINITY, -1.0, 0.0, 50.1] {
+        for (driver_celsius, passenger_celsius) in [(Some(temperature), None), (None, Some(temperature))] {
             assert_eq!(
                 ClimateCommand::SetTemperature {
                     driver_celsius,
                     passenger_celsius
                 }
                 .payload(),
-                Err(Error::Malformed)
+                Err(Error::InvalidTemperature)
             );
         }
     }

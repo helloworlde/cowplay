@@ -41,21 +41,13 @@ impl Store {
     pub(super) fn retained(&self) -> bool {
         self.retained.load(Ordering::Acquire)
     }
-    pub(super) async fn take(
+    pub(super) async fn connect(
         &self,
         config: &Config,
         bus: &str,
         adapter: u16,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<Session> {
-        let cached = self.slot.lock().await.take();
-        self.retained.store(false, Ordering::Release);
-        if let Some(mut session) = cached {
-            if session.vin == config.vin && session.link.alive().await {
-                return Ok(session);
-            }
-            session.link.close().await?;
-        }
         let client = Client::new(&config.vin, load_identity(config)?)?;
         let link = Link::begin_on(bus, stop.clone(), adapter).await?;
         let owned = Arc::new(Mutex::new(link));
@@ -71,6 +63,17 @@ impl Store {
             sleep_check: tokio::time::Instant::now(),
             next_poll: tokio::time::Instant::now(),
         })
+    }
+    pub(super) async fn take_retained(&self, vin: &str) -> Result<Option<Session>> {
+        let cached = self.slot.lock().await.take();
+        self.retained.store(false, Ordering::Release);
+        if let Some(mut session) = cached {
+            if session.vin == vin && session.link.alive().await {
+                return Ok(Some(session));
+            }
+            session.link.close().await?;
+        }
+        Ok(None)
     }
     pub(super) async fn keep(&self, session: Session) {
         let mut slot = self.slot.lock().await;
@@ -108,14 +111,16 @@ impl Session {
         &mut self,
         config: &Config,
         security: bool,
+        control_stop: &mut watch::Receiver<bool>,
         stop: &mut watch::Receiver<bool>,
-    ) -> Result<usize> {
+    ) -> Result<Option<usize>> {
+        if *control_stop.borrow() { return Ok(None); }
         if let Some(index) = self
             .clients
             .iter()
             .position(|(key, domain, _)| key == &config.private_key && *domain == security)
         {
-            return Ok(index);
+            return Ok(Some(index));
         }
         let identity = load_identity(config)?;
         let mut client = if security {
@@ -123,18 +128,23 @@ impl Session {
         } else {
             Client::new(&config.vin, identity)?
         };
-        tokio::time::timeout(Duration::from_secs(4), async {
+        let confirmed = tokio::time::timeout(Duration::from_secs(4), async {
             self.link.send(&client.hello(), stop).await?;
-            loop {
-                if client.accept_hello(&self.link.receive(stop).await?)? {
-                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+            while let Some(packet) = self.link.receive_until_paused(control_stop, || !*stop.borrow()).await? {
+                if client.accept_hello(&packet)? {
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(true);
                 }
             }
+            Ok(false)
         })
         .await??;
+        if !confirmed { return Ok(None); }
         self.clients
             .push((config.private_key.clone(), security, client));
-        Ok(self.clients.len() - 1)
+        Ok(Some(self.clients.len() - 1))
+    }
+    pub(super) fn forget_driver(&mut self, config: &Config) {
+        self.clients.retain(|(key, security, _)| *security || key != &config.private_key);
     }
     pub(super) fn parts(&mut self, index: usize) -> (&mut Link, &mut Client, &mut ReadHealth) {
         (&mut self.link, &mut self.clients[index].2, &mut self.health)
@@ -203,8 +213,9 @@ mod tests {
             assert!(store.retained());
             assert_eq!(remote.disconnects.load(Ordering::SeqCst), 0);
             session = store
-                .take(&config, "unused", 0, &mut stop.subscribe())
+                .take_retained(&config.vin)
                 .await
+                .unwrap()
                 .unwrap();
             assert_eq!(session.health.failures, [3, 1, 2, 1]);
             assert_eq!(session.health.retry_at[0], Some(deadline));
@@ -214,6 +225,36 @@ mod tests {
         store.close().await.unwrap();
         assert_eq!(remote.disconnects.load(Ordering::SeqCst), 1);
         assert_eq!(remote.unsubscribes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn optional_sleep_handshake_yields_after_its_frame_without_a_reply() {
+        let (_server, store, mut config, io, mut session, remote) = fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        config.private_key = dir.path().join("synthetic-monitor.pk8");
+        super::super::worker::keygen(&config.private_key).unwrap();
+        let (handoff, mut control_stop) = watch::channel(false);
+        let mut io_stop = io.subscribe();
+        let authentication = session.authenticate(&config, true, &mut control_stop, &mut io_stop);
+        let cancel_after_frame = async {
+            loop {
+                let frame = remote.writes.lock().unwrap().concat();
+                if frame.len() >= 2 && frame.len() == usize::from(u16::from_be_bytes([frame[0], frame[1]])) + 2 {
+                    handoff.send_replace(true);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(authentication, cancel_after_frame)
+        }).await.unwrap();
+        assert!(result.unwrap().is_none());
+        assert!(session.link.can_reuse());
+        session.finish(Some(&store), true).await.unwrap();
+        assert!(store.retained());
+        assert_eq!(remote.disconnects.load(Ordering::SeqCst), 0);
+        store.close().await.unwrap();
     }
     #[tokio::test]
     async fn actor_abort_leaves_an_explicit_service_cleanup_owner() {

@@ -129,7 +129,10 @@ pub(super) async fn enroll_shared(config: Config, mut stop: watch::Receiver<bool
     let identity = Identity::from_pkcs8(&bytes)?;
     let request = identity.enrollment_request_for(permission);
     let mut client = Client::new(&config.vin, identity)?;
-    let mut session = store.take(&config, bus, adapter, &mut stop).await?;
+    let mut session = match store.take_retained(&config.vin).await? {
+        Some(session) => session,
+        None => store.connect(&config, bus, adapter, &mut stop).await?,
+    };
     let result=async{
         let link = &mut session.link;
         link.send(&request,&mut stop).await?;
@@ -182,8 +185,14 @@ pub(super) async fn run_shared_on(config: Config, feed: Arc<Feed>, mut stop: wat
     let mut failures = 0u32;
     loop {
         if *stop.borrow() { return Ok(()); }
-        if !store.retained() { feed.status(true, false, "connecting"); }
-        let mut session = match store.take(&config, bus, adapter, &mut stop).await {
+        let connection = async {
+            if let Some(session) = store.take_retained(&config.vin).await? {
+                return Ok(session);
+            }
+            feed.status(true, false, "connecting");
+            store.connect(&config, bus, adapter, &mut stop).await
+        }.await;
+        let mut session = match connection {
             Ok(session) => session,
             Err(error) => {
                 let failure = error.downcast_ref::<super::transport::Failure>();
@@ -204,8 +213,8 @@ pub(super) async fn run_shared_on(config: Config, feed: Arc<Feed>, mut stop: wat
         tokio::pin!(reading);
         tokio::select! { biased;
             _=stop.changed()=>{
-                // A climate handoff drains only the bounded in-flight read. Explicit
-                // disconnect/service stop still cancels transport immediately.
+                // Let an in-flight frame complete during a climate handoff.
+                // Explicit disconnect/service stop still cancels transport immediately.
                 if !store.handoff() { let _=io_cancel.send(true); }
                 reading.await
             },
@@ -252,7 +261,7 @@ async fn read_session(session: &mut super::session::Session, config: &Config, fe
             tokio::select! { biased; _=stop.changed()=>return Ok(()), _=tokio::time::sleep_until(session.next_poll)=>{} }
             continue;
         }
-        let index = session.authenticate(config, false, io_stop).await?;
+        let Some(index) = session.authenticate(config, false, stop, io_stop).await? else { return Ok(()); };
         if *stop.borrow() { return Ok(()); }
         feed.status(true, true, "reading");
         let (link, client, health) = session.parts(index);
@@ -262,15 +271,18 @@ async fn read_session(session: &mut super::session::Session, config: &Config, fe
         if *stop.borrow() { return Ok(()); }
     }
 }
-async fn sleep_state(session: &mut super::session::Session, config: &Config, control_stop: &watch::Receiver<bool>, stop: &mut watch::Receiver<bool>) -> Result<Option<bool>> {
-    let index = session.authenticate(config, true, stop).await?;
+async fn sleep_state(session: &mut super::session::Session, config: &Config, control_stop: &mut watch::Receiver<bool>, stop: &mut watch::Receiver<bool>) -> Result<Option<bool>> {
+    let Some(index) = session.authenticate(config, true, control_stop, stop).await? else { return Ok(None); };
     if *control_stop.borrow() { return Ok(None); }
     let (link, client, _) = session.parts(index);
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         link.send(&client.sleep_query()?, stop).await?;
-        loop {
-            if let Some(asleep) = client.accept_sleep_response(&link.receive(stop).await?)? { return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(asleep); }
+        while let Some(packet) = link.receive_until_paused(control_stop, || !*stop.borrow()).await? {
+            if let Some(asleep) = client.accept_sleep_response(&packet)? {
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(asleep);
+            }
         }
+        Ok(None)
     }).await;
     client.cancel_query();
     result?
@@ -289,12 +301,12 @@ impl ReadSource for AuthenticatedReads<'_> {
             if !self.link.can_reuse() { return Err("Tesla BLE incomplete frame before read".into()); }
             let outcome = tokio::time::timeout(Duration::from_secs(5), async {
                 self.link.send(&self.client.query(category)?, stop).await?;
-                loop {
-                    let packet = self.link.receive(stop).await?;
+                while let Some(packet) = self.link.receive_until_paused(control_stop, || !*stop.borrow()).await? {
                     if let Some(update) = self.client.accept_response(&packet, now_ms())? {
                         return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(update);
                     }
                 }
+                Err("Tesla read handoff".into())
             }).await;
             let outcome = match outcome { Ok(result) => result, Err(error) => Err(error.into()) };
             if outcome.as_ref().err().is_some_and(|e| e.downcast_ref::<ProtocolError>() == Some(&ProtocolError::Resync)) && attempt == 0 {
@@ -318,8 +330,11 @@ pub(super) struct ReadHealth {
 fn reconnect_delay(failures: u32) -> Duration { Duration::from_secs((2u64 << failures.saturating_sub(1).min(9)).min(900)) }
 fn category_delay(failures: u8) -> Duration { Duration::from_secs((5u64 << failures.saturating_sub(3).min(6)).min(300)) }
 pub(super) fn temporary_read_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    matches!(error.downcast_ref::<ProtocolError>(), Some(ProtocolError::VehicleFault(1 | 2 | 11)))
+    matches!(error.downcast_ref::<ProtocolError>(), Some(ProtocolError::Expired | ProtocolError::VehicleFault(1 | 2 | 11)))
         || read_timed_out(error)
+}
+pub(super) fn vehicle_declined_operation(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    matches!(error.downcast_ref::<ProtocolError>(), Some(ProtocolError::Rejected | ProtocolError::VehicleFault(7 | 8 | 9)))
 }
 fn read_timed_out(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     error.is::<tokio::time::error::Elapsed>()
@@ -344,7 +359,7 @@ async fn poll_round_at(source: &mut impl ReadSource, feed: &Feed, stop: &mut wat
             }
             // An unsupported/new read category or its access restriction must not
             // tear down otherwise useful Monitor telemetry on older firmware.
-            Err(error) if temporary_read_error(error.as_ref()) || matches!(category, Category::Drive | Category::Climate) && matches!(error.downcast_ref::<ProtocolError>(), Some(ProtocolError::Rejected | ProtocolError::VehicleFault(7 | 8 | 9))) => {
+            Err(error) if temporary_read_error(error.as_ref()) || matches!(category, Category::Drive | Category::Climate) && vehicle_declined_operation(error.as_ref()) => {
                 if read_timed_out(error.as_ref()) {
                     health.silent_reads = health.silent_reads.saturating_add(1);
                 } else {
@@ -565,7 +580,7 @@ mod tests {
         let mut health=ReadHealth::default();
         for _ in 0..3 {poll_round(&mut source,&feed,&mut stop,&mut "reading",&mut health).await.unwrap();}
         let s=feed.snapshot();assert_eq!(s.phase,"reads_degraded");assert_eq!(s.values.soc_pct,Some(0.0));assert_eq!(s.values.tires_kpa,[Some(250.0);4]);assert_eq!(s.values.power_kw,None);assert_eq!(s.values.climate,None);
-        assert!(!feed.climate().authorized);assert!(feed.climate().current().is_none());
+        assert!(!feed.climate().driver_ready);assert!(feed.climate().current().is_none());
     }
     #[tokio::test] async fn unsupported_firmware_read_category_does_not_reconnect_or_hide_healthy_data() {
         for category in [Category::Drive,Category::Climate] {

@@ -1,5 +1,7 @@
 # Ultra 与 Tesla BLE 能力对照及实施清单
 
+当前温控行为以 [安装说明](INSTALL-OPENWRT.md#tesla-管理入口) 为准。存有 Driver 身份且车辆与当前 iPhone 已连接时，Ultra 可直接操作空调。下文带版本的记录描述对应版本。
+
 核对日期：2026-11-14。CowPlay 基线：`main` / `52b16dc`。本清单先于功能修改建立，用作后续实施和验收的固定索引；**清单列出能力不代表已经实现或通过实车验收**。
 
 第 2–3 节保留基线对照，第 4、8 节记录本次实施进度；后续增量不覆盖或删掉尚未实现的条目。
@@ -35,7 +37,7 @@
 | U02 | 总里程 | VSP `odometerKm` / `odometerMiles` | 上游定义已复用，live profile 主动裁掉了 odometer 服务 |
 | U03 | 电机功率 | VSP electric engine `power`，支持负功率 | 有定义与 `with_engines`，live profile 未启用；`set_gauges` 还没有功率赋值入口 |
 | U04 | 四轮胎压、压力状态、传感器状态 | VSP tires，各轮独立 | 已接入压力；只标传感器 active / waiting，尚未接车辆警告 |
-| U05 | HVAC 总开关、双区目标温度 | VSP climate，手机可请求写入 | 已有 Driver 身份、当前会话显式授权、单次命令和真实读回 |
+| U05 | HVAC 总开关、双区目标温度 | VSP climate，手机可请求写入 | Driver 身份、当前已认证的 CarPlay 与车辆连接、单次命令和真实读回 |
 | U06 | 双区当前舱温 | VSP `driverCurrentTemperature` / `passengerCurrentTemperature` | 原定义有，live profile 裁掉了两个当前温度特征；Tesla 只有一个舱温，不得冒称独立双区测量 |
 | U07 | 自动空调、压缩机、MAX AC、最大除霜、内循环、双区同步 | VSP climate 相应布尔特征 | 模板有；真实 profile 未开放。是否有 Tesla 等价读数／命令见 C 表 |
 | U08 | 风量、自动风量、送风方向 | VSP fan / vent，含 AUTO | 模板有；真实 profile 未开放。Tesla 原始档位／方向不直接等价 |
@@ -95,7 +97,7 @@
 | ID | Tesla BLE 可读数据／控制 | Ultra 可用位置 | CowPlay 当前情况／实施决定 |
 | --- | --- | --- | --- |
 | C01 | HVAC 是否开启；on / off 命令 | VSP `hvacOn` | 已有受限控制；状态必须读回，ACK 不当作开启状态 |
-| C02 | 驾驶位／副驾目标温度；setTemperature | VSP target temperature 520 / 534 | 已有双区控制；缺另一区时不以预设替代该区，仍需车辆有效范围 |
+| C02 | 驾驶位／副驾目标温度；setTemperature | VSP target temperature 520 / 534 | 支持单区或双区控制。命令仅携带所填温区，实际温控及同步行为以车辆为准 |
 | C03 | 车辆允许的最低／最高温度 | VSP 目标温度 metadata | 已读；手机是否会动态重建范围需验收。LO / HI 端点语义不能仅按数字断定 |
 | C04 | 单一舱内温度 `insideTempCelsius` | VSP 双区 current temperature 521 / 535 | 待接入；只有共用舱温，须明确标注共用来源，不伪造两只独立传感器 |
 | C05 | 车外温度 `outsideTempCelsius` | CSM outside_temperature，参数 4 | 可补；不是双区舱温，也不能直接塞成目标温度 |
@@ -103,7 +105,7 @@
 | C07 | 自动温控 `isAutoConditioningOn` / hvacAutoRequest | VSP autoClimateOn；fanAuto 仅相近 | r25 只读 autoClimateOn；不声明独立 fanAuto 或压缩机状态 |
 | C08 | 左／右送风方向 | VSP 上／中／下 vents 和 AUTO | 条件；原始枚举不等价于三个布尔位，先核实映射及车型差异 |
 | C09 | 前／后窗除霜状态 | VSP 前／后窗 heating | r25 分别只读前／后窗 heating；前除霜不等于最大除霜，后窗不代表镜面加热 |
-| C10 | 原始 defrostMode、Swift `defrostOn`、setPreconditioningMax | VSP maxDefrostOn，条件 | r25 从 wire 保留 off / normal / max，maxDefrostOn 仅 max=true；原生写入调用官方 HvacSetPreconditioningMaxAction，需要 Driver、新鲜读数和明确的本次会话授权；现场效果待验收 |
+| C10 | 原始 defrostMode、Swift `defrostOn`、setPreconditioningMax | VSP maxDefrostOn，条件 | r25 从 wire 保留 off / normal / max，maxDefrostOn 仅 max=true；原生写入调用官方 HvacSetPreconditioningMaxAction，车辆蓝牙已连接且本机已有 Driver 身份即可发起，操作结果以车辆回执为准；现场效果待验收 |
 | C11 | 内循环、独立 compressor、MAX AC、zonesSynced、fanAuto、ventsAuto | VSP 有定义；当前 BLE 模型缺少直接同义状态 | 保留为“Ultra 有、BLE 证据不足”；不能从相同设温、空调开启或自动模式推断 |
 | C12 | 前排座椅加热 0–3、setSeatHeater | VSP seats on + level 0–2 | 条件；先核实 Ultra on/level 与 Tesla off/low/medium/high 的组合编码，不直接 clamp 丢档 |
 | C13 | 后排／靠背／第三排座椅加热 | 当前 LIVI 模板只定义前排两个座椅 | 保留；需要真实座位布局和已核实的原生扩展，不能复用前排 IID |
@@ -172,7 +174,7 @@
 1. 只查询对应类别；固定 schema 的请求／响应字段有合成报文测试；缺字段、零值、负功率、NaN、无效／未来／过期时间分别覆盖。
 2. 数据沿 `Tesla 解码 → 通用 vehicle 模型 → Feed → VSP / CSM / 网页` 复用；分类失败不使其他类别失效，换车／断连不能继承上次上下文值。
 3. VSP 验证声明、读取、订阅、变化通知和失效；只读字段不可写，不可用值不变成演示数据。CSM 验证实际二进制参数与 identification 声明同步。
-4. 温控仍保持 Driver 与 Monitor 身份分离；当前会话授权、撤销、迟到回复、单次发送、ACK 与真实读回、停止／换车边界不得退化。
+4. 温控保持 Driver 与 Monitor 身份分离。验证当前会话归属、迟到回复、单次发送、ACK 与真实读回、停止和换车。
 5. 前端使用已有共享组件，构建 `web/dist/`；桌面和车机尺寸验证实际渲染、未知／过期值以及控制不误发。按变更范围运行仓库要求的 Rust／页面回归。
 6. 现场单列 BLE 授权／原始读数、iPhone Ultra 通道、原生控件是否显示、实际车辆结果与读回。未做实车测试始终保留“未运行”，不以浏览器、本地协议或进程存活替代。
 

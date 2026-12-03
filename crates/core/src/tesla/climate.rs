@@ -25,15 +25,20 @@ impl ClimateCommand {
                 driver_celsius,
                 passenger_celsius,
             } => {
-                if [driver_celsius, passenger_celsius]
-                    .iter()
-                    .any(|t| !t.is_finite() || !(0.0..=50.0).contains(t))
-                {
-                    return Err(Error::Malformed);
+                if driver_celsius.is_none() && passenger_celsius.is_none() {
+                    return Err(Error::InvalidTemperature);
                 }
                 let mut value = proto::nested(5, &proto::nested(3, &[]));
-                proto::fixed(6, driver_celsius.to_bits(), &mut value);
-                proto::fixed(7, passenger_celsius.to_bits(), &mut value);
+                // Tesla's set_temps proxy leaves unspecified zones at the
+                // protobuf default, so their float fields are absent on the wire.
+                for (field, target) in [(6, driver_celsius), (7, passenger_celsius)] {
+                    if let Some(t) = target {
+                        if !(t > 0.0 && t <= 50.0) {
+                            return Err(Error::InvalidTemperature);
+                        }
+                        proto::fixed(field, t.to_bits(), &mut value);
+                    }
+                }
                 (14, value)
             }
         };

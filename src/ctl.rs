@@ -50,7 +50,7 @@ pub async fn dispatch(a: &Arc<Admin>, method: &str, args: &Value) -> Result<Valu
             network_info(&crate::uci::Package::read(Path::new("/etc/config/wireless"))?, &crate::uci::Package::read(Path::new("/etc/config/network"))?, &a.policy().wifi_iface, a.wifi.as_ref().map(|w|w.0.as_str()).unwrap_or(""))?
         },
         #[cfg(feature = "tesla")]
-        "tesla_status" | "tesla_configure" | "tesla_connect" | "tesla_disconnect" | "tesla_pair" | "tesla_cancel" | "tesla_retry" | "tesla_climate_pair" | "tesla_climate_query" | "tesla_climate_command" | "tesla_ultra_control" => crate::admin::tesla::dispatch(a, method, args).await?,
+        "tesla_status" | "tesla_configure" | "tesla_connect" | "tesla_disconnect" | "tesla_pair" | "tesla_cancel" | "tesla_retry" | "tesla_climate_pair" | "tesla_climate_query" | "tesla_climate_command" => crate::admin::tesla::dispatch(a, method, args).await?,
         #[cfg(not(feature = "tesla"))]
         "tesla_status" => return Err("此构建未启用 Tesla 支持".into()),
         "diag" => json!({"diag": crate::console::diagnosis(a), "stats": crate::console::stats(a), "context":crate::console::connection_context(a)}),

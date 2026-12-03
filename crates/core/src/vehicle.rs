@@ -2,7 +2,7 @@
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ClimateCommand {
     Power { on: bool },
-    SetTemperature { driver_celsius: f32, passenger_celsius: f32 },
+    SetTemperature { driver_celsius: Option<f32>, passenger_celsius: Option<f32> },
     MaxDefrost { on: bool },
 }
 

@@ -224,20 +224,9 @@ impl Hub {
         let climate_control = probe.as_ref().map_or(serde_json::json!({"context":self.vehicle.climate().context,"available":false,"allowed":false}), |p| p.climate_control());
         serde_json::json!({"enabled":ultra::enabled(),"channels":channels,"climate_control":climate_control,"session":self.media_generation()})
     }
-    pub fn set_ultra_climate_control(&self, enabled: bool, session: u64, context: u64) -> Result<(), &'static str> {
-        self.set_ultra_climate_scope(enabled,session,context,false)
-    }
-    pub fn set_ultra_climate_scope(&self, enabled: bool, session: u64, context: u64, max_defrost: bool) -> Result<(), &'static str> {
-        let admission = self.phones.snapshot().admission;
-        let probe = self.ultra_probe.lock().unwrap();
-        if session != self.media_generation() { return Err("CarPlay 会话已变化，请刷新后重新确认"); }
-        let Some(probe) = probe.upgrade() else { return if enabled { Err("当前没有 Ultra 会话") } else { Ok(()) }; };
-        if enabled && (!self.phone_verified.load(Ordering::Acquire) || !self.has_phone_session() || !admission || self.planned_restart.load(Ordering::Acquire)) { return Err("请先连接并认证当前 iPhone"); }
-        probe.set_climate_scope(enabled, context, max_defrost)
-    }
     pub(crate) fn set_ultra_probe(&self, probe: Option<&Arc<ultra::Probe>>) {
         let mut current = self.ultra_probe.lock().unwrap();
-        if let Some(previous) = current.upgrade() { previous.revoke_climate_control(); }
+        if let Some(previous) = current.upgrade() { previous.retire(); }
         *current = probe.map_or_else(std::sync::Weak::new, Arc::downgrade);
     }
     fn display(&self, state: &str) {
@@ -541,32 +530,32 @@ impl Hub {
         }
         self.planned_restart.store(true, Ordering::Release);
         let sent = self.control.try_send(Control::EndSession).is_ok();
-        if sent { self.revoke_ultra_climate_control(); }
+        if sent { self.retire_ultra_probe(); }
         if !sent {
             self.planned_restart.store(false, Ordering::Release);
         }
         sent
     }
     pub fn has_phone_session(&self) -> bool { self.phone_active.load(Ordering::Acquire) }
-    fn revoke_ultra_climate_control(&self) {
-        if let Some(probe) = self.ultra_probe.lock().unwrap().upgrade() { probe.revoke_climate_control(); }
+    fn retire_ultra_probe(&self) {
+        if let Some(probe) = self.ultra_probe.lock().unwrap().upgrade() { probe.retire(); }
     }
     pub fn pause_phone(&self) -> std::io::Result<u64> {
         let epoch = self.phones.pause()?;
-        self.revoke_ultra_climate_control();
+        self.retire_ultra_probe();
         *self.pair_setup_until.lock().unwrap() = None;
         Ok(epoch)
     }
     pub fn pause_phone_if_current(&self,expected:u64)->std::io::Result<u64> {
         let epoch=self.phones.pause_if_current(expected)?;
-        self.revoke_ultra_climate_control();
+        self.retire_ultra_probe();
         *self.pair_setup_until.lock().unwrap()=None;
         Ok(epoch)
     }
     /// Standby must not turn a terminal trust failure into permission to retry the same phone.
     pub fn pause_phone_automatically(&self,expected:u64)->std::io::Result<u64> {
         let epoch=self.phones.pause_automatically(expected)?;
-        self.revoke_ultra_climate_control();
+        self.retire_ultra_probe();
         *self.pair_setup_until.lock().unwrap()=None;
         Ok(epoch)
     }
@@ -2100,8 +2089,8 @@ mod wire_tests {
         let now=vehicle::now_ms();
         h.vehicle.publish_climate(true,Some(f50_core::vehicle::ClimateState{sampled_ms:Some(now),..Default::default()}),Some(now));
         let mut vehicle_requests=h.vehicle.take_climate_requests().unwrap();
-        let (vehicle_grant,_)=tokio::sync::watch::channel(Some(h.vehicle.climate().context));
-        let _readback=h.vehicle.request_climate(&h.vehicle.climate(),Some(f50_core::vehicle::ClimateCommand::Power{on:true}),vehicle_grant.subscribe(),[false;2]).unwrap();
+        let (phone,_)=tokio::sync::watch::channel(true);
+        let _readback=h.vehicle.request_climate(h.vehicle.climate().context, f50_core::vehicle::ClimateCommand::Power{on:true}, phone.subscribe()).unwrap();
         let delayed_vehicle=vehicle_requests.recv().await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

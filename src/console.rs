@@ -894,7 +894,7 @@ async fn tesla_post(State(a): State<Arc<Admin>>, UrlPath(method): UrlPath<String
     }
     match method.as_str() {
         "tesla_status" | "tesla_configure" | "tesla_connect" | "tesla_disconnect" | "tesla_pair" | "tesla_cancel" | "tesla_retry"
-        | "tesla_climate_pair" | "tesla_climate_query" | "tesla_climate_command" | "tesla_ultra_control" => {}
+        | "tesla_climate_pair" | "tesla_climate_query" | "tesla_climate_command" => {}
         _ => return fail(StatusCode::NOT_FOUND, "未知 Tesla 操作"),
     }
     let Ok(args) = serde_json::from_slice::<Value>(&body) else { return fail(StatusCode::BAD_REQUEST, "格式无效") };
