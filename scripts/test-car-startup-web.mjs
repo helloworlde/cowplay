@@ -59,7 +59,8 @@ try {
     await b.wait(() => b.evaluate("document.body.dataset.scene === 'connecting'"), 'active saved phone');
     assert.equal(await b.evaluate("document.querySelector('#c-title').textContent"), '另一部 iPhone', 'an old completed pairing cannot override the current phone');
 
-    await service.fixture({phase:'closed', device:null, currentPhone:A, stateHold:true, clear:true});
+    // Keep B current until the user's first explicit switch to A is accepted.
+    await service.fixture({phase:'closed', device:null, stateHold:true, clear:true});
     await b.wait(async () => (await service.fixture({})).pendingStates > 0, 'old phone state is delayed');
     await b.evaluate("[...document.querySelectorAll('#c-body button')].find(e => e.textContent === '换一台 iPhone').click()");
     await b.wait(() => b.evaluate("[...document.querySelectorAll('.choice')].some(e => e.textContent.includes('测试 iPhone'))"), 'saved-phone chooser');
