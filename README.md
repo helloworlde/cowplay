@@ -8,7 +8,10 @@ CowPlay 是开源的无线 CarPlay 接收端。iPhone 通过蓝牙和 Wi-Fi 连�
 
 主要适配中兴 F50 / MU300 OpenWrt，也提供 Linux x86_64 和 ARM64 安装包，包含 64 位树莓派系统。当前提供开发预发布（Pre-release），欢迎测试和反馈。
 
-[快速上手](#快速上手) · [下载](https://github.com/helloworlde/cowplay/releases) · [功能截图](#功能截图) · [文档](#文档)
+[官网](https://cowplay.hellowood.dev/) · [快速上手](#快速上手) · [下载](https://github.com/helloworlde/cowplay/releases) · [功能截图](#功能截图) · [文档](#文档)
+
+[![Release](https://img.shields.io/github/v/release/helloworlde/cowplay?include_prereleases&label=release)](https://github.com/helloworlde/cowplay/releases)
+[![License](https://img.shields.io/github/license/helloworlde/cowplay?color=345dcc)](LICENSE)
 
 ## 可以做什么
 
@@ -79,7 +82,7 @@ CowPlay 是开源的无线 CarPlay 接收端。iPhone 通过蓝牙和 Wi-Fi 连�
 
 从 [GitHub Releases](https://github.com/helloworlde/cowplay/releases) 选择开发预发布，按[命令行安装步骤](docs/INSTALL-OPENWRT.md#命令行首次安装)安装同一版本的 `cowplay` 和 `luci-app-cowplay`。只有 LuCI 页面时，也可以使用[网页安装步骤](docs/INSTALL-OPENWRT.md#首次安装只有-luci-软件包页时)。
 
-安装后打开 LuCI「服务 → CowPlay」，按说明配置配件身份、热点信息和 HTTPS 证书，再启动服务。MU300 蓝牙由 CowPlay 初始化，无需另装 BlueZ。后续通过 LuCI 更新，保留配置与配对。
+安装后打开 LuCI「服务 → CowPlay」，按说明配置配件身份、热点信息和 HTTPS 证书，再启动服务。MU300 蓝牙由 CowPlay 初始化，无需另装 BlueZ。后续通过 LuCI 更新，保留配置与配对。使用镜像时，在「系统 → 安装与升级」的「更新主机」填写域名，按[发布说明](docs/RELEASES.md#cloudflare-与自建更新源)选择渠道。
 
 #### Linux / 64 位树莓派
 
