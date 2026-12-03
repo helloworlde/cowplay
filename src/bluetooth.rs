@@ -1593,6 +1593,7 @@ pub(crate) mod recovery_tests {
         pair_replied: AtomicBool,
         pair_browse_pending: AtomicBool,
         hold_pair_start: AtomicBool,
+        disconnecting: tokio::sync::Notify,
         hold_disconnect: AtomicBool,
         disconnect_release: tokio::sync::Notify,
     }
@@ -1684,7 +1685,10 @@ pub(crate) mod recovery_tests {
         }
         async fn disconnect(&self) -> zbus::fdo::Result<()> {
             self.0.disconnects.fetch_add(1, Ordering::SeqCst);
-            if self.0.hold_disconnect.load(Ordering::SeqCst) { self.0.disconnect_release.notified().await; }
+            if self.0.hold_disconnect.load(Ordering::SeqCst) {
+                self.0.disconnecting.notify_one();
+                self.0.disconnect_release.notified().await;
+            }
             tokio::time::sleep(Duration::from_millis(self.0.disconnect_delay_ms.load(Ordering::SeqCst))).await;
             if self.0.fail_disconnect.load(Ordering::SeqCst) {
                 return Err(zbus::fdo::Error::Failed(
@@ -2566,26 +2570,55 @@ pub(crate) mod recovery_tests {
     }
     #[tokio::test]
     async fn confirmed_bond_cleanup_failure_is_visible_and_cannot_invite() {
-        let (manager,server,_a,_b,hub,_dir)=phones_fixture().await;
-        manager.connection.object_server().at(AGENT,Agent(Arc::downgrade(&manager))).await.unwrap();
-        crate::phone_flow::pair_new(&manager,&hub).await.unwrap();
-        const TARGET:&str="/org/bluez/hci0/dev_00_11_22_33_44_88";
-        let remote=nearby(&manager,&server,TARGET,"iPhone X","phone").await;
-        remote.hold_pair_reply.store(true,Ordering::SeqCst);
-        remote.orphan_pair_reply.store(true,Ordering::SeqCst);
-        remote.fail_disconnect.store(true,Ordering::SeqCst);
-        crate::phone_flow::pair_device(&manager,&hub,TARGET,manager.status().generation).await.unwrap();
-        wait_for(||manager.status().request.is_some()).await;
-        let status=manager.status();manager.confirm(status.generation,status.request.unwrap(),true).unwrap();
-        wait_for(||manager.status().pairing_error.as_ref().is_some_and(|e|e.contains("清理未完成"))).await;
-        let error=manager.status().pairing_error.unwrap();
-        assert!(error.contains("蓝牙绑定已保存") && error.contains("synthetic cancellation failure"),"{error}");
-        assert_eq!(remote.disconnects.load(Ordering::SeqCst),1,"a failed cleanup must not be retried inside the same handoff");
-        assert_eq!(remote.calls.load(Ordering::SeqCst),0);
+        let (manager, server, _a, _b, hub, _dir) = phones_fixture().await;
+        manager.connection.object_server().at(AGENT, Agent(Arc::downgrade(&manager))).await.unwrap();
+        crate::phone_flow::pair_new(&manager, &hub).await.unwrap();
+        const TARGET: &str = "/org/bluez/hci0/dev_00_11_22_33_44_88";
+        let remote = nearby(&manager, &server, TARGET, "iPhone X", "phone").await;
+        remote.hold_pair_reply.store(true, Ordering::SeqCst);
+        remote.orphan_pair_reply.store(true, Ordering::SeqCst);
+        remote.hold_disconnect.store(true, Ordering::SeqCst);
+        remote.fail_disconnect.store(true, Ordering::SeqCst);
+
+        let generation = manager.status().generation;
+        let stopped = manager.prepare_pair(TARGET, generation).await.unwrap();
+        let epoch = hub.phones.epoch();
+        let pairing = async {
+            let result = manager.pair(TARGET, generation, stopped).await;
+            crate::phone_flow::finish_pairing_result(&manager, &hub, TARGET, generation, epoch, result).await;
+        };
+        tokio::pin!(pairing);
+        let confirm_and_wait_for_cleanup = async {
+            wait_for(|| manager.status().request.is_some()).await;
+            manager.confirm(generation, manager.status().request.unwrap(), true).unwrap();
+            remote.disconnecting.notified().await;
+        };
+        tokio::select! {
+            () = &mut pairing => panic!("pairing ended before SDP cleanup: {:?}", manager.status().pairing_error),
+            () = confirm_and_wait_for_cleanup => {},
+        }
+        assert_eq!(manager.status().phase, "Paired");
+        assert!(remote.pair_browse_pending.load(Ordering::SeqCst));
+        assert_eq!(remote.calls.load(Ordering::SeqCst), 0);
+
+        // Model a reply beyond the old one-second polling deadline, within the real Disconnect budget.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(1200)).await;
+        tokio::time::resume();
+        remote.hold_disconnect.store(false, Ordering::SeqCst);
+        remote.disconnect_release.notify_one();
+        pairing.await;
+
+        let error = manager.status().pairing_error.expect("the failed SDP cleanup must be visible");
+        assert!(error.contains("蓝牙绑定已保存") && error.contains("清理未完成"), "{error}");
+        assert!(error.contains("synthetic cancellation failure"), "{error}");
+        assert_eq!(remote.disconnects.load(Ordering::SeqCst), 1, "a failed cleanup must not be retried inside the same handoff");
+        assert_eq!(remote.calls.load(Ordering::SeqCst), 0);
         assert!(remote.paired.load(Ordering::SeqCst));
-        assert_eq!(remote.cancel_pairings.load(Ordering::SeqCst),0);
-        assert!(manager.state.lock().unwrap().pairing_stop.is_some(),"another command must finish failed cleanup before proceeding");
-        remote.fail_disconnect.store(false,Ordering::SeqCst);
+        assert!(!remote.pair_replied.load(Ordering::SeqCst));
+        assert_eq!(remote.cancel_pairings.load(Ordering::SeqCst), 0);
+        assert!(manager.state.lock().unwrap().pairing_stop.is_some(), "another command must finish failed cleanup before proceeding");
+        remote.fail_disconnect.store(false, Ordering::SeqCst);
         manager.cancel().await.unwrap();
         assert!(manager.state.lock().unwrap().pairing_stop.is_none());
     }
