@@ -1778,6 +1778,10 @@ esac
             assert_eq!(update_url_from_host(host, None).unwrap(), None, "{host}");
         }
         for (host, expected) in [
+            (
+                "cowplay-dev.hellowood.dev",
+                "https://cowplay-dev.hellowood.dev/cowplay/api/latest.json",
+            ),
             ("cowplay.account.workers.dev", "https://cowplay.account.workers.dev/cowplay/api/latest.json"),
             ("cowplay.pages.dev", "https://cowplay.pages.dev/cowplay/api/latest.json"),
             ("updates.example.test", "https://updates.example.test/cowplay/api/latest.json"),

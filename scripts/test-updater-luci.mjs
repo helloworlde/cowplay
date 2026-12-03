@@ -95,7 +95,7 @@ try {
  await b.evaluate("(async()=>{window.releaseOldUpdateStatus();await window.pendingOldUpdateStatus;window.restoreUpdateStatus()})()");
  assert.equal(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('0.3.15-r0 / aarch64_generic')"),true);
  checks.push('a late update_status response cannot overwrite a newer candidate');
- const cloudflare='cowplay.account.workers.dev';
+ const cloudflare='cowplay-dev.hellowood.dev';
  const selfHosted='198.51.100.7:10443';
  const editHost=async host=>b.evaluate(`(()=>{
   const input=document.querySelector('[aria-label="更新主机"]');
@@ -137,7 +137,7 @@ try {
  assert.equal((await calls()).filter(c=>c.method==='update_set_url').at(-1).args.url,'github.com');
  await patch({update_url:'https://legacy.example.test/alternate/current.json'});
  assert.equal(await hostValue(),'legacy.example.test','existing full URLs display only their host');
- checks.push('host-only Cloudflare, custom IP and port, explicit GitHub, and existing full URLs');
+ checks.push('host-only Cloudflare R2, custom IP and port, explicit GitHub, and existing full URLs');
  assert.deepEqual(b.errors,[]);console.log(JSON.stringify({runtime:process.env.LUCI_DEVICE_APPEND==='1'?'pinned upstream plus observed append replay':'pinned upstream',checks,shots,errors:b.errors},null,2));
 } catch(e) { console.log(JSON.stringify({error:String(e),errors:b.errors,text:await b.evaluate('document.body.innerText'),shot:await b.shot('updater-failure')}));throw e; }
 finally {await b.close();await luci.close();await service.close();}
