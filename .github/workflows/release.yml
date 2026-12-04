@@ -40,7 +40,7 @@ jobs:
         env:
           CHROME_BIN: google-chrome
           LUCI_RUNTIME_DIR: target/luci-runtime
-        run: make ci-browser
+        run: dbus-run-session -- make ci-browser
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # Cargo unpacks the cached archives inside the build container.
