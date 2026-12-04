@@ -1,0 +1,52 @@
+name: Isolate CowPlay headless Chrome startup
+
+on:
+  push:
+    branches: [codex/cowplay-r2-edge-probe-20261204]
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    strategy:
+      fail-fast: false
+      matrix:
+        launch: [default, dbus-session]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          ref: v0.0.2-r44
+          persist-credentials: false
+      - uses: actions/setup-node@101b3474143230c3562bd21f0b3c3f8254784571
+        with:
+          node-version: '24'
+      - name: Measure the unchanged CowPlay browser entry point
+        env:
+          CHROME_BIN: google-chrome
+          STARTUP_MODE: ${{ matrix.launch }}
+        run: |
+          set -euo pipefail
+          google-chrome --version
+          cat > .chrome-startup-probe.mjs <<'JS'
+          import {start} from './scripts/lib/ui-browser.mjs';
+          const time = Date.now();
+          try {
+            const browser = await start();
+            console.log('headless startup ms', Date.now() - time);
+            await browser.close();
+          } catch (error) {
+            console.log('headless startup failed', Date.now() - time, error.message);
+            console.log('process exit', error.chromeExit, 'dbus errors', (error.chromeLog?.match(/dbus\/bus.cc/g) || []).length);
+            throw error;
+          }
+          JS
+          if [ "$STARTUP_MODE" = dbus-session ]; then
+            dbus-run-session -- node .chrome-startup-probe.mjs
+            dbus-run-session -- node scripts/test-access-setup-web.mjs
+          else
+            node .chrome-startup-probe.mjs
+            node scripts/test-access-setup-web.mjs
+          fi
