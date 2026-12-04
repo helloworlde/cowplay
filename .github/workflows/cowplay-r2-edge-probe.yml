@@ -1,0 +1,33 @@
+name: Check CowPlay R2 edge from the ARM64 runner
+
+on:
+  push:
+    branches: [codex/cowplay-r2-edge-probe-20261204]
+
+permissions: {}
+
+jobs:
+  public-edge:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 4
+    steps:
+      - name: Probe the exact download routes without credentials
+        run: |
+          set -euo pipefail
+          base=https://cowplay-dev.hellowood.dev
+          probe() {
+            local path=$1 expected=$2
+            local result status
+            result=$(curl --disable --silent --show-error --noproxy '*' --proto '=https' \
+              --connect-timeout 10 --max-time 20 --max-filesize 65536 \
+              --output /dev/null --write-out '%{http_code} challenge=%header{cf-mitigated} ray=%header{cf-ray}' "$base$path")
+            printf '%s %s\n' "$path" "$result"
+            status=$(cut -d ' ' -f 1 <<< "$result")
+            [[ "$status" =~ ^($expected)$ ]]
+          }
+          failed=false
+          probe /cowplay/api/latest.json 200 || failed=true
+          probe /cowplay/releases/v0.0.2-r43/SHA256SUMS 200 || failed=true
+          probe /cowplay/releases/v0.0.2-r44/SHA256SUMS '200|404' || failed=true
+          probe /cowplay/api/r44-release-probe-unknown.json '302|401|403' || failed=true
+          test "$failed" = false
