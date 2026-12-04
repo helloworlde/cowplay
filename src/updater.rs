@@ -331,7 +331,7 @@ fn public(j: &Job) -> Value {
         "installed":j.installed,"backup":j.backup,"service_was_running":j.was_running,
         "packages":j.manifest.as_ref().map(|m| &m.packages),"recovery_required":j.applying && j.phase!="complete"})
 }
-async fn run(p: &Paths, tool: &str, args: &[String], seconds: u64) -> Result<(bool, Vec<u8>)> {
+async fn run(p: &Paths, tool: &str, args: &[String], budget: Duration) -> Result<(bool, Vec<u8>)> {
     let mut command = tokio::process::Command::new(p.at(tool));
     command.as_std_mut().process_group(0);
     let mut child = command
@@ -348,7 +348,7 @@ async fn run(p: &Paths, tool: &str, args: &[String], seconds: u64) -> Result<(bo
         .map_err(|_| format!("无法启动 {tool}"))?;
     let pid = child.id();
     let mut stdout = child.stdout.take().ok_or("无法读取命令结果")?;
-    let result = tokio::time::timeout(Duration::from_secs(seconds), async {
+    let result = tokio::time::timeout(budget, async {
         let mut bytes = Vec::new();
         (&mut stdout)
             .take((MAX_JSON + 1) as u64)
@@ -378,7 +378,7 @@ fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| (*s).into()).collect()
 }
 async fn required(p: &Paths, tool: &str, args: &[String], seconds: u64) -> Result<Vec<u8>> {
-    let (ok, bytes) = run(p, tool, args, seconds).await?;
+    let (ok, bytes) = run(p, tool, args, Duration::from_secs(seconds)).await?;
     if !ok {
         return Err(format!("{tool} 操作失败；请在设备本地检查系统日志"));
     }
@@ -856,9 +856,47 @@ async fn verify_packages(p: &Paths, dir: &Path, m: &Manifest) -> Result<u64> {
     Ok(installed_size)
 }
 async fn service(p: &Paths, action: &str) -> Result<bool> {
-    Ok(run(p, "etc/init.d/cowplay", &strings(&[action]), 30)
-        .await?
-        .0)
+    Ok(run(
+        p,
+        "etc/init.d/cowplay",
+        &strings(&[action]),
+        Duration::from_secs(30),
+    )
+    .await?
+    .0)
+}
+async fn wait_for_service_ready(p: &Paths) -> Result<()> {
+    use tokio::time::{Instant, sleep_until};
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let running_args = strings(&["running"]);
+    let health_args = strings(&["ctl", "status"]);
+    let mut saw_running = false;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let (running, _) = run(p, "etc/init.d/cowplay", &running_args, remaining).await?;
+        if running {
+            saw_running = true;
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            // procd reports the process before CowPlay binds its management socket.
+            let (ok, reply) = run(p, "usr/bin/cowplay", &health_args, remaining).await?;
+            if ok
+                && serde_json::from_slice::<Value>(&reply)
+                    .ok()
+                    .and_then(|v| v["pid"].as_u64())
+                    .is_some_and(|pid| (2..=u64::from(u32::MAX)).contains(&pid))
+            {
+                return Ok(());
+            }
+        }
+        sleep_until((Instant::now() + Duration::from_secs(1)).min(deadline)).await;
+    }
+    if saw_running {
+        Err("新版管理接口尚未就绪；请检查日志".into())
+    } else {
+        Err("新版服务未恢复运行；请检查日志，配置及备份保留".into())
+    }
 }
 async fn stopped(p: &Paths, pid: Option<u32>) -> Result<()> {
     for _ in 0..20 {
@@ -1077,25 +1115,7 @@ async fn apply_verified(p: &Paths, j: &mut Job, m: &Manifest) -> Result<()> {
         if !service(p, "start").await? {
             return Err("新版服务启动失败；配置及升级前备份保留".into());
         }
-        let mut running = false;
-        for _ in 0..15 {
-            if service(p, "running").await? {
-                running = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        if !running {
-            return Err("新版服务未恢复运行；请检查日志，配置及备份保留".into());
-        }
-        let health = required(p, "usr/bin/cowplay", &strings(&["ctl", "status"]), 15).await?;
-        if serde_json::from_slice::<Value>(&health)
-            .ok()
-            .and_then(|v| v["pid"].as_u64())
-            .is_none()
-        {
-            return Err("新版管理接口尚未就绪；请检查日志".into());
-        }
+        wait_for_service_ready(p).await?;
     }
     persist_restore(p, j, m)?;
     j.phase = "complete".into();
@@ -2108,6 +2128,65 @@ esac
                 }
             }
         }
+    }
+    #[tokio::test]
+    async fn update_waits_for_the_management_interface_after_procd_reports_running() {
+        let (_tmp, p, mut j) = fixture();
+        fs::write(p.at("running"), b"").unwrap();
+        write(&p.jobs().join("active"), j.id.as_bytes()).unwrap();
+        script(
+            &p,
+            "usr/bin/cowplay",
+            r#"
+printf 'health\n' >> "$R/events"
+if [ ! -e "$R/socket_started" ]; then
+    touch "$R/socket_started"
+    exit 1
+fi
+if [ ! -e "$R/admin_ready" ]; then
+    touch "$R/admin_ready"
+    printf '{"error":"management startup pending"}'
+    exit 0
+fi
+printf '{"pid":1234}'
+"#,
+        );
+        let manifest = j.manifest.clone().unwrap();
+        let result = apply_verified(&p, &mut j, &manifest).await;
+        finish(&p, &mut j, result, false).await.unwrap();
+
+        assert_eq!(j.phase, "complete", "{}", j.message);
+        let events = events(&p);
+        assert_eq!(events.lines().filter(|line| *line == "start").count(), 1);
+        assert_eq!(events.lines().filter(|line| *line == "health").count(), 3);
+        assert!(events.find("start").unwrap() < events.find("health").unwrap());
+        assert!(Path::new(j.backup.as_ref().unwrap()).exists());
+        assert!(p.at("running").exists());
+        assert!(!p.jobs().join("active").exists());
+        assert!(!p.at("etc/cowplay/firmware-restore/blocked").exists());
+    }
+    #[tokio::test]
+    async fn update_keeps_recovery_available_when_the_management_interface_never_starts() {
+        let (_tmp, p, mut j) = fixture();
+        fs::write(p.at("running"), b"").unwrap();
+        write(&p.jobs().join("active"), j.id.as_bytes()).unwrap();
+        script(
+            &p,
+            "usr/bin/cowplay",
+            r#"printf 'health\n' >> "$R/events"
+exit 1"#,
+        );
+        let manifest = j.manifest.clone().unwrap();
+        let result = apply_verified(&p, &mut j, &manifest).await;
+        finish(&p, &mut j, result, false).await.unwrap();
+
+        assert_eq!(j.phase, "failed");
+        assert!(events(&p).lines().filter(|line| *line == "health").count() >= 2);
+        assert!(j.applying);
+        assert!(Path::new(j.backup.as_ref().unwrap()).exists());
+        assert!(!p.at("running").exists());
+        assert!(p.jobs().join("active").exists());
+        assert!(p.at("etc/cowplay/firmware-restore/blocked").exists());
     }
     #[tokio::test]
     async fn first_install_enables_next_boot_without_starting() {
