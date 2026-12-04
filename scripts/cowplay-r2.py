@@ -371,12 +371,15 @@ class Remote:
         self.base = base
         self.auth = auth
 
-    def transfer(self, key, output, *, source=None, headers=()):
+    def transfer(self, key, output, *, source=None, headers=(), accepted=(200,)):
+        endpoint = "R2 S3 origin" if self.auth else "public mirror"
+        method = "GET" if source is None else "PUT"
         args = [
             "curl", "--disable", "--silent", "--show-error", "--noproxy", "*", "--globoff",
             "--proto", "=https", "--connect-timeout", "10", "--max-time", "180",
             "--max-filesize", str(file_limit(key.rsplit("/", 1)[-1])),
-            "--output", str(output), "--write-out", "%{http_code}\n%header{etag}\n",
+            "--output", str(output), "--write-out",
+            "%{http_code}\n%header{etag}\n%header{cf-mitigated}\n%header{cf-ray}\n",
         ]
         if self.auth:
             args.extend(["--config", "-"])
@@ -389,27 +392,32 @@ class Remote:
             env=env_without_credentials(),
         )
         if result.returncode != 0:
-            raise ReleaseError(f"HTTPS transfer failed for {key} (curl {result.returncode})")
-        status, _, etag = result.stdout.partition("\n")
-        return int(status), etag.strip()
+            raise ReleaseError(f"{endpoint} {method} {key} HTTPS transfer failed (curl {result.returncode})")
+        status, etag, mitigation, ray, _ = result.stdout.split("\n", 4)
+        status = int(status)
+        if status not in accepted:
+            detail = f"{endpoint} {method} {key} returned HTTP {status}"
+            if mitigation.strip() == "challenge":
+                detail += ", Cloudflare challenge"
+            if re.fullmatch(r"[0-9a-fA-F]{16}(?:-[A-Z]{3})?", ray.strip()):
+                detail += f", Ray ID {ray.strip()}"
+            raise ReleaseError(detail)
+        return status, etag.strip()
 
     def get(self, key, output, *, optional=False):
-        status, etag = self.transfer(key, output)
-        if optional and status == 404:
+        status, etag = self.transfer(key, output, accepted=(200, 404) if optional else (200,))
+        if status == 404:
             return None
-        if status != 200:
-            raise ReleaseError(f"GET {key} returned HTTP {status}")
         check_file(output)
         return etag
 
     def put(self, key, source, reply, condition):
         cache = "no-store" if key == LATEST else "public, max-age=86400, immutable"
         content_type = "application/json" if key.endswith(".json") else "application/octet-stream"
-        status, _ = self.transfer(key, reply, source=source, headers=[
-            condition, ("Cache-Control", cache), ("Content-Type", content_type),
-        ])
-        if status not in (200, 201, 204, 412):
-            raise ReleaseError(f"PUT {key} returned HTTP {status}")
+        status, _ = self.transfer(
+            key, reply, source=source, accepted=(200, 201, 204, 412),
+            headers=[condition, ("Cache-Control", cache), ("Content-Type", content_type)],
+        )
         return status != 412
 
 

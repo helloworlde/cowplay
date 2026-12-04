@@ -37,6 +37,8 @@ class Store(ThreadingHTTPServer):
         self.files = {}
         self.writes = []
         self.public_overrides = {}
+        self.deny_origin_catalog = False
+        self.challenge_public_catalog = False
         self.reject_catalog_write = False
         self.override_after_catalog_write = None
         self.bucket = None
@@ -56,10 +58,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def send(self, status, data=b"", etag=None):
+    def send(self, status, data=b"", etag=None, headers=()):
         self.send_response(status)
         if etag is not None:
             self.send_header("ETag", etag)
+        for name, value in headers:
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Connection", "close")
         self.end_headers()
@@ -86,6 +90,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send(403)
             return
         key = self.path.removeprefix(self.signed_prefix) if signed else self.path.removeprefix("/")
+        if key == r2.LATEST:
+            if signed and self.server.deny_origin_catalog:
+                self.send(403, b"synthetic private error body")
+                return
+            if not signed and self.server.challenge_public_catalog:
+                self.send(403, b"synthetic private error body",
+                          headers=(("cf-mitigated", "challenge"), ("cf-ray", "0123456789abcdef-SIN")))
+                return
         with self.server.lock:
             value = self.server.files.get(key)
             if not signed:
@@ -361,6 +373,22 @@ class ReleaseTests(unittest.TestCase):
         self.sign_checksums(assets)
         with self.assertRaisesRegex(r2.ReleaseError, "Signed manifest"):
             self.publish((assets, latest))
+        self.assertEqual(self.store.writes, [])
+
+    def test_catalog_403_distinguishes_the_r2_origin_from_a_public_challenge(self):
+        bundle = self.bundle("0.0.2-r44")
+        self.store.deny_origin_catalog = True
+        with self.assertRaisesRegex(r2.ReleaseError, f"R2 S3 origin GET {r2.LATEST} returned HTTP 403$"):
+            self.publish(bundle)
+        self.assertEqual(self.store.writes, [])
+
+        self.store.deny_origin_catalog = False
+        self.store.challenge_public_catalog = True
+        with self.assertRaisesRegex(
+            r2.ReleaseError,
+            f"public mirror GET {r2.LATEST} returned HTTP 403, Cloudflare challenge, Ray ID 0123456789abcdef-SIN$",
+        ):
+            self.publish(bundle)
         self.assertEqual(self.store.writes, [])
 
     @unittest.skipUnless(shutil.which("cf"), "official Cloudflare CLI (cf) required")
