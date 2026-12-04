@@ -55,7 +55,7 @@ try {
   await browser.wait(()=>browser.evaluate("!document.querySelector('#token-open').hidden"),'car fresh choice');
   await browser.evaluate(`window.openPosts=0;const original=window.fetch;window.fetch=async(url,init)=>{const r=await original(url,init);if((url==='/api/auth/setup'||url==='/api/auth')&&init?.method==='POST'){openPosts++;await original('/__fixture',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auth:false})});}return r;}`);
   await browser.evaluate("document.querySelector('#token-open').click()");await clickText('不设置并进入');
-  await browser.wait(()=>browser.evaluate("document.querySelector('#token-msg').textContent.includes('浏览器未保存授权')"),'open cookie failure');
+  await browser.wait(()=>browser.evaluate("document.querySelector('#token-msg').textContent.includes('浏览器未保存授权')&&document.querySelector('#token-open').textContent==='重新进入'"),'open cookie failure and retry action');
   assert.equal(await browser.evaluate("document.querySelector('#token-open').textContent"),'重新进入');assert.equal(await browser.evaluate('openPosts'),1);
   assert.equal(await browser.evaluate("document.querySelector('#keys').hidden"),true);
   await browser.evaluate("document.querySelector('#token-open').click()");await browser.wait(()=>browser.evaluate('openPosts===2'),'one explicit retry');
