@@ -643,15 +643,11 @@ impl MirrorCatalog {
         Ok(())
     }
 }
-async fn verify_mirror_catalog(p: &Paths, dir: &Path, channel: Channel) -> Result<MirrorCatalog> {
+async fn verify_mirror_catalog(p: &Paths, dir: &Path) -> Result<MirrorCatalog> {
     verify_signature(p, dir, "mirror-latest.json", "cowplay-latest.sig")
         .await
         .map_err(|_| "更新源版本目录签名验证失败".to_owned())?;
-    let catalog = MirrorCatalog::read(dir)?;
-    if catalog.channel != channel {
-        return Err("版本不属于所选渠道；正式版与开发版不能混用".into());
-    }
-    Ok(catalog)
+    MirrorCatalog::read(dir)
 }
 async fn mirror_download(
     http: &reqwest::Client,
@@ -663,16 +659,15 @@ async fn mirror_download(
     let url = assets.join(name).map_err(|_| "发布附件地址无效")?;
     download(http, url, &dir.join(name), limit).await
 }
-fn select_release<'a>(info: &'a Value, tag: &str, channel: Channel) -> Result<&'a Value> {
+fn select_release<'a>(info: &'a Value, tag: &str, channel: Channel) -> Result<Option<&'a Value>> {
     let matches = |release: &&Value| {
         release["draft"] == false && release["prerelease"] == (channel == Channel::Dev)
     };
     if tag.is_empty() && channel == Channel::Dev {
-        return info.as_array().ok_or("GitHub 返回的不是版本列表")?
+        return Ok(info.as_array().ok_or("GitHub 返回的不是版本列表")?
             .iter().filter(matches)
             .filter_map(|release| tag_version(release["tag_name"].as_str()?).ok().map(|version| (version, release)))
-            .max_by_key(|(version, _)| *version).map(|(_, release)| release)
-            .ok_or_else(|| "暂无可用开发版，请检查预发布版本列表".into());
+            .max_by_key(|(version, _)| *version).map(|(_, release)| release));
     }
     if !matches(&info) {
         return Err("版本不属于所选渠道，或仍是草稿；正式版与开发版不能混用".into());
@@ -682,7 +677,7 @@ fn select_release<'a>(info: &'a Value, tag: &str, channel: Channel) -> Result<&'
     if !tag.is_empty() && actual != tag {
         return Err("GitHub 返回的标签与所选版本不符".into());
     }
-    Ok(info)
+    Ok(Some(info))
 }
 async fn check(p: &Paths, j: &mut Job) -> Result<()> {
     let http = client(j.mirror().is_some())?;
@@ -692,11 +687,18 @@ async fn check_release(p: &Paths, j: &mut Job, http: &reqwest::Client) -> Result
     let (arch, release) = platform(p)?;
     j.installed = installed(p).await?;
     let dir = p.job(&j.id)?;
-    if let Some(url) = j.mirror() {
-        j.tag = check_mirror(p, &dir, http, mirror_url(url)?, j.channel).await?;
+    let (tag, unavailable) = if let Some(url) = j.mirror() {
+        (check_mirror(p, &dir, http, mirror_url(url)?, j.channel).await?,
+            "此镜像没有所选渠道的版本")
     } else {
-        check_github(j, &dir, http).await?;
-    }
+        (check_github(j, &dir, http).await?, "GitHub 最近的发布中暂无可用开发版")
+    };
+    let Some(tag) = tag else {
+        j.phase = "unavailable".into();
+        j.message = unavailable.into();
+        return save(p, j);
+    };
+    j.tag = tag;
     let m = verify_manifest(p, &dir).await?;
     validate(&m, &j.source, &j.tag, &arch, &release, &j.installed)?;
     j.manifest = Some(m);
@@ -718,18 +720,21 @@ async fn check_mirror(
     http: &reqwest::Client,
     endpoint: reqwest::Url,
     channel: Channel,
-) -> Result<String> {
+) -> Result<Option<String>> {
     download(http, endpoint.clone(), &dir.join("mirror-latest.json"), MAX_JSON as u64).await?;
     let assets = MirrorCatalog::read(dir)?.assets(&endpoint)?;
     mirror_download(http, &assets, dir, "cowplay-latest.sig", 16384).await?;
-    let catalog = verify_mirror_catalog(p, dir, channel).await?;
+    let catalog = verify_mirror_catalog(p, dir).await?;
+    if catalog.channel != channel {
+        return Ok(None);
+    }
     for (name, limit) in [("cowplay-release.json", MAX_JSON as u64), ("cowplay-release.sig", 16384)] {
         mirror_download(http, &assets, dir, name, limit).await?;
     }
     catalog.verify_manifest_hash(dir)?;
-    Ok(release_tag(&catalog.version))
+    Ok(Some(release_tag(&catalog.version)))
 }
-async fn check_github(j: &mut Job, dir: &Path, http: &reqwest::Client) -> Result<()> {
+async fn check_github(j: &Job, dir: &Path, http: &reqwest::Client) -> Result<Option<String>> {
     let endpoint = if !j.tag.is_empty() {
         format!("releases/tags/{}", j.tag)
     } else if j.channel == Channel::Dev {
@@ -749,7 +754,9 @@ async fn check_github(j: &mut Job, dir: &Path, http: &reqwest::Client) -> Result
     .await?;
     let release_info: Value = serde_json::from_slice(&read(&dir.join("github.json"), MAX_RELEASE_LIST)?)
         .map_err(|_| "GitHub 返回的数据不是发布信息")?;
-    let release_info = select_release(&release_info, &j.tag, j.channel)?;
+    let Some(release_info) = select_release(&release_info, &j.tag, j.channel)? else {
+        return Ok(None);
+    };
     let tag = release_info["tag_name"]
         .as_str()
         .ok_or("GitHub 发布缺少标签")?;
@@ -757,7 +764,6 @@ async fn check_github(j: &mut Job, dir: &Path, http: &reqwest::Client) -> Result
     if !j.tag.is_empty() && j.tag != tag {
         return Err("GitHub 返回的标签与所选版本不符".into());
     }
-    j.tag = tag.into();
     let assets = release_info["assets"]
         .as_array()
         .ok_or("GitHub 发布没有附件")?;
@@ -771,7 +777,7 @@ async fn check_github(j: &mut Job, dir: &Path, http: &reqwest::Client) -> Result
         }
         let expected = format!(
             "https://github.com/{}/releases/download/{}/{name}",
-            j.source.repository, j.tag
+            j.source.repository, tag
         );
         if matches[0]["browser_download_url"] != expected {
             return Err("发布附件地址与可信仓库不符".into());
@@ -788,7 +794,7 @@ async fn check_github(j: &mut Job, dir: &Path, http: &reqwest::Client) -> Result
         )
         .await?;
     }
-    Ok(())
+    Ok(Some(tag.into()))
 }
 fn file_hash(path: &Path, expected: &Package) -> Result<()> {
     let mut file = fs::File::open(path).map_err(|_| "软件包下载缺失")?;
@@ -966,7 +972,10 @@ async fn download_packages(
     dir: &Path,
 ) -> Result<()> {
     if let Some(url) = j.mirror() {
-        let catalog = verify_mirror_catalog(p, dir, j.channel).await?;
+        let catalog = verify_mirror_catalog(p, dir).await?;
+        if catalog.channel != j.channel {
+            return Err("版本不属于所选渠道；正式版与开发版不能混用".into());
+        }
         if catalog.version != manifest.version {
             return Err("更新源选中的版本已变化，请重新检查".into());
         }
@@ -982,7 +991,7 @@ async fn download_packages(
         &dir.join("github-install.json"), MAX_JSON as u64).await?;
     let release_info: Value = serde_json::from_slice(&read(&dir.join("github-install.json"), MAX_JSON)?)
         .map_err(|_| "GitHub 返回的数据不是发布信息")?;
-    select_release(&release_info, &j.tag, j.channel)?;
+    select_release(&release_info, &j.tag, j.channel)?.ok_or("找不到已选发布版本")?;
     for pkg in &manifest.packages {
         github_download(
             http,
@@ -1232,7 +1241,7 @@ fn supersede(p: &Paths, message: &str) -> Result<()> {
         return Ok(());
     };
     let mut old = load(p, id.trim())?;
-    if ["ready", "current"].contains(&old.phase.as_str()) {
+    if ["ready", "current", "unavailable"].contains(&old.phase.as_str()) {
         old.phase = "superseded".into();
         old.message = message.into();
         save(p, &old)?;
@@ -1304,7 +1313,7 @@ fn network_lock(p: &Paths) -> Result<LockGuard> {
 fn terminal(phase: &str) -> bool {
     matches!(
         phase,
-        "ready" | "current" | "complete" | "failed" | "interrupted" | "acknowledged" | "superseded"
+        "ready" | "current" | "unavailable" | "complete" | "failed" | "interrupted" | "acknowledged" | "superseded"
     )
 }
 fn status(p: &Paths) -> Result<Value> {
@@ -1320,7 +1329,7 @@ fn status(p: &Paths) -> Result<Value> {
     {
         if let Ok(_guard) = lock(&p.jobs().join("lock")) {
             j = load(p, id.trim())?;
-            if ["ready", "current", "complete", "acknowledged", "superseded"]
+            if ["ready", "current", "unavailable", "complete", "acknowledged", "superseded"]
                 .contains(&j.phase.as_str())
                 || j.phase == "failed" && !j.stopped && !j.applying
             {
@@ -1334,7 +1343,7 @@ fn status(p: &Paths) -> Result<Value> {
     }
     let mut value = public(&j);
     value["update_url"] = json!(src.as_ref().ok().and_then(|s| s.update_url.as_ref()));
-    if src.as_ref().is_ok_and(|s| s != &j.source) && ["ready", "current"].contains(&j.phase.as_str()) {
+    if src.as_ref().is_ok_and(|s| s != &j.source) && ["ready", "current", "unavailable"].contains(&j.phase.as_str()) {
         value["phase"] = json!("superseded");
         value["message"] = json!("更新地址已变化；请重新检查版本");
     }
@@ -1529,6 +1538,9 @@ async fn finish(p: &Paths, j: &mut Job, result: Result<()>, checking: bool) -> R
         }
         j.phase = "failed".into();
         j.message = error;
+        if checking {
+            j.manifest = None;
+        }
         if j.stopped && !j.applying && j.was_running {
             if stopped(p, j.old_pid).await.is_ok() && service(p, "start").await.unwrap_or(false) {
                 j.message.push_str("；旧服务已请求恢复启动");
@@ -1902,11 +1914,22 @@ esac
         check_release(&p, &mut j, &client).await.unwrap();
         assert_eq!(j.phase, "ready");
         assert_eq!(j.tag, "v0.3.15");
-        assert!(verify_mirror_catalog(&p, &dir, Channel::Stable).await.is_err());
+        assert_eq!(public(&j)["version"], "0.3.15-r0");
+        let mut stable = j.clone();
+        stable.id = "b".repeat(32);
+        stable.tag.clear();
+        stable.manifest = None;
+        stable.channel = Channel::Stable;
+        private_dir(&p.job(&stable.id).unwrap()).unwrap();
+        check_release(&p, &mut stable, &client).await.unwrap();
+        assert_eq!(stable.phase, "unavailable");
+        assert!(public(&stable)["version"].is_null());
+        assert!(!p.job(&stable.id).unwrap().join("cowplay-release.json").exists());
+        assert!(cli_at(&p, "apply", &json!({"id":stable.id})).await.is_err());
         let mut altered = catalog;
         altered["channel"] = json!("stable");
         fs::write(dir.join("mirror-latest.json"), serde_json::to_vec(&altered).unwrap()).unwrap();
-        assert!(verify_mirror_catalog(&p, &dir, Channel::Stable).await.err().unwrap().contains("签名"));
+        assert!(verify_mirror_catalog(&p, &dir).await.err().unwrap().contains("签名"));
         fs::write(dir.join("mirror-latest.json"), latest).unwrap();
         assert!(events(&p).is_empty(), "check must not stop or install software");
         download_packages(&p, &j, &manifest, &client, &dir).await.unwrap();
@@ -2042,8 +2065,9 @@ esac
             {"tag_name":"v0.0.10","draft":false,"prerelease":true},
             {"tag_name":"v9.0.0","draft":true,"prerelease":true},
             {"tag_name":"dev","draft":false,"prerelease":true}]);
-        assert_eq!(select_release(&list, "", Channel::Dev).unwrap()["tag_name"], "v0.0.10");
-        assert!(select_release(&json!([]), "", Channel::Dev).is_err());
+        assert_eq!(select_release(&list, "", Channel::Dev).unwrap().unwrap()["tag_name"], "v0.0.10");
+        assert!(select_release(&json!([]), "", Channel::Dev).unwrap().is_none());
+        assert!(select_release(&json!({}), "", Channel::Dev).is_err());
         assert!(serde_json::from_value::<Channel>(json!("unknown")).is_err());
         let mut legacy = serde_json::to_value(job()).unwrap();
         legacy.as_object_mut().unwrap().remove("channel");
@@ -2410,7 +2434,7 @@ esac; done
 
     #[test]
     fn completed_jobs_release_stale_markers_but_failed_installs_keep_them() {
-        for phase in ["ready", "current", "complete", "failed"] {
+        for phase in ["ready", "current", "unavailable", "complete", "failed"] {
             let (_tmp, p, mut j) = fixture();
             j.phase = phase.into();
             j.applying = phase == "complete";

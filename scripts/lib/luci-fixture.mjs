@@ -17,7 +17,7 @@ config.network={lan:{'.name':'lan','.type':'interface',ipaddr:'192.0.2.1',netmas
 let processPid=1234,reloadRequiresRestart=false,accessCode='123456';
 let statusPatch={},statsPatch={};
 let rpcErrors={}, emptyReplies={}, connectionCheck=null, portBusy=false, networkOrigin=null, builtinDdns=false, wifiStatus=null,backgroundViewer=false,legacyMetricGroups=false;
-let updateState={phase:'idle',repository:'example/cowplay',installed:{cowplay:'0.3.14-r16','luci-app-cowplay':'0.3.14-r16'}},updateSequence=0;
+let updateState={phase:'idle',repository:'example/cowplay',installed:{cowplay:'0.3.14-r16','luci-app-cowplay':'0.3.14-r16'}},updateSequence=0,pendingUpdateStates=[];
 let takeoverJob=null,takeoverNumber=0,takeoverOutcome='complete',takeoverCommitError=null;
 let calls=[],failStatus=false,serviceEnabled=false,retentionSupport=true,autoFpsSupport=true,automaticFpsLimit=null,identityPending=false;config.wireless.other_ap={'.name':'other_ap','.type':'wifi-iface','.anonymous':false,'.index':2,device:'radio1',mode:'ap',ssid:'Other-Test',key:'synthetic-other-password',encryption:'psk2'};
 const fetchApi=async path=>fetch(uiOrigin+'/api/'+path).then(r=>r.json());
@@ -31,7 +31,10 @@ async function rpc(m){if(m.method==='list')return {jsonrpc:'2.0',id:m.id,result:
  if(object==='cowplay'){if(rpcErrors[method])return {jsonrpc:'2.0',id:m.id,result:[rpcErrors[method]]};if(emptyReplies[method])return {jsonrpc:'2.0',id:m.id,result:[0,{}]};if(failStatus&&method==='status')return {jsonrpc:'2.0',id:m.id,result:[0,{error:'合成服务已停止'}]};
  const s=await fetchApi('state'),context={session:s.session?.id??null,viewer:s.viewer?.id??null,phone:s.current_phone??null,epoch:0};
  if(method==='tesla_status')r={configured:false,enabled:false,key_ready:false,phase:'unconfigured',pairing:'idle',vehicle:{connected:false,values:{},telemetry:{}},climate:{},ultra:{}};
- if(method==='update_status')r={...updateState};
+ if(method==='update_status'){
+  r={...updateState};
+  if(pendingUpdateStates.length)updateState=pendingUpdateStates.shift();
+ }
  if(method==='update_set_url'){
   if(updateState.locked)r={error:'已有更新任务'};
   else{
@@ -46,7 +49,20 @@ async function rpc(m){if(m.method==='list')return {jsonrpc:'2.0',id:m.id,result:
    r={...updateState};
   }
  }
- if(method==='update_check'){updateState={...updateState,id:'synthetic-release-'+(++updateSequence),phase:'ready',version:'0.3.15-r0',arch:'aarch64_generic',tag:args.tag||'v0.3.15',channel:args.channel||'stable',candidate_url:args.tag?null:updateState.update_url,message:'发布清单签名已验证；安装前仍须下载并验证两个 APK',locked:false};r={...updateState};}
+ if(method==='update_check'){
+  const version='0.3.15-r0';
+  const current=['cowplay','luci-app-cowplay'].every(name=>updateState.installed?.[name]===version);
+  updateState={...updateState,id:'synthetic-release-'+(++updateSequence),phase:'checking',version:null,arch:null,tag:args.tag,channel:args.channel||'stable',candidate_url:args.tag?null:updateState.update_url,message:'正在检查发布版本和清单签名',locked:true};
+  r={...updateState,installed:{}};
+  pendingUpdateStates=[{...updateState,phase:current?'current':'ready',version,arch:'aarch64_generic',tag:args.tag||'v0.3.15',message:current?'核心与 LuCI 已是所选版本':'发布清单签名已验证；安装前仍须下载并验证两个 APK',locked:false}];
+  if(updateState.update_url==='https://cowplay-dev.hellowood.dev/cowplay/api/latest.json'&&args.channel==='stable'){
+   pendingUpdateStates=[{...updateState,phase:'unavailable',message:'此镜像没有所选渠道的版本',locked:false}];
+  }
+  if(updateState.update_url==='https://updates-unreachable.example.test/cowplay/api/latest.json'){
+   const failed={...updateState,phase:'failed',message:'更新源 HTTP 503；请检查地址和发布状态'};
+   pendingUpdateStates=[failed,{...failed,locked:false}];
+  }
+ }
  if(method==='update_apply'){if(args.id!==updateState.id)r={error:'任务已变化'};else{updateState={...updateState,phase:'installing',locked:true,message:'正在安装两个软件包；请勿断电或操作服务'};r={...updateState};}}
  if(method==='update_prepare'){updateState={...updateState,phase:'complete',locked:false,message:'已准备系统升级恢复缓存',system_upgrade:{prepared:true,blocked:false}};r={...updateState};}
  if(method==='update_acknowledge'){updateState={...updateState,phase:'acknowledged',locked:false,message:'已确认人工检查；备份和任务记录保留'};r={...updateState};}

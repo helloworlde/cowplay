@@ -4,18 +4,24 @@
 
 return L.Class.extend({
     refresh: function() { return this.refreshStatus ? this.refreshStatus() : Promise.resolve(); },
-    render: function(isCurrent, onBusy, canStart, runningBuild) {
-        var self = this, state = {}, busy = false, checking = false, selectionChanged = false, hostChanged = false, statusKnown = false, epoch = 0, refreshPending = null;
-        var channel = E('select', {class: 'cbi-input-select', 'aria-label': '更新渠道', change: function() { selectionChanged = true; sync(); }}, [E('option', {value: 'stable'}, '正式版'), E('option', {value: 'dev'}, '开发版（Pre-release）')]);
-        var tag = E('input', {type: 'text', class: 'cbi-input-text', placeholder: '留空检查所选渠道的最新版本', 'aria-label': 'GitHub 发布标签', maxlength: 64, input: function() { selectionChanged = true; sync(); }});
+    render: function({isCurrent, onBusy, canStart, runningBuild, refreshPage, refreshHost}) {
+        var state = {}, busy = false, checking = false, selectionChanged = false, hostChanged = false, statusKnown = false, epoch = 0, refreshPending = null, followTimer, checkError;
+        var channel = E('select', {class: 'cbi-input-select', 'aria-label': '更新渠道', change: changeSelection}, [E('option', {value: 'stable'}, '正式版'), E('option', {value: 'dev'}, '开发版（Pre-release）')]);
+        var tag = E('input', {type: 'text', class: 'cbi-input-text', placeholder: '留空检查所选渠道的最新版本', 'aria-label': 'GitHub 发布标签', maxlength: 64, input: changeSelection});
         var updateHost = E('input', {
             type: 'text', class: 'cbi-input-text cw-update-url', 'aria-label': '更新主机', maxlength: 1024,
             autocapitalize: 'none', spellcheck: 'false', placeholder: 'github.com',
             input: function() {
                 hostChanged = hasHostDraft();
+                if (statusKnown) drawResult();
                 sync();
             }
         });
+        function changeSelection() {
+            selectionChanged = true;
+            if (statusKnown) drawResult();
+            sync();
+        }
         function sourceHost(url) {
             if (!url) return 'github.com';
             try { return new URL(url).host; }
@@ -36,6 +42,7 @@ return L.Class.extend({
                 state = await cp.call('update_set_url', updateHost.value.trim());
                 hostChanged = false;
                 statusKnown = true;
+                checkError = null;
                 tag.value = '';
                 draw();
                 message.textContent = '更新主机已保存，请重新检查版本。';
@@ -48,10 +55,28 @@ return L.Class.extend({
         }}, '保存更新主机');
         var check = E('button', {type: 'button', class: 'btn cbi-button cbi-button-neutral cw-btn', click: async function() {
             if (check.disabled || canStart && !canStart() || !L.hasViewPermission()) return;
-            checking = true; sync();
-            try { ++epoch; state = await cp.call('update_check', state.update_url ? '' : tag.value.trim(), channel.value); statusKnown = true; selectionChanged = false; draw(); }
-            catch (e) { statusKnown = false; message.textContent = '检查失败：' + e.message; }
-            finally { checking = false; sync(); }
+            var requestedUrl = state.update_url || '';
+            var requestedTag = requestedUrl ? '' : tag.value.trim();
+            var requestedChannel = channel.value;
+            checkError = null;
+            checking = true;
+            drawResult();
+            sync();
+            try {
+                ++epoch;
+                var installed = state.installed_error ? null : state.installed;
+                var result = await cp.call('update_check', requestedTag, requestedChannel);
+                state = Object.assign({}, result, {installed: installed});
+                statusKnown = true;
+                selectionChanged = false;
+            } catch (e) {
+                statusKnown = false;
+                checkError = {previousId: state.id, url: requestedUrl, tag: requestedTag, channel: requestedChannel, message: e.message};
+            } finally {
+                checking = false;
+                draw();
+                if (checkError || state.phase === 'checking' && shouldFollow()) refresh();
+            }
         }}, '检查 GitHub 版本');
         var apply = E('button', {type: 'button', class: 'btn cbi-button cbi-button-negative cw-btn', click: async function() {
             if (apply.disabled || canStart && !canStart() || !L.hasViewPermission()) return;
@@ -77,9 +102,32 @@ return L.Class.extend({
             } catch (e) { message.textContent = '解除锁定失败：' + e.message; }
             finally { busy = false; sync(); }
         }}, '检查恢复后解除锁定');
+        function activeUpdate() {
+            return ['checking', 'queued', 'downloading', 'stopping', 'backing_up', 'installing', 'starting'].indexOf(state.phase) >= 0;
+        }
+        function failedCheck() {
+            return state.phase === 'failed' && !state.version;
+        }
+        function runningRevision() {
+            var match = /^cowplay-(\d+\.\d+\.\d+-r\d+)(?:-|$)/.exec(runningBuild && runningBuild() || '');
+            return match && match[1];
+        }
+        function shouldFollow() {
+            var finishing = state.locked && (failedCheck() || ['ready', 'current', 'unavailable', 'complete'].indexOf(state.phase) >= 0);
+            return !busy && !checking && (activeUpdate() || finishing) &&
+                root.isConnected && !document.hidden && (!isCurrent || isCurrent());
+        }
+        function followUpdate() {
+            clearTimeout(followTimer);
+            if (!shouldFollow()) return;
+            var checkingVersion = state.phase === 'checking' || !activeUpdate() && state.phase !== 'complete';
+            followTimer = setTimeout(function() {
+                if (shouldFollow()) (checkingVersion ? refresh() : refreshPage()).catch(cp.failure);
+            }, checkingVersion ? 500 : 1200);
+        }
         function sync() {
-            var active = ['checking', 'queued', 'downloading', 'stopping', 'backing_up', 'installing', 'starting'].indexOf(state.phase) >= 0;
-            if (onBusy) onBusy(!statusKnown || active || !!state.locked);
+            var active = activeUpdate();
+            if (onBusy) onBusy(!statusKnown || checking || active || !!state.locked);
             var blocked = !statusKnown || !!(canStart && !canStart()) || busy || checking || active || !!state.locked || !!state.configuration_error || !L.hasViewPermission();
             updateHost.disabled = blocked;
             saveHost.disabled = blocked || !hostChanged;
@@ -87,25 +135,72 @@ return L.Class.extend({
             tagRow.hidden = !!state.update_url;
             tag.disabled = check.disabled || !!state.update_url;
             channel.disabled = check.disabled;
-            apply.hidden = state.phase !== 'ready'; apply.disabled = blocked || selectionChanged || hostChanged || state.phase !== 'ready';
-            acknowledge.hidden = ['failed', 'interrupted'].indexOf(state.phase) < 0; acknowledge.disabled = !statusKnown || busy || checking || !L.hasViewPermission();
+            apply.hidden = checking || !!checkError || state.phase !== 'ready';
+            apply.disabled = blocked || !!checkError || selectionChanged || hostChanged || state.phase !== 'ready';
+            acknowledge.hidden = !state.locked || failedCheck() || ['failed', 'interrupted'].indexOf(state.phase) < 0; acknowledge.disabled = !statusKnown || busy || checking || !L.hasViewPermission();
             check.textContent = checking || state.phase === 'checking' ? '正在检查…' : state.update_url ? '检查更新' : '检查 GitHub 版本';
+            followUpdate();
+        }
+        function drawResult() {
+            var installed = state.installed_error ? null : state.installed;
+            var versions = installed ? (installed.cowplay || '未安装') + ' / ' + (installed['luci-app-cowplay'] || '未安装') : '—';
+            var running = runningRevision();
+            if (!activeUpdate() && installed && installed.cowplay && running && String(installed.cowplay).replace(/^v/, '') !== running) {
+                versions = [versions, E('div', {class: 'cw-foot cw-error'}, '正在运行 ' + running + '；重启 CowPlay 后才会使用已安装版本。')];
+            }
+            var checkingVersion = checking || state.phase === 'checking';
+            var changed = selectionChanged || hostChanged || state.phase === 'superseded';
+            var hasResult = statusKnown && !checkingVersion && !changed && !checkError;
+            var candidate = '—';
+            var feedback = state.message || '选择正式版或开发版渠道，再检查版本。';
+            if (checkingVersion) {
+                candidate = '正在检查…';
+                feedback = '正在检查发布版本和清单签名';
+            } else if (checkError) {
+                candidate = '未能确认版本';
+                feedback = '检查请求未确认：' + checkError.message;
+            } else if (changed) {
+                candidate = '待重新检查';
+                feedback = '更新主机或版本选择已变化，请重新检查。';
+            } else if (hasResult && state.version) {
+                candidate = state.arch ? state.version + ' / ' + state.arch : state.version;
+                if (state.phase === 'ready') feedback = '发现可安装版本 ' + state.version + '，发布清单签名已验证。';
+                if (state.phase === 'current') feedback = '核心与 LuCI 已是所选版本 ' + state.version + '，无需更新。';
+            } else if (hasResult && state.phase === 'unavailable') {
+                candidate = '暂无可用版本';
+            } else if (state.phase === 'failed' || state.phase === 'interrupted') {
+                candidate = '未能确认版本';
+                if (failedCheck()) feedback = '检查失败：' + feedback;
+            }
+            var shownChannel = checkingVersion || changed ? channel.value : state.channel;
+            info.replaceChildren(line('发布仓库', state.repository), line('已安装核心 / LuCI', versions), line('候选渠道', shownChannel === 'dev' ? '开发版（Pre-release）' : '正式版'), line('所选版本 / 架构', candidate));
+            if (hasResult && (state.phase === 'ready' || state.phase === 'current')) info.appendChild(line('候选下载来源', state.candidate_url ? sourceHost(state.candidate_url) : 'GitHub Releases'));
+            if (state.backup) info.appendChild(line('设备本地备份', state.backup));
+            message.textContent = checkingVersion || checkError ? feedback : state.configuration_error || state.installed_error || feedback;
         }
         function draw() {
-            var installed = state.installed || {};
             if (!hostChanged) updateHost.value = sourceHost(state.update_url);
             hostChanged = hasHostDraft();
             if (!selectionChanged) channel.value = state.channel || 'stable';
-            info.replaceChildren(line('发布仓库', state.repository), line('已安装核心 / LuCI', [(installed.cowplay || '未安装') + ' / ' + (installed['luci-app-cowplay'] || '未安装')].concat((function() { var match = /^cowplay-(\d+\.\d+\.\d+-r\d+)(?:-|$)/.exec(runningBuild && runningBuild() || ''), running = match && match[1], norm = function(v) { return String(v || '').replace(/^v/, ''); }; return installed.cowplay && running && norm(installed.cowplay) !== norm(running) ? [E('div', {class: 'cw-foot cw-error'}, '正在运行 ' + running + '；重启 CowPlay 后才会使用已安装版本。')] : []; })())), line('候选渠道', state.channel === 'dev' ? '开发版（Pre-release）' : '正式版'), line('所选版本 / 架构', state.version ? state.version + ' / ' + state.arch : '—'));
-            if (state.phase === 'ready' || state.phase === 'current') info.appendChild(line('候选下载来源', state.candidate_url ? sourceHost(state.candidate_url) : 'GitHub Releases'));
-            if (state.backup) info.appendChild(line('设备本地备份', state.backup));
-            message.textContent = state.configuration_error || state.installed_error || state.message || '选择正式版或开发版渠道，再检查版本。'; sync();
+            drawResult();
+            sync();
         }
         function refresh() {
             if (checking || busy) return Promise.resolve();
             if (refreshPending && refreshPending.epoch === epoch) return refreshPending.promise;
-            var read = epoch, pending = cp.call('update_status').then(function(result) {
+            var read = epoch, pending = cp.call('update_status').then(async function(result) {
                 if (read !== epoch) return;
+                if (result.phase === 'complete' && result.service_was_running && result.version &&
+                    runningRevision() !== result.version && (!isCurrent || isCurrent())) {
+                    await refreshHost();
+                    if (read !== epoch || isCurrent && !isCurrent()) return;
+                }
+                if (checkError && result.id && result.id !== checkError.previousId &&
+                    result.channel === checkError.channel && (result.update_url || '') === checkError.url &&
+                    (!checkError.tag || result.tag === checkError.tag)) {
+                    checkError = null;
+                    selectionChanged = false;
+                }
                 state = result; statusKnown = true; draw();
             }).catch(function(e) {
                 if (read !== epoch) return;
@@ -120,6 +215,7 @@ return L.Class.extend({
             line('更新渠道', channel), tagRow, E('div', {class: 'cw-actions'}, [check, apply, acknowledge]),
             message, E('p', {class: 'cw-foot'}, '正式版与开发版分开检查，安装前验证签名和兼容性。更新会短暂中断画面和声音，配置与配对保留。')
         ]);
+        document.addEventListener('visibilitychange', followUpdate);
         this.refreshStatus = refresh;
         draw(); check.disabled = true; if (onBusy) onBusy(true); refresh();
         return root;

@@ -40,12 +40,19 @@ try {
  await b.wait(async()=>await reads()===before+2,'one Tesla refresh reads host and vehicle state');
  await delay(2300);assert.equal(await reads(),before+2,'Tesla does not resume polling after manual refresh');
  checks.push('Tesla only reads on entry or explicit refresh');
- await b.goto(luci.origin+'/luci#system');await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]')?.textContent.includes('example/cowplay')"),'updater ready');await settled();
+ await b.goto(luci.origin+'/luci#info');
+ await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]')?.textContent.includes('example/cowplay')"),'initial updater status');
+ await b.evaluate("(async()=>{const view=await L.require('view.cowplay.main');await view.select('system')})()");
  before=await reads();await delay(2300);assert.equal(await reads(),before,'updater stays idle');
  await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({updateState:{phase:'installing',locked:true,message:'合成安装进行中'}})});await refresh();
  assert.ok(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('合成安装进行中')&&!document.querySelector('#cowplay-refresh').disabled"));
+ await b.evaluate("document.querySelector('[role=tab][data-target=overview]').click()");await settled();
+ const updateReadsAfterLeaving=(await calls()).filter(c=>c.method==='update_status').length;
  await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({updateState:{phase:'complete',locked:false,message:'合成安装已完成'}})});await refresh();
- assert.ok(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('合成安装已完成')"));
- checks.push('the updater is manual and a locked job cannot disable refresh');
+ await delay(2300);
+ assert.equal((await calls()).filter(c=>c.method==='update_status').length,updateReadsAfterLeaving,'leaving System ends active update polling');
+ await b.evaluate("document.querySelector('[role=tab][data-target=system]').click()");
+ await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('合成安装已完成')"),'completed update after returning to System');
+ checks.push('a locked job permits manual refresh, and update polling ends when leaving System');
  assert.deepEqual(b.errors,[]);console.log(JSON.stringify({checks,errors:b.errors},null,2));
 }finally{await b.close();await luci.close();await api.close();}

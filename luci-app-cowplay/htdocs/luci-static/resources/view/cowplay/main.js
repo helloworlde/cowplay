@@ -261,15 +261,16 @@ return view.extend({
             if (self.actionEpoch === epoch && self.page === 'system') return updater.refresh();
         });
     },
-    refresh: function() {
+    refresh: function(force) {
         var self = this, route = this.page + ':' + this.diagTab, epoch = this.actionEpoch;
-        if (this.refreshPending && this.refreshPending.route === route && this.refreshPending.epoch === epoch) return this.refreshPending.promise;
+        if (!force && this.refreshPending && this.refreshPending.route === route && this.refreshPending.epoch === epoch) return this.refreshPending.promise;
         var methods = ['status'];
         if (this.page === 'devices') methods.push('phones', 'screens');
         if (this.page === 'network') { methods.push('cert'); if (!this.networkInfoLoaded) methods.push('network_info'); }
         if (this.page === 'system') { methods.push('service_info'); if (!this.procLoaded) methods.push('proc'); }
         var pending = Promise.all(methods.map(function(method) { return cp.call(method).catch(function(e) { return {error: e.message}; }); })).then(function(results) {
-            if (route !== self.page + ':' + self.diagTab || epoch !== self.actionEpoch) return;
+            if (route !== self.page + ':' + self.diagTab || epoch !== self.actionEpoch ||
+                !self.refreshPending || self.refreshPending.promise !== pending) return;
             methods.forEach(function(method, i) {
                 if (method === 'status') self.data = results[i];
                 else if (method === 'phones' || method === 'screens') self[method] = results[i];
@@ -595,13 +596,21 @@ return view.extend({
         });
         return Promise.all([this.devicesForm(), this.displayForm(), this.networkForm(), this.systemForm()]).then(function(forms) {
             self.formNodes = forms; self.certSection = certSection; self.screensSection = section('已授权的车机屏幕', self.screenTable); self.placeSections();
+            var updatePanel = updater.render({
+                isCurrent: function() { return self.page === 'system'; },
+                onBusy: function(busy) { self.updateBusy = busy; if (self.root) self.syncActions(); self.updateFooter(); },
+                canStart: function() { return !self.importRunning && !self.applyPending && ['dirty', 'saved', 'applying', 'reload_failed'].indexOf(self.editState) < 0; },
+                runningBuild: function() { return self.data && !self.data.error && self.data.build; },
+                refreshPage: function() { return self.refreshPage(); },
+                refreshHost: function() { return self.refresh(true); }
+            });
             var panes = {
                 overview: self.overview,
                 devices: E('div', {}, [section('已保存的 iPhone', self.phoneTable), forms[0]]),
                 display: E('div', {}, [section('iPhone 能力与当前会话',self.displaySupport=E('div',{class:'cw-card'})),forms[1],note('接收端声明范围不是 iPhone 能力表；实际由手机决定是否接受。车机“控制”可边看边调，H.265 需显式选择且仍属实验。控制栏和网络属于本机设置。')]),
                 network: E('div', {}, [forms[2], self.mfiSection, self.wirelessPanel = E('div', {}, self.wirelessInfo()), self.ddnsPanel = E('div', {}, self.ddnsInfo())]),
                 diag: self.diagBody,
-                system: E('div', {}, [section('服务', self.runtime), forms[3], section('备份与恢复', card([row('CowPlay 配置（不含配件身份）', self.action('下载备份', 'config_export', [], false, function(r) { cp.download('cowplay.uci', r.text); })), row('导入配置', backupInput), importNotice, row('操作', E('div', {class: 'cw-actions'}, [restore])), note('恢复操作会替换 CowPlay 配置并刷新页面，未保存的编辑将丢弃；不修改配对和配件身份。')])), section('安装与升级', updater.render(function() { return self.page === 'system'; }, function(busy) { self.updateBusy = busy; if (self.root) self.syncActions(); self.updateFooter(); }, function() { return !self.importRunning && !self.applyPending && ['dirty', 'saved', 'applying', 'reload_failed'].indexOf(self.editState) < 0; }, function() { return self.data && !self.data.error && self.data.build; })), section('关于', self.about)])
+                system: E('div', {}, [section('服务', self.runtime), forms[3], section('备份与恢复', card([row('CowPlay 配置（不含配件身份）', self.action('下载备份', 'config_export', [], false, function(r) { cp.download('cowplay.uci', r.text); })), row('导入配置', backupInput), importNotice, row('操作', E('div', {class: 'cw-actions'}, [restore])), note('恢复操作会替换 CowPlay 配置并刷新页面，未保存的编辑将丢弃；不修改配对和配件身份。')])), section('安装与升级', updatePanel), section('关于', self.about)])
             };
             var refreshButton = E('button', {id: 'cowplay-refresh', type: 'button', class: 'btn cbi-button cbi-button-neutral cw-btn', click: async function() {
                 if (this.disabled) return;
