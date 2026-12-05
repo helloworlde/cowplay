@@ -38,7 +38,7 @@ async function scenario(name, mode, run) {
         }
         close() { this.state = 'closed'; }
         decode(chunk) {
-          if (window.videoMode === 'no-output') return;
+          if (window.videoMode === 'no-output' || window.videoMode === 'unsupported') return;
           if (window.videoMode === 'hold-output') {
             window.releaseVideo = () => this.init.output(new VideoFrame(pixels, {timestamp: chunk.timestamp}));
             return;
