@@ -55,7 +55,44 @@ try {
  await click('系统');
  await b.evaluate("document.querySelector('[aria-label=\"GitHub 发布标签\"]').value='v0.3.15'");await click('检查 GitHub 版本');
  await b.wait(async()=>(await calls()).filter(c=>c.method==='update_check').length===4,'specific tag check');
- await b.wait(()=>b.evaluate("![...document.querySelectorAll('[data-cw-updater] button')].find(e=>e.textContent==='安装所选版本').disabled"),'candidate actions ready');await click('安装所选版本');await luciConfirmation(b);await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('正在安装两个软件包')"),'install progress');
+ await b.wait(()=>b.evaluate("![...document.querySelectorAll('[data-cw-updater] button')].find(e=>e.textContent==='安装所选版本').disabled"),'candidate actions ready');
+ await click('安装所选版本');
+ await b.evaluate(`(async()=>{
+  const cp=await L.require('cowplay.rpc'),original=cp.call.bind(cp);
+  cp.call=async(method,...args)=>{
+   const result=await original(method,...args);
+   if(method!=='update_apply')return result;
+   cp.call=original;
+   return new Promise((_,reject)=>window.loseApplyReply=()=>reject(Error('合成安装回复丢失')));
+  };
+ })()`);
+ await luciConfirmation(b);
+ await b.wait(()=>b.evaluate("!!window.loseApplyReply"),'install was submitted');
+ await click('概览');
+ await b.evaluate("window.loseApplyReply()");
+ assert.equal(await b.evaluate("(async()=>(await L.require('view.cowplay.main')).updateBusy)()"),true,
+  'losing the reply to a submitted install blocks other writes even after navigation');
+ const setInstallState=updateState=>fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({updateState})});
+ await setInstallState({phase:'downloading',message:'正在下载核心和 LuCI',download_progress:{received:1048576,total:4194304}});
+ await click('系统');
+ const meter=()=>b.evaluate("(()=>{const p=document.querySelector('[data-cw-updater] progress');return p?.offsetParent?{value:p.value,max:p.max}:null;})()");
+ await b.wait(async()=>(await meter())?.value===1048576,'download progress comes from the device after returning to the page');
+ assert.deepEqual(await meter(),{value:1048576,max:4194304});
+ await setInstallState({download_progress:{received:3145728,total:4194304}});
+ await b.wait(async()=>(await meter())?.value===3145728,'download progress advances without a page refresh');
+ for(const [phase,message,installed_error] of [
+  ['verifying','正在验证核心和 LuCI 两个软件包','软件包数据库暂不可用'],
+  ['backing_up','正在设备本地备份配置和私有状态',null],
+  ['installing','正在安装两个软件包；请勿断电或操作服务',null],
+  ['starting','软件包已安装，正在恢复原运行状态',null]
+ ]){
+  await setInstallState({phase,message,installed_error,download_progress:null,
+   installed:phase==='installing'?null:{cowplay:'0.3.14-r16','luci-app-cowplay':'0.3.14-r16'}});
+  await b.wait(()=>b.evaluate(`document.querySelector('[data-cw-updater] [role=status]').textContent===${JSON.stringify(message)}`),phase+' appears without a page refresh');
+  assert.equal(await meter(),null,'only downloads have a measured percentage');
+  if(phase==='installing')assert.ok(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('安装中，完成后核对')"));
+ }
+ checks.push('actual download bytes advance automatically and verification, backup, installation and recovery each show their own status');
  assert.equal(await count(),before+1);assert.equal(await b.evaluate("[...document.querySelectorAll('button')].find(e=>e.textContent==='重启服务').disabled"),true);assert.equal(await b.evaluate("[...document.querySelectorAll('button')].find(e=>e.textContent==='保存').disabled"),true);assert.ok((await calls()).some(c=>c.method==='update_check'&&c.args.tag==='v0.3.15'));
  checks.push('navigation invalidates stale confirmation; chosen tag is sent exactly once after explicit confirmation');
  await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({rpcErrors:{update_status:7}})});
@@ -76,16 +113,24 @@ try {
     await oldStatusRead;
     cp.call=original;
     await fetch('/__fixture',{method:'POST',body:JSON.stringify({statusPatch:{build:'cowplay-0.3.15-r0'}})});
+    cp.call=(name,...params)=>{
+     if(name!=='service_info')return original(name,...params);
+     cp.call=original;
+     return new Promise(resolve=>window.releaseNewHost=()=>original(name,...params).then(resolve));
+    };
    }
    return result;
   };
  })()`);
  await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({
   rpcErrors:{},statusPatch:{build:'cowplay-0.3.14-r16'},
-  updateState:{phase:'complete',locked:false,service_was_running:true,installed:{cowplay:'0.3.15-r0','luci-app-cowplay':'0.3.15-r0'},message:'核心与 LuCI 已更新，原运行状态已恢复',backup:'/etc/cowplay/updates/synthetic/backup.tgz'}
+  updateState:{phase:'complete',locked:false,channel:'dev',service_was_running:true,installed:{cowplay:'0.3.15-r0','luci-app-cowplay':'0.3.15-r0'},message:'核心与 LuCI 已更新，原运行状态已恢复',backup:'/etc/cowplay/updates/synthetic/backup.tgz'}
  })});
- await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('原运行状态已恢复')"),'completed job without a manual refresh');
+ await b.wait(()=>b.evaluate("!!window.releaseNewHost&&document.querySelector('[data-cw-updater]').textContent.includes('原运行状态已恢复')"),
+  'the completed job is shown even while the host response is pending and the channel differs');
  assert.equal(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('重启 CowPlay 后才会')"),false);
+ await b.evaluate("window.releaseNewHost()");
+ await b.wait(()=>b.evaluate("(async()=>(await L.require('view.cowplay.main')).data.build==='cowplay-0.3.15-r0')()"),'new running version confirmed');
  const runningAfterOldHost=await b.evaluate("(async()=>{window.releaseOldHost();await window.inFlightHost;return (await L.require('view.cowplay.main')).data.build})()");
  assert.equal(runningAfterOldHost,'cowplay-0.3.15-r0','the old in-flight host snapshot cannot replace the verified running version');
  checks.push('automatic installation status recovers from an RPC failure and reads the new running build');
@@ -177,6 +222,7 @@ try {
  await click('保存更新主机');
  await b.wait(canCheckMirror,'saved self-hosted IP and port');
  assert.equal(await hostValue(),selfHosted);
+ assert.equal(await b.evaluate("document.querySelector('[aria-label=\"更新渠道\"]').value"),'stable','a new source does not inherit the previous job channel');
  assert.equal((await calls()).filter(c=>c.method==='update_set_url').at(-1).args.url,selfHosted);
  await editHost('github.com');
  await click('保存更新主机');
@@ -185,15 +231,81 @@ try {
  await patch({update_url:'https://legacy.example.test/alternate/current.json'});
  assert.equal(await hostValue(),'legacy.example.test','existing full URLs display only their host');
  checks.push('host-only Cloudflare R2, custom IP and port, explicit GitHub, and existing full URLs');
- await patch({phase:'idle',locked:false,channel:'dev',update_url:'https://'+cloudflare+'/cowplay/api/latest.json',installed:{cowplay:'0.3.15-r0','luci-app-cowplay':'0.3.15-r0'}});
+ const currentPackages={cowplay:'0.3.15-r0','luci-app-cowplay':'0.3.15-r0'};
+ await patch({phase:'idle',locked:false,channel:'dev',update_url:'https://'+cloudflare+'/cowplay/api/latest.json',installed:currentPackages});
  await click('检查更新');
  const resultText=()=>b.evaluate("document.querySelector('[data-cw-updater] [role=status]').textContent");
  await b.wait(async()=>/0\.3\.15-r0.*无需更新/.test(await resultText()),'installed Cloudflare version without a manual refresh');
  assert.equal(await canInstall(),false);
  checks.push('Cloudflare check automatically reports that both packages are already current');
+ const checksBeforeDowngrade=(await calls()).filter(c=>c.method==='update_check').length;
+ await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({updateState:{
+  phase:'superseded',locked:true,message:'设备已安装版本发生变化，请重新检查',
+  installed:{cowplay:'0.3.14-r16','luci-app-cowplay':'0.3.14-r16'}
+ }})});
+ await b.wait(async()=>(await resultText())==='设备已安装版本发生变化，请重新检查',
+  'an open system page detects the version change without a refresh');
+ assert.equal((await calls()).filter(c=>c.method==='update_check').length,checksBeforeDowngrade);
+ const updaterText=()=>b.evaluate("document.querySelector('[data-cw-updater]').textContent");
+ const staleText=await updaterText();
+ assert.ok(staleText.includes('0.3.14-r16 / 0.3.14-r16'));
+ assert.ok(staleText.includes('待重新检查'));
+ assert.ok(!staleText.includes('0.3.15-r0 / aarch64_generic'));
+ assert.equal(await b.evaluate("[...document.querySelectorAll('[data-cw-updater] button')].find(e=>e.textContent==='安装所选版本').hidden"),true);
+ assert.equal(await canCheckMirror(),false);
+ await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({updateState:{locked:false}})});
+ await b.wait(canCheckMirror,'superseded result follows the lock until another check is possible');
+ await click('检查更新');
+ await b.wait(async()=>/可安装版本 0\.3\.15-r0/.test(await resultText())&&await canInstall(),
+  'one check after downgrade shows the candidate and install button');
+ assert.ok((await updaterText()).includes('0.3.15-r0 / aarch64_generic'));
+ const appliesBeforeChange=await count();
+ await click('安装所选版本');
+ await b.evaluate(`(async()=>{
+  const cp=await L.require('cowplay.rpc'),original=cp.call.bind(cp);
+  cp.call=async(method,...args)=>{
+   const result=await original(method,...args);
+   if(method!=='update_status')return result;
+   cp.call=original;
+   return new Promise(resolve=>window.releaseConfirmationRead=()=>resolve(result));
+  };
+ })()`);
+ await luciConfirmation(b);
+ await b.wait(()=>b.evaluate("!!window.releaseConfirmationRead"),'confirmation status read held');
+ await click('概览');
+ await click('系统');
+ await b.evaluate("window.releaseConfirmationRead()");
+ await b.wait(canInstall,'returning to the system page permits a new confirmation');
+ assert.equal(await count(),appliesBeforeChange,'a confirmation from a previous visit cannot submit');
+ await click('安装所选版本');
+ await b.wait(()=>b.evaluate("!!document.querySelector('.cw-operation-confirmation')"),'confirmation before an external install');
+ await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({updateState:{
+  phase:'current',message:'核心与 LuCI 已是所选版本',installed:currentPackages
+ },statusPatch:{build:'cowplay-0.3.15-r0'}})});
+ await luciConfirmation(b);
+ await b.wait(async()=>/0\.3\.15-r0.*无需更新/.test(await resultText()),'confirmation rechecks the already installed pair');
+ assert.equal(await canInstall(),false);
+ assert.equal(await count(),appliesBeforeChange,'an obsolete confirmation never submits an install');
+ checks.push('a live package change clears stale results and is rechecked before submitting installation');
+ await b.evaluate(`(async()=>{
+  const cp=await L.require('cowplay.rpc'),original=cp.call.bind(cp);
+  cp.call=(method,...args)=>{
+   if(method!=='update_status')return original(method,...args);
+   cp.call=original;
+   return new Promise((_,reject)=>window.failPreviousPageStatus=()=>reject(Error('合成旧页状态读取失败')));
+  };
+ })()`);
+ await b.wait(()=>b.evaluate("!!window.failPreviousPageStatus"),'visible system page polling began');
+ await click('概览');
+ await b.evaluate("window.failPreviousPageStatus()");
+ assert.equal(await b.evaluate("(async()=>(await L.require('view.cowplay.main')).updateBusy)()"),false,
+  'a failed read from the old page cannot block controls on Overview');
+ await click('系统');
+ await b.wait(canCheckMirror,'returning to the system page reads current status');
+ checks.push('background reads are tied to the system page visit');
  await b.evaluate("(()=>{const c=document.querySelector('[aria-label=\"更新渠道\"]');c.value='stable';c.dispatchEvent(new Event('change',{bubbles:true}));})()");
  await click('检查更新');
- await b.wait(async()=>(await resultText()).includes('此镜像没有所选渠道的版本'),'unavailable release is shown automatically');
+ await b.wait(async()=>(await resultText()).includes('此镜像提供开发版'),'unavailable release is shown automatically');
  assert.equal(await canInstall(),false);
  assert.ok(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('暂无可用版本')"));
  assert.ok(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('0.3.15-r0 / 0.3.15-r0')"));
@@ -218,8 +330,21 @@ try {
   };
  })()`);
  await click('检查更新');
- await b.wait(async()=>(await resultText()).includes('此镜像没有所选渠道的版本'),'accepted check completes despite its missing start reply');
+ await b.wait(async()=>(await resultText()).includes('此镜像提供开发版'),'accepted check completes despite its missing start reply');
  checks.push('no release on the selected channel and a failed source show distinct results without stale candidates');
+ await b.evaluate("(()=>{const c=document.querySelector('[aria-label=\"更新渠道\"]');c.value='dev';c.dispatchEvent(new Event('change',{bubbles:true}));})()");
+ await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({updateState:{
+  id:null,phase:'idle',channel:null,version:null,arch:null,update_url:'https://'+cloudflare+'/cowplay/api/latest.json'
+ }})});
+ const checkCountBeforeReload=(await calls()).filter(c=>c.method==='update_check').length;
+ await b.call('Page.reload',{ignoreCache:true});
+ await b.wait(async()=>await canCheckMirror()&&await b.evaluate("document.querySelector('[aria-label=\"更新渠道\"]').value==='dev'"),
+  'reopening the same mirror retains the last explicit channel with no previous job');
+ assert.equal((await calls()).filter(c=>c.method==='update_check').length,checkCountBeforeReload);
+ await click('检查更新');
+ await b.wait(async()=>/0\.3\.15-r0.*无需更新/.test(await resultText()),'the first check after reopening uses the development mirror channel');
+ assert.equal((await calls()).filter(c=>c.method==='update_check').at(-1).args.channel,'dev');
+ checks.push('a saved development channel survives reopening with no job and is used by the next check');
  assert.deepEqual(b.errors,[]);console.log(JSON.stringify({runtime:process.env.LUCI_DEVICE_APPEND==='1'?'pinned upstream plus observed append replay':'pinned upstream',checks,shots,errors:b.errors},null,2));
 } catch(e) { console.log(JSON.stringify({error:String(e),errors:b.errors,text:await b.evaluate('document.body.innerText'),shot:await b.shot('updater-failure')}));throw e; }
 finally {await b.close();await luci.close();await service.close();}

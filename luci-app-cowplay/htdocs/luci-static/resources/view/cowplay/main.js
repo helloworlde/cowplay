@@ -598,10 +598,10 @@ return view.extend({
             self.formNodes = forms; self.certSection = certSection; self.screensSection = section('已授权的车机屏幕', self.screenTable); self.placeSections();
             var updatePanel = updater.render({
                 isCurrent: function() { return self.page === 'system'; },
+                actionUI: function() { return self.actionUI(); },
                 onBusy: function(busy) { self.updateBusy = busy; if (self.root) self.syncActions(); self.updateFooter(); },
                 canStart: function() { return !self.importRunning && !self.applyPending && ['dirty', 'saved', 'applying', 'reload_failed'].indexOf(self.editState) < 0; },
                 runningBuild: function() { return self.data && !self.data.error && self.data.build; },
-                refreshPage: function() { return self.refreshPage(); },
                 refreshHost: function() { return self.refresh(true); }
             });
             var panes = {

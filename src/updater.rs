@@ -26,6 +26,9 @@ const MAX_RELEASE_LIST: usize = 8 * 1024 * 1024;
 const MAX_UPDATE_URL: usize = 1024;
 const MIRROR_CATALOG_PATH: &str = "/cowplay/api/latest.json";
 const NAMES: [&str; 2] = ["cowplay", "luci-app-cowplay"];
+const CHECK_MAX_AGE: u64 = 15 * 60;
+const CHECK_EXPIRED: &str = "版本检查已超过 15 分钟，请重新检查";
+const INSTALLED_CHANGED: &str = "设备已安装版本发生变化，请重新检查";
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Channel {
@@ -415,6 +418,12 @@ async fn installed(p: &Paths) -> Result<BTreeMap<String, String>> {
     }
     Ok(out)
 }
+fn installed_matches(installed: &BTreeMap<String, String>, version: &str) -> bool {
+    installed.len() == NAMES.len() && installed.values().all(|v| v == version)
+}
+fn check_expired(created: u64) -> bool {
+    now().saturating_sub(created) > CHECK_MAX_AGE
+}
 fn validate(
     m: &Manifest,
     s: &Source,
@@ -685,11 +694,14 @@ async fn check(p: &Paths, j: &mut Job) -> Result<()> {
 }
 async fn check_release(p: &Paths, j: &mut Job, http: &reqwest::Client) -> Result<()> {
     let (arch, release) = platform(p)?;
-    j.installed = installed(p).await?;
     let dir = p.job(&j.id)?;
     let (tag, unavailable) = if let Some(url) = j.mirror() {
-        (check_mirror(p, &dir, http, mirror_url(url)?, j.channel).await?,
-            "此镜像没有所选渠道的版本")
+        let (tag, offered) = check_mirror(p, &dir, http, mirror_url(url)?, j.channel).await?;
+        let hint = match offered {
+            Channel::Dev => "此镜像提供开发版，请选择开发版后重新检查",
+            Channel::Stable => "此镜像提供正式版，请选择正式版后重新检查",
+        };
+        (tag, hint)
     } else {
         (check_github(j, &dir, http).await?, "GitHub 最近的发布中暂无可用开发版")
     };
@@ -700,18 +712,16 @@ async fn check_release(p: &Paths, j: &mut Job, http: &reqwest::Client) -> Result
     };
     j.tag = tag;
     let m = verify_manifest(p, &dir).await?;
+    j.installed = installed(p).await?;
     validate(&m, &j.source, &j.tag, &arch, &release, &j.installed)?;
-    j.manifest = Some(m);
-    j.phase = "ready".into();
-    j.message = "发布清单签名已验证；安装前仍须下载并验证两个 APK".into();
-    if j.installed.len() == 2
-        && j.installed
-            .values()
-            .all(|v| Some(v) == j.manifest.as_ref().map(|m| &m.version))
-    {
+    if installed_matches(&j.installed, &m.version) {
         j.phase = "current".into();
         j.message = "核心与 LuCI 已是所选版本".into();
+    } else {
+        j.phase = "ready".into();
+        j.message = "发布清单签名已验证；安装前仍须下载并验证两个 APK".into();
     }
+    j.manifest = Some(m);
     save(p, j)
 }
 async fn check_mirror(
@@ -720,19 +730,19 @@ async fn check_mirror(
     http: &reqwest::Client,
     endpoint: reqwest::Url,
     channel: Channel,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, Channel)> {
     download(http, endpoint.clone(), &dir.join("mirror-latest.json"), MAX_JSON as u64).await?;
     let assets = MirrorCatalog::read(dir)?.assets(&endpoint)?;
     mirror_download(http, &assets, dir, "cowplay-latest.sig", 16384).await?;
     let catalog = verify_mirror_catalog(p, dir).await?;
     if catalog.channel != channel {
-        return Ok(None);
+        return Ok((None, catalog.channel));
     }
     for (name, limit) in [("cowplay-release.json", MAX_JSON as u64), ("cowplay-release.sig", 16384)] {
         mirror_download(http, &assets, dir, name, limit).await?;
     }
     catalog.verify_manifest_hash(dir)?;
-    Ok(Some(release_tag(&catalog.version)))
+    Ok((Some(release_tag(&catalog.version)), catalog.channel))
 }
 async fn check_github(j: &Job, dir: &Path, http: &reqwest::Client) -> Result<Option<String>> {
     let endpoint = if !j.tag.is_empty() {
@@ -920,15 +930,15 @@ async fn install(p: &Paths, j: &mut Job) -> Result<()> {
     if source(p)? != j.source {
         return Err("可信发布来源已变化，请重新检查版本".into());
     }
-    if now().saturating_sub(j.created) > 900 {
-        return Err("版本检查已超过 15 分钟，请重新检查".into());
+    if check_expired(j.created) {
+        return Err(CHECK_EXPIRED.into());
     }
     let dir = p.job(&j.id)?;
     let m = verify_manifest(p, &dir).await?;
     let (arch, release) = platform(p)?;
     let current = installed(p).await?;
     if current != j.installed {
-        return Err("设备已安装版本发生变化，请重新检查".into());
+        return Err(INSTALLED_CHANGED.into());
     }
     validate(&m, &j.source, &j.tag, &arch, &release, &current)?;
     j.phase = "downloading".into();
@@ -945,12 +955,15 @@ async fn install(p: &Paths, j: &mut Job) -> Result<()> {
     )?;
     let http = client(j.mirror().is_some())?;
     download_packages(p, j, &m, &http, &dir).await?;
+    j.phase = "verifying".into();
+    j.message = "正在验证核心和 LuCI 两个软件包".into();
+    save(p, j)?;
     if j.cache_only {
         verify_packages(p, &dir, &m).await?;
         if installed(p).await? != j.installed {
             return Err("准备缓存期间设备版本已变化，请重新检查".into());
         }
-        if j.installed.len() != 2 || j.installed.values().any(|v| v != &m.version) {
+        if !installed_matches(&j.installed, &m.version) {
             return Err("系统升级缓存必须与两个已安装包版本一致；请先完成应用升级".into());
         }
         j.was_enabled = service(p, "enabled").await?;
@@ -1110,7 +1123,7 @@ async fn apply_verified(p: &Paths, j: &mut Job, m: &Manifest) -> Result<()> {
         "APK 安装未完成；服务保持停止，请检查软件包状态后恢复，禁止盲目降级".to_owned()
     })?;
     let after = installed(p).await?;
-    if after.len() != 2 || after.values().any(|v| v != &m.version) {
+    if !installed_matches(&after, &m.version) {
         return Err("安装后核心与 LuCI 版本不一致；需要本地修复".into());
     }
     let enabled = service(p, "enabled").await?;
@@ -1316,6 +1329,23 @@ fn terminal(phase: &str) -> bool {
         "ready" | "current" | "unavailable" | "complete" | "failed" | "interrupted" | "acknowledged" | "superseded"
     )
 }
+fn download_progress(p: &Paths, j: &Job) -> Option<Value> {
+    let dir = p.job(&j.id).ok()?;
+    let mut received = 0u64;
+    let mut total = 0u64;
+    for package in &j.manifest.as_ref()?.packages {
+        let path = Path::new(&package.file);
+        if path.file_name()? != path.as_os_str() {
+            return None;
+        }
+        let bytes = fs::symlink_metadata(dir.join(path)).ok()
+            .filter(|metadata| metadata.is_file())
+            .map_or(0, |metadata| metadata.len());
+        received = received.saturating_add(bytes.min(package.size));
+        total = total.saturating_add(package.size);
+    }
+    Some(json!({"received":received,"total":total}))
+}
 fn status(p: &Paths) -> Result<Value> {
     let src = source(p);
     let latest = fs::read_to_string(p.jobs().join("latest")).ok();
@@ -1342,8 +1372,15 @@ fn status(p: &Paths) -> Result<Value> {
         }
     }
     let mut value = public(&j);
-    value["update_url"] = json!(src.as_ref().ok().and_then(|s| s.update_url.as_ref()));
-    if src.as_ref().is_ok_and(|s| s != &j.source) && ["ready", "current", "unavailable"].contains(&j.phase.as_str()) {
+    if j.phase == "downloading" {
+        value["download_progress"] = json!(download_progress(p, &j));
+    }
+    let configured = src.as_ref().ok();
+    value["repository"] = json!(configured.map(|s| &s.repository));
+    value["update_url"] = json!(configured.and_then(|s| s.update_url.as_ref()));
+    let source_changed = configured.is_some_and(|s| s != &j.source);
+    value["source_changed"] = json!(source_changed);
+    if source_changed && ["ready", "current", "unavailable"].contains(&j.phase.as_str()) {
         value["phase"] = json!("superseded");
         value["message"] = json!("更新地址已变化；请重新检查版本");
     }
@@ -1389,14 +1426,39 @@ async fn device_status(p: &Paths) -> Result<Value> {
     let mut value = status(p)?;
     let cache = p.at("etc/cowplay/firmware-restore");
     value["system_upgrade"] = json!({"prepared":cache.join("current").exists(), "blocked":cache.join("blocked").exists(), "result":read(&cache.join("result"),4096).ok().map(|b|String::from_utf8_lossy(&b).into_owned())});
-    if p.at("usr/bin/apk").exists() {
-        match installed(p).await {
-            Ok(current) => value["installed"] = json!(current),
-            Err(e) => {
-                value["installed"] = json!({});
-                value["installed_error"] = json!(e);
-            }
+    if value["phase"] == "installing" {
+        // Do not delay the status response on the package database being written by apk add.
+        value["installed"] = Value::Null;
+        return Ok(value);
+    }
+    let stale = match installed(p).await {
+        Ok(current) => {
+            let at_target = value["version"].as_str().is_some_and(|v| installed_matches(&current, v));
+            let actual = json!(current);
+            let stale = match value["phase"].as_str() {
+                Some("ready") if at_target => {
+                    value["phase"] = json!("current");
+                    value["message"] = json!("核心与 LuCI 已是所选版本");
+                    None
+                }
+                Some("ready") if value["installed"] != actual => Some(INSTALLED_CHANGED),
+                Some("ready") if value["created"].as_u64().is_some_and(check_expired) => Some(CHECK_EXPIRED),
+                Some("current" | "complete") if !at_target => Some(INSTALLED_CHANGED),
+                _ => None,
+            };
+            value["installed"] = actual;
+            stale
         }
+        Err(error) => {
+            value["installed"] = json!({});
+            value["installed_error"] = json!(error);
+            matches!(value["phase"].as_str(), Some("ready" | "current" | "complete"))
+                .then_some("无法核对已安装版本，请重试")
+        }
+    };
+    if let Some(message) = stale {
+        value["phase"] = json!("superseded");
+        value["message"] = json!(message);
     }
     Ok(value)
 }
@@ -1477,11 +1539,20 @@ async fn cli_at(p: &Paths, action: &str, input: &Value) -> Result<Value> {
         }
         "apply" | "prepare" => {
             let mut j = load(p, input["id"].as_str().ok_or("缺少任务编号")?)?;
-            if j.phase != "ready" && !(action == "prepare" && j.phase == "current") {
+            let latest = fs::read_to_string(p.jobs().join("latest")).ok();
+            if latest.as_deref().map(str::trim) != Some(j.id.as_str())
+                || j.phase != "ready" && !(action == "prepare" && j.phase == "current")
+            {
                 return Err("请先重新检查可安装版本".into());
             }
             if source(p)? != j.source {
                 return Err("可信发布来源已变化，请重新检查版本".into());
+            }
+            if check_expired(j.created) {
+                return Err(CHECK_EXPIRED.into());
+            }
+            if installed(p).await? != j.installed {
+                return Err(INSTALLED_CHANGED.into());
             }
             j.cache_only = action == "prepare";
             j.queued = now();
@@ -1770,6 +1841,113 @@ esac
     }
 
     #[tokio::test]
+    async fn package_changes_supersede_stale_update_results() {
+        for (phase, after) in [
+            ("current", json!([
+                {"name":"cowplay","version":"0.3.14-r16"},
+                {"name":"luci-app-cowplay","version":"0.3.14-r16"},
+            ])),
+            ("ready", json!([{"name":"cowplay","version":"0.3.14-r16"}])),
+            ("complete", json!([
+                {"name":"cowplay","version":"0.3.14-r16"},
+                {"name":"luci-app-cowplay","version":"0.3.15-r0"},
+            ])),
+        ] {
+            let (_tmp, p, mut j) = fixture();
+            j.phase = phase.into();
+            j.channel = Channel::Dev;
+            if phase != "ready" {
+                fs::copy(p.at("target.json"), p.at("installed.json")).unwrap();
+            }
+            if phase == "current" {
+                j.installed = installed(&p).await.unwrap();
+            }
+            save(&p, &j).unwrap();
+            write(&p.jobs().join("latest"), j.id.as_bytes()).unwrap();
+            assert_eq!(device_status(&p).await.unwrap()["phase"], phase);
+
+            fs::write(p.at("installed.json"), after.to_string()).unwrap();
+            let status = device_status(&p).await.unwrap();
+            assert_eq!(status["phase"], "superseded", "stale {phase} result");
+            assert_eq!(status["message"], "设备已安装版本发生变化，请重新检查");
+            assert_eq!(status["installed"], json!(installed(&p).await.unwrap()));
+            assert_eq!(status["channel"], "dev");
+            assert_eq!(load(&p, &j.id).unwrap().phase, phase);
+        }
+    }
+
+    #[tokio::test]
+    async fn status_uses_live_packages_instead_of_the_saved_check_phase() {
+        let (_tmp, p, mut j) = fixture();
+        j.phase = "ready".into();
+        save(&p, &j).unwrap();
+        write(&p.jobs().join("latest"), j.id.as_bytes()).unwrap();
+
+        fs::copy(p.at("target.json"), p.at("installed.json")).unwrap();
+        let current = device_status(&p).await.unwrap();
+        assert_eq!(current["phase"], "current");
+        assert_eq!(current["installed"]["cowplay"], "0.3.15-r0");
+        assert_eq!(current["installed"]["luci-app-cowplay"], "0.3.15-r0");
+        assert_eq!(load(&p, &j.id).unwrap().phase, "ready");
+
+        fs::remove_file(p.at("usr/bin/apk")).unwrap();
+        let unknown = device_status(&p).await.unwrap();
+        assert_eq!(unknown["phase"], "superseded");
+        assert_eq!(unknown["installed"], json!({}));
+        assert!(unknown["installed_error"].is_string());
+    }
+
+    #[test]
+    fn download_progress_counts_only_bytes_written_to_the_two_package_files() {
+        let (_tmp, p, mut j) = fixture();
+        j.phase = "downloading".into();
+        let dir = p.job(&j.id).unwrap();
+        let packages = &j.manifest.as_ref().unwrap().packages;
+        fs::write(dir.join(&packages[0].file), b"te").unwrap();
+        fs::remove_file(dir.join(&packages[1].file)).unwrap();
+        save(&p, &j).unwrap();
+        write(&p.jobs().join("latest"), j.id.as_bytes()).unwrap();
+        assert_eq!(status(&p).unwrap()["download_progress"], json!({"received":2,"total":8}));
+
+        fs::write(dir.join(&packages[0].file), b"test").unwrap();
+        fs::write(dir.join(&packages[1].file), b"t").unwrap();
+        assert_eq!(status(&p).unwrap()["download_progress"], json!({"received":5,"total":8}));
+
+        j.phase = "verifying".into();
+        save(&p, &j).unwrap();
+        assert!(status(&p).unwrap()["download_progress"].is_null());
+    }
+
+    #[tokio::test]
+    async fn installing_status_does_not_query_the_package_database_being_written() {
+        let (_tmp, p, mut j) = fixture();
+        j.phase = "installing".into();
+        save(&p, &j).unwrap();
+        write(&p.jobs().join("latest"), j.id.as_bytes()).unwrap();
+        script(&p, "usr/bin/apk", r#"echo query >> "$R/events"; exit 1"#);
+
+        let installing = device_status(&p).await.unwrap();
+        assert_eq!(installing["phase"], "installing");
+        assert!(installing["installed"].is_null());
+        assert!(events(&p).is_empty());
+    }
+
+    #[tokio::test]
+    async fn apply_rechecks_packages_before_queuing() {
+        let (_tmp, p, mut j) = fixture();
+        j.phase = "ready".into();
+        save(&p, &j).unwrap();
+        write(&p.jobs().join("latest"), j.id.as_bytes()).unwrap();
+        fs::copy(p.at("target.json"), p.at("installed.json")).unwrap();
+
+        let error = cli_at(&p, "apply", &json!({"id":j.id})).await.unwrap_err();
+        assert!(error.contains("设备已安装版本发生变化"));
+        assert_eq!(load(&p, &j.id).unwrap().phase, "ready");
+        assert!(!p.jobs().join("active").exists());
+        assert!(events(&p).is_empty());
+    }
+
+    #[tokio::test]
     async fn saving_update_url_preserves_trust_and_supersedes_an_existing_candidate() {
         let (_tmp, p, mut j) = fixture();
         let host = "update.example.test:10443";
@@ -1873,6 +2051,10 @@ esac
             served.insert(format!("{release_path}/{}", pkg.file), b"test".to_vec());
         }
         let served = Arc::new(served);
+        let downgrade = p.at("before-manual-upgrade.json");
+        let installed_db = p.at("installed.json");
+        fs::copy(&installed_db, &downgrade).unwrap();
+        fs::copy(p.at("target.json"), &installed_db).unwrap();
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
@@ -1885,6 +2067,7 @@ esac
         let server = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let (tls, served) = (Arc::clone(&tls), Arc::clone(&served));
+                let (downgrade, installed_db) = (downgrade.clone(), installed_db.clone());
                 tokio::task::spawn_blocking(move || {
                     let socket = socket.into_std().unwrap();
                     socket.set_nonblocking(false).unwrap();
@@ -1896,6 +2079,9 @@ esac
                     let path = request.split_whitespace().nth(1).unwrap();
                     let mut header = String::new();
                     while reader.read_line(&mut header).unwrap() > 0 && header != "\r\n" { header.clear(); }
+                    if path == MIRROR_CATALOG_PATH && downgrade.exists() {
+                        fs::rename(&downgrade, &installed_db).unwrap();
+                    }
                     if path == "/redirect.json" {
                         stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /cowplay/api/latest.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     } else {
@@ -1923,6 +2109,7 @@ esac
         private_dir(&p.job(&stable.id).unwrap()).unwrap();
         check_release(&p, &mut stable, &client).await.unwrap();
         assert_eq!(stable.phase, "unavailable");
+        assert!(stable.message.contains("此镜像提供开发版"));
         assert!(public(&stable)["version"].is_null());
         assert!(!p.job(&stable.id).unwrap().join("cowplay-release.json").exists());
         assert!(cli_at(&p, "apply", &json!({"id":stable.id})).await.is_err());

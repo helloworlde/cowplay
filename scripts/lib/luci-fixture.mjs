@@ -45,18 +45,18 @@ async function rpc(m){if(m.method==='list')return {jsonrpc:'2.0',id:m.id,result:
     if(endpoint.pathname==='/')endpoint.pathname='/cowplay/api/latest.json';
     updateUrl=endpoint.href;
    }
-   updateState={...updateState,update_url:updateUrl,phase:'superseded',message:'更新主机已修改，请重新检查版本'};
+   updateState={...updateState,update_url:updateUrl,source_changed:true,phase:'superseded',message:'更新主机已修改，请重新检查版本'};
    r={...updateState};
   }
  }
  if(method==='update_check'){
   const version='0.3.15-r0';
   const current=['cowplay','luci-app-cowplay'].every(name=>updateState.installed?.[name]===version);
-  updateState={...updateState,id:'synthetic-release-'+(++updateSequence),phase:'checking',version:null,arch:null,tag:args.tag,channel:args.channel||'stable',candidate_url:args.tag?null:updateState.update_url,message:'正在检查发布版本和清单签名',locked:true};
+  updateState={...updateState,id:'synthetic-release-'+(++updateSequence),phase:'checking',version:null,arch:null,tag:args.tag,channel:args.channel||'stable',source_changed:false,candidate_url:args.tag?null:updateState.update_url,message:'正在检查发布版本和清单签名',locked:true};
   r={...updateState,installed:{}};
   pendingUpdateStates=[{...updateState,phase:current?'current':'ready',version,arch:'aarch64_generic',tag:args.tag||'v0.3.15',message:current?'核心与 LuCI 已是所选版本':'发布清单签名已验证；安装前仍须下载并验证两个 APK',locked:false}];
   if(updateState.update_url==='https://cowplay-dev.hellowood.dev/cowplay/api/latest.json'&&args.channel==='stable'){
-   pendingUpdateStates=[{...updateState,phase:'unavailable',message:'此镜像没有所选渠道的版本',locked:false}];
+   pendingUpdateStates=[{...updateState,phase:'unavailable',message:'此镜像提供开发版，请选择开发版后重新检查',locked:false}];
   }
   if(updateState.update_url==='https://updates-unreachable.example.test/cowplay/api/latest.json'){
    const failed={...updateState,phase:'failed',message:'更新源 HTTP 503；请检查地址和发布状态'};
