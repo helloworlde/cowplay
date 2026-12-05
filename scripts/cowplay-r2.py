@@ -431,15 +431,9 @@ def r2_remote(endpoint, bucket, auth):
     return Remote(endpoint.rstrip("/") + "/" + bucket, auth)
 
 
-def current_catalog(origin, public, work, key, candidate):
+def current_catalog(origin, work, key, candidate):
     previous = work / "previous.json"
-    public_previous = work / "public.json"
     etag = origin.get(LATEST, previous, optional=True)
-    public_etag = public.get(LATEST, public_previous, optional=True)
-    if (etag is None) != (public_etag is None) or (
-        etag is not None and previous.read_bytes() != public_previous.read_bytes()
-    ):
-        raise ReleaseError("The public host and R2 disagree on the current catalog; check the bucket domain and cache")
     if etag is None:
         return ("If-None-Match", "*")
     old = read_catalog(previous)
@@ -465,7 +459,7 @@ def verify_remote_file(remote, key, scratch, expected):
         raise ReleaseError(f"Remote bytes differ from the signed release: {key}")
 
 
-def publish(assets, latest, public, key, open_origin):
+def publish(assets, latest, key, open_origin):
     with tempfile.TemporaryDirectory(prefix="cowplay-r2-") as temp:
         work = Path(temp)
         check_file(latest)
@@ -490,23 +484,21 @@ def publish(assets, latest, public, key, open_origin):
             raise ReleaseError("Catalog does not match the signed release manifest")
 
         origin = open_origin(catalog["channel"])
-        condition = current_catalog(origin, public, work, key, catalog)
+        condition = current_catalog(origin, work, key, catalog)
         reply = work / "reply"
         # Reserve the version with its signed checksum list before writing any attachments.
         for name in [SUMS, *sorted(hashes.keys() - {SUMS})]:
             object_key = f"{prefix}/{name}"
-            if not origin.put(object_key, staged / name, reply, ("If-None-Match", "*")):
-                verify_remote_file(origin, object_key, work / name, hashes[name])
+            origin.put(object_key, staged / name, reply, ("If-None-Match", "*"))
+            verify_remote_file(origin, object_key, work / name, hashes[name])
 
-        for name, expected in hashes.items():
-            verify_remote_file(public, f"{prefix}/{name}", work / name, expected)
         if condition is not None and not origin.put(LATEST, catalog_file, reply, condition):
             raise ReleaseError("The R2 catalog changed during publication; re-run to check the current version")
         try:
-            verify_remote_file(public, LATEST, work / "public.json", digest(catalog_file))
+            verify_remote_file(origin, LATEST, work / "catalog-readback.json", digest(catalog_file))
         except ReleaseError as error:
             if condition is not None:
-                raise ReleaseError(f"R2 catalog write succeeded, but public verification failed: {error}") from error
+                raise ReleaseError(f"R2 catalog write succeeded. S3 readback failed: {error}") from error
             raise
         return release_tag(version)
 
@@ -558,7 +550,7 @@ def main():
     )
     publisher.add_argument("--endpoint", required=True, help="R2 S3 endpoint from the Cloudflare dashboard")
     publisher.add_argument("--bucket", required=True)
-    publisher.add_argument("--host", required=True, help="Public HTTPS hostname of the R2 bucket")
+    publisher.add_argument("--host", help="Optional public HTTPS hostname for syntax validation")
     publisher.add_argument("--assets", type=Path, required=True, help="Signed mirror release directory")
     publisher.add_argument("--latest", type=Path, required=True, help="Signed catalog from --mirror-latest")
     commands.add_parser("provision", help="Create the R2 bucket and bind its public hostname using cf")
@@ -583,14 +575,15 @@ def main():
         key = PACKAGING / PUBLIC_KEY
         if args.command == "release":
             host = configured_host()
-            tag = publish(args.assets, args.latest, Remote(public_origin(host)), key,
+            tag = publish(args.assets, args.latest, key,
                           lambda channel: cloudflare_origin(host, channel))
-            print("Published and verified:", tag)
+            print(f"Published and verified {tag} through R2 S3")
         elif args.command == "publish":
-            public = Remote(public_origin(args.host))
+            if args.host is not None:
+                public_origin(args.host)
             auth = r2_credentials(*(os.environ.get(name, "") for name in R2_CREDENTIALS))
-            tag = publish(args.assets, args.latest, public, key, lambda _: r2_remote(args.endpoint, args.bucket, auth))
-            print("Published and verified:", tag)
+            tag = publish(args.assets, args.latest, key, lambda _: r2_remote(args.endpoint, args.bucket, auth))
+            print(f"Published and verified {tag} through R2 S3")
         else:
             public = Remote(public_origin(args.host))
             print("Verified download:", download(public, args.output, args.tag, key))

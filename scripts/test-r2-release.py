@@ -37,6 +37,8 @@ class Store(ThreadingHTTPServer):
         self.files = {}
         self.writes = []
         self.public_overrides = {}
+        self.origin_overrides = {}
+        self.public_reads = []
         self.deny_origin_catalog = False
         self.challenge_public_catalog = False
         self.reject_catalog_write = False
@@ -90,6 +92,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(403)
             return
         key = self.path.removeprefix(self.signed_prefix) if signed else self.path.removeprefix("/")
+        if not signed:
+            self.server.public_reads.append(key)
         if key == r2.LATEST:
             if signed and self.server.deny_origin_catalog:
                 self.send(403, b"synthetic private error body")
@@ -99,9 +103,8 @@ class Handler(BaseHTTPRequestHandler):
                           headers=(("cf-mitigated", "challenge"), ("cf-ray", "0123456789abcdef-SIN")))
                 return
         with self.server.lock:
-            value = self.server.files.get(key)
-            if not signed:
-                value = self.server.public_overrides.get(key, value)
+            overrides = self.server.origin_overrides if signed else self.server.public_overrides
+            value = overrides.get(key, self.server.files.get(key))
         self.send(404) if value is None else self.send(200, *value)
 
     def do_POST(self):
@@ -199,7 +202,7 @@ class Handler(BaseHTTPRequestHandler):
             self.server.files[key] = (data, '"' + hashlib.sha256(data).hexdigest() + '"')
             self.server.writes.append((key, self.headers["Cache-Control"], etag))
             if key == r2.LATEST and self.server.override_after_catalog_write is not None:
-                self.server.public_overrides[key] = self.server.override_after_catalog_write
+                self.server.origin_overrides[key] = self.server.override_after_catalog_write
         self.send(200)
 
 
@@ -285,7 +288,7 @@ class ReleaseTests(unittest.TestCase):
 
     def publish(self, bundle):
         auth = r2.r2_credentials("synthetic-id", "synthetic-secret", "synthetic-token")
-        return r2.publish(*bundle, self.public, self.key, lambda _: r2.Remote(f"{self.public.base}/s3/{BUCKET}", auth))
+        return r2.publish(*bundle, self.key, lambda _: r2.Remote(f"{self.public.base}/s3/{BUCKET}", auth))
 
     def test_publish_and_download_two_versions_without_changing_old_bytes(self):
         first = self.bundle("0.0.2-r9")
@@ -327,34 +330,50 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.store.writes, [])
         self.assertEqual(self.store.files[r2.LATEST][0], first[1].read_bytes())
 
-    def test_public_origin_mismatch_bad_download_and_concurrent_pointer_write(self):
+    def test_origin_readback_must_match_before_and_after_catalog_write(self):
         self.publish(self.bundle("0.0.2-r43"))
         old = self.store.files[r2.LATEST]
         candidate = self.bundle("0.0.2-r44")
-        self.store.public_overrides[r2.LATEST] = (b"wrong public path", '"wrong"')
-        with self.assertRaisesRegex(r2.ReleaseError, "disagree on the current catalog"):
+        package = "cowplay-0.0.2-r44-aarch64_generic.apk"
+        bad = f"{r2.asset_prefix('0.0.2-r44')}/{package}"
+        self.store.origin_overrides[bad] = (b"corrupt bytes returned by S3", '"corrupt"')
+        with self.assertRaisesRegex(r2.ReleaseError, f"Remote bytes differ.*{package}"):
             self.publish(candidate)
-        del self.store.public_overrides[r2.LATEST]
-        bad = "cowplay/releases/v0.0.2-r44/cowplay-0.0.2-r44-aarch64_generic.apk"
-        self.store.public_overrides[bad] = (b"corrupt response from the public host", '"corrupt"')
-        with self.assertRaisesRegex(r2.ReleaseError, "Remote bytes differ"):
-            self.publish(candidate)
+        self.assertEqual(self.store.files[bad][0], (candidate[0] / package).read_bytes())
         self.assertEqual(self.store.files[r2.LATEST], old)
-        del self.store.public_overrides[bad]
+        del self.store.origin_overrides[bad]
+
         self.store.reject_catalog_write = True
         with self.assertRaisesRegex(r2.ReleaseError, "changed during publication"):
             self.publish(candidate)
         self.assertEqual(self.store.files[r2.LATEST], old)
         self.store.reject_catalog_write = False
+
         self.store.override_after_catalog_write = old
-        with self.assertRaisesRegex(r2.ReleaseError, "write succeeded, but public verification failed"):
+        with self.assertRaisesRegex(r2.ReleaseError, r"write succeeded\. S3 readback failed"):
             self.publish(candidate)
         self.assertEqual(self.store.files[r2.LATEST][0], candidate[1].read_bytes())
-        del self.store.public_overrides[r2.LATEST]
+        del self.store.origin_overrides[r2.LATEST]
+        write_count = len(self.store.writes)
         self.publish(candidate)
+        self.assertEqual(len(self.store.writes), write_count)
 
+    def test_unsigned_origin_catalog_blocks_publication(self):
+        self.publish(self.bundle("0.0.2-r43"))
+        old = self.store.files[r2.LATEST]
+        signature = f"{r2.asset_prefix('0.0.2-r43')}/{r2.CATALOG_SIGNATURE}"
+        self.store.files[signature] = (b"invalid catalog signature", '"invalid"')
+        write_count = len(self.store.writes)
+        with self.assertRaisesRegex(r2.ReleaseError, "Signature verification failed: previous.json"):
+            self.publish(self.bundle("0.0.2-r44"))
+        self.assertEqual(self.store.files[r2.LATEST], old)
+        self.assertEqual(len(self.store.writes), write_count)
+
+    def test_download_rejects_corrupt_public_attachment(self):
+        self.publish(self.bundle("0.0.2-r44"))
+        bad = "cowplay/releases/v0.0.2-r44/cowplay-0.0.2-r44-aarch64_generic.apk"
+        self.store.public_overrides[bad] = (b"corrupt public APK", '"corrupt"')
         output = self.directory / "downloads"
-        self.store.public_overrides[bad] = (b"corrupt APK", '"corrupt"')
         with self.assertRaisesRegex(r2.ReleaseError, "SHA-256 mismatch"):
             r2.download(self.public, output, None, self.key)
         self.assertFalse((output / "v0.0.2-r44").exists())
@@ -375,21 +394,30 @@ class ReleaseTests(unittest.TestCase):
             self.publish((assets, latest))
         self.assertEqual(self.store.writes, [])
 
-    def test_catalog_403_distinguishes_the_r2_origin_from_a_public_challenge(self):
+    def test_publish_when_public_catalog_is_challenged(self):
+        self.publish(self.bundle("0.0.2-r43"))
+        self.store.public_reads.clear()
+        self.store.challenge_public_catalog = True
+
+        candidate = self.bundle("0.0.2-r44")
+        self.assertEqual(self.publish(candidate), "v0.0.2-r44")
+        self.assertEqual(self.store.public_reads, [])
+        self.assertEqual(self.store.files[r2.LATEST][0], candidate[1].read_bytes())
+
+        with self.assertRaisesRegex(
+            r2.ReleaseError,
+            f"public mirror GET {r2.LATEST} returned HTTP 403, Cloudflare challenge, Ray ID 0123456789abcdef-SIN$",
+        ):
+            r2.download(self.public, self.directory / "downloads", None, self.key)
+
+    def test_origin_catalog_403_stops_publication(self):
         bundle = self.bundle("0.0.2-r44")
         self.store.deny_origin_catalog = True
         with self.assertRaisesRegex(r2.ReleaseError, f"R2 S3 origin GET {r2.LATEST} returned HTTP 403$"):
             self.publish(bundle)
         self.assertEqual(self.store.writes, [])
 
-        self.store.deny_origin_catalog = False
-        self.store.challenge_public_catalog = True
-        with self.assertRaisesRegex(
-            r2.ReleaseError,
-            f"public mirror GET {r2.LATEST} returned HTTP 403, Cloudflare challenge, Ray ID 0123456789abcdef-SIN$",
-        ):
-            self.publish(bundle)
-        self.assertEqual(self.store.writes, [])
+        self.assertEqual(self.store.public_reads, [])
 
     @unittest.skipUnless(shutil.which("cf"), "official Cloudflare CLI (cf) required")
     def test_cf_releases_with_one_token_and_reuses_bucket_on_retry(self):
@@ -416,7 +444,7 @@ class ReleaseTests(unittest.TestCase):
             host = r2.configured_host()
 
             def publish(bundle=(assets, latest)):
-                return r2.publish(*bundle, self.public, self.key,
+                return r2.publish(*bundle, self.key,
                                   lambda channel: r2.cloudflare_origin(host, channel))
 
             self.store.deny_management = True
@@ -437,6 +465,7 @@ class ReleaseTests(unittest.TestCase):
             self.store.bucket = None
             self.store.files.clear()
             self.store.zone_queries.clear()
+            self.store.challenge_public_catalog = True
 
             self.assertEqual(publish(), "v0.0.2-r43")
             self.assertEqual(self.store.zone_queries, [HOST, ZONE_NAME])
@@ -464,6 +493,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotEqual(self.store.files[r2.LATEST][0], previous)
             self.assertEqual(self.store.files["cowplay/releases/v0.0.2-r43/SHA256SUMS"][0],
                              (assets / r2.SUMS).read_bytes())
+            self.assertEqual(self.store.public_reads, [])
 
 
 def openssl(*args):

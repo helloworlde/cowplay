@@ -41,7 +41,7 @@ make r2-release
 make r2-upload R2_RELEASE_DIR=target/r2-release/v0.0.2-r43.XXXXXX
 ```
 
-R2 与 Caddy 发布同一标签时复用其中的 `assets/` 和 `latest.json`。工具先从公网读回全套版本附件，再以条件写切换 `/cowplay/api/latest.json`，并校验公网的最终内容。桶已有不同渠道或更高版本时会停止。版本附件允许缓存，`latest.json` 使用 `no-store`。若域名配置了覆盖对象标头的缓存规则，让 `/cowplay/api/latest.json` 绕过缓存。 [R2 一致性与条件写](https://developers.cloudflare.com/r2/reference/consistency/)
+R2 与 Caddy 发布同一标签时复用其中的 `assets/` 和 `latest.json`。工具通过 R2 S3 API 读取并验签已有目录，条件上传并逐件从 S3 读回核对版本附件，再以条件写切换 `/cowplay/api/latest.json` 并从 S3 读回确认。公网下载可按下文单独验签。桶已有不同渠道或更高版本时会停止。版本附件允许缓存，`latest.json` 使用 `no-store`。若域名配置了覆盖对象标头的缓存规则，让 `/cowplay/api/latest.json` 绕过缓存。 [R2 一致性与条件写](https://developers.cloudflare.com/r2/reference/consistency/)
 
 #### 标签构建时同步 R2
 
@@ -56,7 +56,7 @@ R2 同步只需要两个 GitHub 配置项。
 
 #### 验签下载
 
-下载不需要凭据。省略 `--tag` 时读取最新签名版本。文件写入 `--output` 下独立的标签目录。已有自选名称的桶或 R2 开发域名可继续使用，发布时通过 `scripts/cowplay-r2.py publish --help` 查看如何指定桶、S3 端点和公网主机。
+下载不需要凭据。省略 `--tag` 时读取最新签名版本。文件写入 `--output` 下独立的标签目录。已有自选名称的桶或 R2 开发域名可继续使用，发布时通过 `scripts/cowplay-r2.py publish --help` 查看如何指定桶和 S3 端点。已有命令仍可带 `--host`，工具会检查主机名格式。
 
 ```sh
 python3 scripts/cowplay-r2.py download \
