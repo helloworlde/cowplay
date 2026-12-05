@@ -93,7 +93,7 @@ def previous_record(api, key, origin, work, latest, hashes):
 def check_downloads(api, remote, work, hashes):
     prefix = api['asset_prefix'](VERSION)
     for name, expected in sorted(hashes.items()):
-        api['verify_remote_file'](remote,f'{prefix}/{name}',work / 'object',expected)
+        api['verify_remote_file'](remote,f'{prefix}/{name}',work / name,expected)
 
 
 def transfer_phase(api, key, args, work, latest, assets, hashes):
@@ -120,7 +120,7 @@ def transfer_phase(api, key, args, work, latest, assets, hashes):
         for name in [sums,*sorted(hashes.keys() - {sums})]:
             object_key = f'{prefix}/{name}'
             if not origin.put(object_key,assets / name,reply,('If-None-Match','*')):
-                api['verify_remote_file'](origin,object_key,work / 'object',hashes[name])
+                api['verify_remote_file'](origin,object_key,work / name,hashes[name])
         check_downloads(api,origin,work,hashes)
         require(previous_record(api,key,origin,work,latest,hashes) == baseline,
                 'Update catalog changed while the immutable objects were staged')

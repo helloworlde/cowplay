@@ -4,6 +4,7 @@ on:
     branches: [codex/cowplay-r44-verified-release-20261205]
     paths:
       - .github/workflows/cowplay-r44-mirror-staged.yml
+      - .github/r44-mirror/publish.py
       - .github/r44-mirror/public-proof.json
 permissions:
   actions: read
