@@ -30,6 +30,7 @@ jobs:
           archive=$(mktemp "$RUNNER_TEMP/cowplay-r44-signed.XXXXXX")
           gh api repos/helloworlde/cowplay/actions/artifacts/15906299466/zip > "$archive"
           printf '%s  %s\n' 4257894548ff9ea1599c79860e769fafdec8cb2945de283555fb86186483ef5c "$archive" | sha256sum -c
+          mkdir -p target/r2-stage
           unzip -q "$archive" -d target/r2-stage
           jq -e '.version=="0.0.2-r44" and .channel=="dev"' target/r2-stage/latest.json
       - uses: actions/setup-node@101b3474143230c3562bd21f0b3c3f8254784571
