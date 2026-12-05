@@ -1,0 +1,67 @@
+name: Synchronize verified CowPlay r44 with separate public readback
+on:
+  push:
+    branches: [codex/cowplay-r44-verified-release-20261205]
+    paths:
+      - .github/workflows/cowplay-r44-mirror-staged.yml
+      - .github/r44-mirror/public-proof.json
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: cowplay-Build and release CowPlay-refs/tags/v0.0.2-r44
+  cancel-in-progress: false
+jobs:
+  r44-dev:
+    if: github.repository == 'helloworlde/cowplay'
+    runs-on: ubuntu-24.04-arm
+    environment: release
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          persist-credentials: false
+          path: workflow
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          ref: b18a84ce9d6c5d7d1b22dc7878f0bd9329f3b81a
+          persist-credentials: false
+          path: release-source
+      - name: Require the published r44 development tag and the unchanged source commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git -C release-source rev-parse HEAD)" = b18a84ce9d6c5d7d1b22dc7878f0bd9329f3b81a
+          test "$(git -C release-source ls-remote --tags origin 'refs/tags/v0.0.2-r44^{}' | cut -f1)" = b18a84ce9d6c5d7d1b22dc7878f0bd9329f3b81a
+          gh api repos/helloworlde/cowplay/releases/tags/v0.0.2-r44 |
+            jq -e '.tag_name=="v0.0.2-r44" and .draft==false and .prerelease==true and (.assets|length)==14'
+      - name: Verify and extract the exact signed r44 artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 workflow/.github/r44-mirror/publish.py fetch --repo release-source --bundle sealed
+      - uses: actions/setup-node@101b3474143230c3562bd21f0b3c3f8254784571
+        with:
+          node-version: '24'
+      - run: npm install --global cf@1.0.0-beta.12
+      - name: Stage immutable r44 attachments or advance the verified catalog
+        id: mirror
+        env:
+          R2_HOST: ${{ vars.COWPLAY_R2_HOST }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.COWPLAY_R2_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          proof=workflow/.github/r44-mirror/public-proof.json
+          if [[ -f "$proof" ]]; then
+            python3 workflow/.github/r44-mirror/publish.py finalize --repo release-source --bundle sealed --receipt "$proof"
+          else
+            python3 workflow/.github/r44-mirror/publish.py stage --repo release-source --bundle sealed --receipt stage.json
+            echo 'staged=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.mirror.outputs.staged == 'true'
+        with:
+          name: r44-staging-receipt
+          path: stage.json
+          if-no-files-found: error
+          retention-days: 7
