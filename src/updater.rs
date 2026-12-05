@@ -94,6 +94,14 @@ struct Manifest {
     upgrade_from: Vec<String>,
     packages: Vec<Package>,
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PackageVerification {
+    Pending,
+    Verifying,
+    Passed,
+    Failed,
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Job {
     id: String,
@@ -108,6 +116,8 @@ struct Job {
     channel: Channel,
     tag: String,
     manifest: Option<Manifest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    package_verification: BTreeMap<String, PackageVerification>,
     installed: BTreeMap<String, String>,
     backup: Option<String>,
     was_running: bool,
@@ -328,11 +338,23 @@ fn update_url_from_host(input: &str, previous: Option<&str>) -> Result<Option<St
     Ok(Some(url.into()))
 }
 fn public(j: &Job) -> Value {
-    json!({"id":j.id,"phase":j.phase,"message":j.message,"created":j.created,"repository":j.source.repository,
+    let completed_install = j
+        .manifest
+        .as_ref()
+        .filter(|_| j.phase == "complete" && j.applying);
+    let message = completed_install.map(|m| install_complete_message(j, &m.version));
+    let package_verification = if completed_install.is_some() && j.package_verification.is_empty() {
+        // Older completed installs also required both APKs to pass verification.
+        json!({(NAMES[0]): PackageVerification::Passed, (NAMES[1]): PackageVerification::Passed})
+    } else {
+        json!(j.package_verification)
+    };
+    json!({"id":j.id,"phase":j.phase,"message":message.as_deref().unwrap_or(&j.message),"created":j.created,"repository":j.source.repository,
         "update_url":j.source.update_url,"candidate_url":j.mirror(),
         "channel":j.channel,"tag":j.tag,"version":j.manifest.as_ref().map(|m| &m.version),"arch":j.manifest.as_ref().map(|m| &m.arch),
         "installed":j.installed,"backup":j.backup,"service_was_running":j.was_running,
-        "packages":j.manifest.as_ref().map(|m| &m.packages),"recovery_required":j.applying && j.phase!="complete"})
+        "packages":j.manifest.as_ref().map(|m| &m.packages),"package_verification":package_verification,
+        "recovery_required":j.applying && j.phase!="complete"})
 }
 async fn run(p: &Paths, tool: &str, args: &[String], budget: Duration) -> Result<(bool, Vec<u8>)> {
     let mut command = tokio::process::Command::new(p.at(tool));
@@ -837,37 +859,65 @@ fn apk_args(dir: &Path) -> Vec<String> {
         dir.join("keys").display().to_string(),
     ]
 }
-async fn verify_packages(p: &Paths, dir: &Path, m: &Manifest) -> Result<u64> {
-    let mut installed_size = 0u64;
+async fn verify_package(p: &Paths, dir: &Path, pkg: &Package, version: &str) -> Result<u64> {
+    let file = dir.join(&pkg.file);
+    file_hash(&file, pkg)?;
+    let mut args = apk_args(dir);
+    args.extend(["verify".into(), file.display().to_string()]);
+    required(p, "usr/bin/apk", &args, 30)
+        .await
+        .map_err(|_| "APK 签名或完整性验证失败".to_owned())?;
+    let mut args = apk_args(dir);
+    args.extend([
+        "adbdump".into(),
+        "--format".into(),
+        "json".into(),
+        file.display().to_string(),
+    ]);
+    let bytes = required(p, "usr/bin/apk", &args, 30).await?;
+    let data: Value = serde_json::from_slice(&bytes).map_err(|_| "无法读取 APK v3 元数据")?;
+    let info = &data["info"];
+    if info["name"] != pkg.name || info["version"] != version || info["arch"] != pkg.arch {
+        return Err("APK 内嵌包名、版本或架构与签名清单不符".into());
+    }
+    info["installed-size"]
+        .as_u64()
+        .ok_or_else(|| "APK 缺少安装体积".into())
+}
+async fn verify_packages(p: &Paths, j: &mut Job, m: &Manifest) -> Result<u64> {
+    let dir = p.job(&j.id)?;
+    j.phase = "verifying".into();
+    j.message = "正在验证核心和 LuCI 两个软件包".into();
+    j.package_verification = m
+        .packages
+        .iter()
+        .map(|pkg| (pkg.name.clone(), PackageVerification::Pending))
+        .collect();
+    save(p, j)?;
     private_dir(&dir.join("keys"))?;
     write(
         &dir.join("keys/release.pem"),
         &read(&p.at("etc/cowplay/release-key.pem"), 16384)?,
     )?;
+    let mut installed_size = 0u64;
     for pkg in &m.packages {
-        let file = dir.join(&pkg.file);
-        file_hash(&file, pkg)?;
-        let mut args = apk_args(dir);
-        args.extend(["verify".into(), file.display().to_string()]);
-        required(p, "usr/bin/apk", &args, 30)
-            .await
-            .map_err(|_| "APK 签名或完整性验证失败".to_owned())?;
-        let mut args = apk_args(dir);
-        args.extend([
-            "adbdump".into(),
-            "--format".into(),
-            "json".into(),
-            file.display().to_string(),
-        ]);
-        let bytes = required(p, "usr/bin/apk", &args, 30).await?;
-        let data: Value = serde_json::from_slice(&bytes).map_err(|_| "无法读取 APK v3 元数据")?;
-        let info = &data["info"];
+        j.package_verification
+            .insert(pkg.name.clone(), PackageVerification::Verifying);
+        save(p, j)?;
+        let size = match verify_package(p, &dir, pkg, &m.version).await {
+            Ok(size) => size,
+            Err(error) => {
+                j.package_verification
+                    .insert(pkg.name.clone(), PackageVerification::Failed);
+                return Err(error);
+            }
+        };
+        j.package_verification
+            .insert(pkg.name.clone(), PackageVerification::Passed);
+        save(p, j)?;
         installed_size = installed_size
-            .checked_add(info["installed-size"].as_u64().ok_or("APK 缺少安装体积")?)
+            .checked_add(size)
             .ok_or("APK 安装体积溢出")?;
-        if info["name"] != pkg.name || info["version"] != m.version || info["arch"] != pkg.arch {
-            return Err("APK 内嵌包名、版本或架构与签名清单不符".into());
-        }
     }
     Ok(installed_size)
 }
@@ -955,11 +1005,8 @@ async fn install(p: &Paths, j: &mut Job) -> Result<()> {
     )?;
     let http = client(j.mirror().is_some())?;
     download_packages(p, j, &m, &http, &dir).await?;
-    j.phase = "verifying".into();
-    j.message = "正在验证核心和 LuCI 两个软件包".into();
-    save(p, j)?;
     if j.cache_only {
-        verify_packages(p, &dir, &m).await?;
+        verify_packages(p, j, &m).await?;
         if installed(p).await? != j.installed {
             return Err("准备缓存期间设备版本已变化，请重新检查".into());
         }
@@ -1021,7 +1068,7 @@ async fn download_packages(
 }
 async fn apply_verified(p: &Paths, j: &mut Job, m: &Manifest) -> Result<()> {
     let dir = p.job(&j.id)?;
-    let installed_size = verify_packages(p, &dir, m).await?;
+    let installed_size = verify_packages(p, j, m).await?;
     let state_size = tree_size(&p.at("etc/cowplay/state"))?;
     space(
         p,
@@ -1141,15 +1188,17 @@ async fn apply_verified(p: &Paths, j: &mut Job, m: &Manifest) -> Result<()> {
     }
     persist_restore(p, j, m)?;
     j.phase = "complete".into();
-    j.message = if j.was_running {
-        "核心与 LuCI 已更新，原运行状态已恢复；请刷新页面并重新连接验证"
-    } else if current_core(j) {
-        "核心与 LuCI 已更新；服务保持停止，自启选择保留"
-    } else {
-        "核心与 LuCI 已安装；服务保持停止，首次核心安装已启用下次开机自启"
-    }
-    .into();
+    j.message = install_complete_message(j, &m.version);
     save(p, j)
+}
+fn install_complete_message(j: &Job, version: &str) -> String {
+    if j.was_running {
+        format!("核心与 LuCI 已升级至 {version}，CowPlay 服务已恢复。")
+    } else if current_core(j) {
+        format!("核心与 LuCI 已升级至 {version}，服务保持停止，自启设置已保留。")
+    } else {
+        format!("核心与 LuCI 已安装 {version}，服务保持停止，已启用下次开机自启。")
+    }
 }
 fn persist_restore(p: &Paths, j: &Job, m: &Manifest) -> Result<()> {
     let cache = p.at("etc/cowplay/firmware-restore");
@@ -1527,6 +1576,7 @@ async fn cli_at(p: &Paths, action: &str, input: &Value) -> Result<Value> {
                 channel,
                 tag: tag.into(),
                 manifest: None,
+                package_verification: BTreeMap::new(),
                 installed: BTreeMap::new(),
                 backup: None,
                 was_running: false,
@@ -1672,6 +1722,7 @@ mod tests {
             channel: Channel::Stable,
             tag: "v0.3.15".into(),
             manifest: Some(manifest()),
+            package_verification: BTreeMap::new(),
             installed: NAMES
                 .iter()
                 .map(|n| ((*n).into(), "0.3.14-r16".into()))
@@ -1765,7 +1816,17 @@ mod tests {
 for arg in "$@"; do
  case "$arg" in
  query) cat "$R/installed.json"; exit;;
- verify) echo verify >> "$R/events"; test ! -e "$R/bad_signature"; exit;;
+ verify)
+    echo verify >> "$R/events"
+    for file in "$@"; do
+      case "$file" in *.apk)
+        name=$(basename "$file")
+        cp "$(dirname "$file")/job.json" "$R/$name.verification.json" || exit 1
+        test ! -e "$R/$name.bad_signature"
+        exit;;
+      esac
+    done
+    exit 1;;
  adbdump) for file in "$@"; do case "$file" in *.apk) cat "$R/$(basename "$file").meta"; exit;; esac; done;;
  add) case " $* " in *' --simulate '*) echo simulate >> "$R/events"; test ! -e "$R/bad_dependencies"; exit;; esac
       echo install >> "$R/events"
@@ -1895,6 +1956,27 @@ esac
         assert_eq!(unknown["phase"], "superseded");
         assert_eq!(unknown["installed"], json!({}));
         assert!(unknown["installed_error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn status_displays_completed_upgrade_from_an_older_job_record() {
+        let (_tmp, p, mut j) = fixture();
+        j.phase = "complete".into();
+        j.message = "核心与 LuCI 已更新，原运行状态已恢复；请刷新页面并重新连接验证".into();
+        j.was_running = true;
+        j.applying = true;
+        fs::copy(p.at("target.json"), p.at("installed.json")).unwrap();
+        save(&p, &j).unwrap();
+        write(&p.jobs().join("latest"), j.id.as_bytes()).unwrap();
+        let record: Value = serde_json::from_slice(
+            &fs::read(p.job(&j.id).unwrap().join("job.json")).unwrap(),
+        ).unwrap();
+        assert!(record.get("package_verification").is_none());
+
+        let completed = device_status(&p).await.unwrap();
+        assert_eq!(completed["phase"], "complete");
+        assert_eq!(completed["message"], "核心与 LuCI 已升级至 0.3.15-r0，CowPlay 服务已恢复。");
+        assert_eq!(completed["package_verification"], json!({"cowplay":"passed","luci-app-cowplay":"passed"}));
     }
 
     #[test]
@@ -2120,7 +2202,7 @@ esac
         fs::write(dir.join("mirror-latest.json"), latest).unwrap();
         assert!(events(&p).is_empty(), "check must not stop or install software");
         download_packages(&p, &j, &manifest, &client, &dir).await.unwrap();
-        assert!(verify_packages(&p, &dir, &manifest).await.is_ok());
+        assert!(verify_packages(&p, &mut j, &manifest).await.is_ok());
         assert!(download(&client, mirror_url(&format!("{origin}/redirect.json")).unwrap(), &dir.join("redirect"), 4096)
             .await.unwrap_err().contains("HTTP 302"));
         server.abort();
@@ -2289,7 +2371,7 @@ esac
             let m = j.manifest.clone().unwrap();
             match mode {
                 0 => fs::write(p.job(&j.id).unwrap().join(&m.packages[0].file), b"evil").unwrap(),
-                1 => fs::write(p.at("bad_signature"), b"").unwrap(),
+                1 => fs::write(p.at(&format!("{}.bad_signature", m.packages[1].file)), b"").unwrap(),
                 2 => fs::write(
                     p.at(&format!("{}.meta", m.packages[0].file)),
                     b"{\"info\":{\"name\":\"other\"}}",
@@ -2297,7 +2379,30 @@ esac
                 .unwrap(),
                 _ => fs::write(p.at("bad_dependencies"), b"").unwrap(),
             };
-            assert!(apply_verified(&p, &mut j, &m).await.is_err(), "mode {mode}");
+            let result = apply_verified(&p, &mut j, &m).await;
+            assert!(result.is_err(), "mode {mode}");
+            finish(&p, &mut j, result, false).await.unwrap();
+            write(&p.jobs().join("latest"), j.id.as_bytes()).unwrap();
+            let status = device_status(&p).await.unwrap();
+            assert_eq!(status["phase"], "failed");
+            let expected = match mode {
+                1 => json!({"cowplay":"passed","luci-app-cowplay":"failed"}),
+                3 => json!({"cowplay":"passed","luci-app-cowplay":"passed"}),
+                _ => json!({"cowplay":"failed","luci-app-cowplay":"pending"}),
+            };
+            assert_eq!(status["package_verification"], expected, "mode {mode}");
+            if mode == 1 {
+                for (pkg, expected) in m.packages.iter().zip([
+                    json!({"cowplay":"verifying","luci-app-cowplay":"pending"}),
+                    json!({"cowplay":"passed","luci-app-cowplay":"verifying"}),
+                ]) {
+                    let journal: Value = serde_json::from_slice(
+                        &fs::read(p.at(&format!("{}.verification.json", pkg.file))).unwrap(),
+                    ).unwrap();
+                    assert_eq!(journal["phase"], "verifying");
+                    assert_eq!(journal["package_verification"], expected);
+                }
+            }
             assert!(!events(&p).contains("stop"));
             assert!(!events(&p).contains("install"));
             assert!(!j.applying);
@@ -2317,6 +2422,9 @@ esac
                 let m = j.manifest.clone().unwrap();
                 apply_verified(&p, &mut j, &m).await.unwrap();
                 assert_eq!(j.phase, "complete");
+                assert_eq!(j.message.contains("CowPlay 服务已恢复"), running);
+                assert!(j.message.contains(&m.version));
+                assert!(!j.message.contains("请刷新"));
                 assert_eq!(p.at("running").exists(), running);
                 assert_eq!(p.at("enabled").exists(), enabled);
                 assert_eq!(

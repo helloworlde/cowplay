@@ -63,6 +63,12 @@ return L.Class.extend({
         var downloadDetail = E('span');
         var downloadMeter = E('div', {class: 'cw-update-download', hidden: true}, [downloadBar, downloadDetail]);
         var line = function(k, v) { return E('div', {class: 'cw-row'}, [E('span', {class: 'cw-key'}, k), E('span', {class: 'cw-value'}, v || '—')]); };
+        var verificationRows = [
+            {name: 'cowplay', label: '核心 APK 验签', value: E('span')},
+            {name: 'luci-app-cowplay', label: 'LuCI APK 验签', value: E('span')}
+        ];
+        var verification = E('div', {'data-cw-verification': '', hidden: true, 'aria-live': 'polite'},
+            verificationRows.map(function(row) { return line(row.label, row.value); }));
         var tagRow = line('版本标签', tag);
         var saveHost = E('button', {type: 'button', class: 'btn cbi-button cbi-button-neutral cw-btn', click: async function() {
             if (saveHost.disabled || canStart && !canStart() || !L.hasViewPermission()) return;
@@ -210,6 +216,23 @@ return L.Class.extend({
             downloadDetail.textContent = localSize(progress.received) + ' / ' + localSize(progress.total) +
                 '（' + Math.floor(100 * progress.received / progress.total) + '%）';
         }
+        function drawVerification() {
+            var results = state.package_verification || {};
+            var pending = ['queued', 'downloading', 'verifying'].indexOf(state.phase) >= 0;
+            var recorded = verificationRows.some(function(row) { return !!results[row.name]; });
+            verification.hidden = !statusKnown || checking || state.phase === 'superseded' || !(pending || recorded);
+            if (verification.hidden) return;
+            var labels = {
+                pending: pending ? '等待验签' : '未验签',
+                verifying: state.phase === 'verifying' ? '正在验签' : '验签中断',
+                passed: '已通过',
+                failed: '未通过'
+            };
+            verificationRows.forEach(function(row) {
+                var label = labels[results[row.name]] || labels.pending;
+                if (row.value.textContent !== label) row.value.textContent = label;
+            });
+        }
         function drawResult() {
             var active = activeUpdate(state.phase);
             var installed = statusKnown && !state.installed_error ? state.installed : null;
@@ -267,6 +290,7 @@ return L.Class.extend({
                 feedback : state.configuration_error || state.installed_error || feedback;
             if (message.textContent !== text) message.textContent = text;
             drawDownload();
+            drawVerification();
         }
         function draw() {
             if (!hostChanged) updateHost.value = sourceHost(state.update_url);
@@ -340,7 +364,7 @@ return L.Class.extend({
             info, line('更新主机', E('div', {class: 'cw-actions'}, [updateHost, saveHost])),
             E('p', {class: 'cw-foot'}, '填写主机名、IP 或主机:端口。留空使用 GitHub。Cloudflare 和自建镜像的路径会自动补齐。'),
             line('更新渠道', channel), tagRow, E('div', {class: 'cw-actions'}, [check, apply, acknowledge]),
-            message, downloadMeter, E('p', {class: 'cw-foot'}, '正式版与开发版分开检查，安装前验证签名和兼容性。更新会短暂中断画面和声音，配置与配对保留。')
+            message, downloadMeter, verification, E('p', {class: 'cw-foot'}, '正式版与开发版分开检查，安装前验证签名和兼容性。更新会短暂中断画面和声音，配置与配对保留。')
         ]);
         document.addEventListener('visibilitychange', function() {
             if (document.hidden) {

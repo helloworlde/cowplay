@@ -56,6 +56,7 @@ try {
  await b.evaluate("document.querySelector('[aria-label=\"GitHub 发布标签\"]').value='v0.3.15'");await click('检查 GitHub 版本');
  await b.wait(async()=>(await calls()).filter(c=>c.method==='update_check').length===4,'specific tag check');
  await b.wait(()=>b.evaluate("![...document.querySelectorAll('[data-cw-updater] button')].find(e=>e.textContent==='安装所选版本').disabled"),'candidate actions ready');
+ await b.evaluate("window.upgradeDocument=document");
  await click('安装所选版本');
  await b.evaluate(`(async()=>{
   const cp=await L.require('cowplay.rpc'),original=cp.call.bind(cp);
@@ -76,23 +77,44 @@ try {
  await setInstallState({phase:'downloading',message:'正在下载核心和 LuCI',download_progress:{received:1048576,total:4194304}});
  await click('系统');
  const meter=()=>b.evaluate("(()=>{const p=document.querySelector('[data-cw-updater] progress');return p?.offsetParent?{value:p.value,max:p.max}:null;})()");
+ const expectVerification=async (coreStatus,luciStatus)=>{
+  await b.wait(async()=>{
+   const values=await b.evaluate(`(()=>{
+    const panel=document.querySelector('[data-cw-verification]');
+    return panel?.offsetParent?[...panel.querySelectorAll('.cw-value')].map(value=>value.textContent):null;
+   })()`);
+   return values?.[0]===coreStatus&&values?.[1]===luciStatus;
+  },'per-package APK verification: '+coreStatus+' / '+luciStatus);
+ };
  await b.wait(async()=>(await meter())?.value===1048576,'download progress comes from the device after returning to the page');
  assert.deepEqual(await meter(),{value:1048576,max:4194304});
+ await expectVerification('等待验签','等待验签');
  await setInstallState({download_progress:{received:3145728,total:4194304}});
  await b.wait(async()=>(await meter())?.value===3145728,'download progress advances without a page refresh');
- for(const [phase,message,installed_error] of [
-  ['verifying','正在验证核心和 LuCI 两个软件包','软件包数据库暂不可用'],
-  ['backing_up','正在设备本地备份配置和私有状态',null],
-  ['installing','正在安装两个软件包；请勿断电或操作服务',null],
-  ['starting','软件包已安装，正在恢复原运行状态',null]
+ await setInstallState({
+  phase:'verifying',message:'正在验证核心和 LuCI 两个软件包',installed_error:'软件包数据库暂不可用',
+  download_progress:null,package_verification:{cowplay:'verifying','luci-app-cowplay':'pending'}
+ });
+ await expectVerification('正在验签','等待验签');
+ assert.equal(await meter(),null,'only downloads have a measured percentage');
+ await setInstallState({package_verification:{cowplay:'passed','luci-app-cowplay':'verifying'}});
+ await expectVerification('已通过','正在验签');
+ await b.evaluate("document.querySelector('[data-cw-verification]').scrollIntoView({block:'center'})");
+ shots.push(await b.shot('updater-verify-desktop'));
+ const passed={cowplay:'passed','luci-app-cowplay':'passed'};
+ for(const [phase,message] of [
+  ['backing_up','正在设备本地备份配置和私有状态'],
+  ['installing','正在安装两个软件包；请勿断电或操作服务'],
+  ['starting','软件包已安装，正在恢复原运行状态']
  ]){
-  await setInstallState({phase,message,installed_error,download_progress:null,
+  await setInstallState({phase,message,installed_error:null,package_verification:passed,
    installed:phase==='installing'?null:{cowplay:'0.3.14-r16','luci-app-cowplay':'0.3.14-r16'}});
   await b.wait(()=>b.evaluate(`document.querySelector('[data-cw-updater] [role=status]').textContent===${JSON.stringify(message)}`),phase+' appears without a page refresh');
+  await expectVerification('已通过','已通过');
   assert.equal(await meter(),null,'only downloads have a measured percentage');
   if(phase==='installing')assert.ok(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('安装中，完成后核对')"));
  }
- checks.push('actual download bytes advance automatically and verification, backup, installation and recovery each show their own status');
+ checks.push('download advances automatically and each APK shows its own verification progress and persistent result');
  assert.equal(await count(),before+1);assert.equal(await b.evaluate("[...document.querySelectorAll('button')].find(e=>e.textContent==='重启服务').disabled"),true);assert.equal(await b.evaluate("[...document.querySelectorAll('button')].find(e=>e.textContent==='保存').disabled"),true);assert.ok((await calls()).some(c=>c.method==='update_check'&&c.args.tag==='v0.3.15'));
  checks.push('navigation invalidates stale confirmation; chosen tag is sent exactly once after explicit confirmation');
  await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({rpcErrors:{update_status:7}})});
@@ -112,7 +134,7 @@ try {
     window.inFlightHost=view.refresh();
     await oldStatusRead;
     cp.call=original;
-    await fetch('/__fixture',{method:'POST',body:JSON.stringify({statusPatch:{build:'cowplay-0.3.15-r0'}})});
+    await fetch('/__fixture',{method:'POST',body:JSON.stringify({statusPatch:{version:'0.3.15',build:'cowplay-0.3.15-r0'}})});
     cp.call=(name,...params)=>{
      if(name!=='service_info')return original(name,...params);
      cp.call=original;
@@ -122,12 +144,16 @@ try {
    return result;
   };
  })()`);
+ const completion='核心与 LuCI 已升级至 0.3.15-r0，CowPlay 服务已恢复。';
  await fetch(luci.origin+'/__fixture',{method:'POST',body:JSON.stringify({
   rpcErrors:{},statusPatch:{build:'cowplay-0.3.14-r16'},
-  updateState:{phase:'complete',locked:false,channel:'dev',service_was_running:true,installed:{cowplay:'0.3.15-r0','luci-app-cowplay':'0.3.15-r0'},message:'核心与 LuCI 已更新，原运行状态已恢复',backup:'/etc/cowplay/updates/synthetic/backup.tgz'}
+  updateState:{phase:'complete',locked:false,channel:'dev',service_was_running:true,installed:{cowplay:'0.3.15-r0','luci-app-cowplay':'0.3.15-r0'},message:completion,backup:'/etc/cowplay/updates/synthetic/backup.tgz'}
  })});
- await b.wait(()=>b.evaluate("!!window.releaseNewHost&&document.querySelector('[data-cw-updater]').textContent.includes('原运行状态已恢复')"),
+ await b.wait(()=>b.evaluate(`!!window.releaseNewHost&&document.querySelector('[data-cw-updater] [role=status]').textContent===${JSON.stringify(completion)}`),
   'the completed job is shown even while the host response is pending and the channel differs');
+ await expectVerification('已通过','已通过');
+ assert.equal(await b.evaluate("window.upgradeDocument===document"),true,'confirmation through completion stays on the same document');
+ assert.match(await b.evaluate("document.querySelector('[data-cw-updater]').textContent"),/0\.3\.15-r0 \/ 0\.3\.15-r0/);
  assert.equal(await b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('重启 CowPlay 后才会')"),false);
  await b.evaluate("window.releaseNewHost()");
  await b.wait(()=>b.evaluate("(async()=>(await L.require('view.cowplay.main')).data.build==='cowplay-0.3.15-r0')()"),'new running version confirmed');
@@ -140,7 +166,13 @@ try {
  await click('检查恢复后解除锁定');await luciConfirmation(b,'cancel');assert.equal((await calls()).some(c=>c.method==='update_acknowledge'),false);
  await click('检查恢复后解除锁定');await luciConfirmation(b);await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('已确认人工检查')"),'acknowledged recovery');
  checks.push('persistent failure and backup stay visible with core stopped; recovery acknowledgement requires a decision');
- await patch({phase:'idle',locked:false,configuration_error:'尚未配置可信发布来源'});
+ await setInstallState({id:'synthetic-signature-failure',phase:'failed',locked:false,backup:null,
+  recovery_required:false,message:'APK 签名或完整性验证失败',package_verification:{cowplay:'passed','luci-app-cowplay':'failed'}});
+ await expectVerification('已通过','未通过');
+ assert.match(await b.evaluate("document.querySelector('[data-cw-updater] [role=status]').textContent"),/更新失败.*APK 签名/);
+ await patch({phase:'idle',locked:false,package_verification:null,configuration_error:'尚未配置可信发布来源'});
+ assert.equal(await b.evaluate("document.querySelector('[data-cw-verification]').hidden"),true);
+ checks.push('a failed APK leaves the successful package visible and a new job does not retain stale verification results');
  await b.wait(()=>b.evaluate("document.querySelector('[data-cw-updater]').textContent.includes('尚未配置可信发布来源')"),'trust configuration error');
  assert.equal(await b.evaluate("[...document.querySelectorAll('[data-cw-updater] button')].find(e=>e.textContent==='检查 GitHub 版本').disabled"),true);
  checks.push('missing pinned source prevents network checks and installations');
