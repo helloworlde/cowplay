@@ -1,0 +1,46 @@
+name: Verify signed r44 R2 publication through S3
+on:
+  push:
+    branches: [codex/cowplay-r2-origin-verify]
+    paths: [.github/workflows/cowplay-r44-r2-origin-verify.yml]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: cowplay-Build and release CowPlay-refs/tags/v0.0.2-r44
+  cancel-in-progress: false
+jobs:
+  publish-r2:
+    if: github.repository == 'helloworlde/cowplay'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    environment: release
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          ref: 04d1da618b48ea8be51ee6034d5ee332583c48b5
+          persist-credentials: false
+      - name: Restore the original signed r44 staging files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 04d1da618b48ea8be51ee6034d5ee332583c48b5
+          test "$(git ls-remote --tags origin 'refs/tags/v0.0.2-r44^{}' | cut -f1)" = b18a84ce9d6c5d7d1b22dc7878f0bd9329f3b81a
+          archive=$(mktemp "$RUNNER_TEMP/cowplay-r44-signed.XXXXXX")
+          gh api repos/helloworlde/cowplay/actions/artifacts/15906299466/zip > "$archive"
+          printf '%s  %s\n' 4257894548ff9ea1599c79860e769fafdec8cb2945de283555fb86186483ef5c "$archive" | sha256sum -c
+          unzip -q "$archive" -d target/r2-stage
+          jq -e '.version=="0.0.2-r44" and .channel=="dev"' target/r2-stage/latest.json
+      - uses: actions/setup-node@101b3474143230c3562bd21f0b3c3f8254784571
+        with:
+          node-version: '24'
+      - run: npm install --global cf@1.0.0-beta.12
+      - run: python3 scripts/test-r2-release.py
+      - name: Provision, publish and verify R2
+        env:
+          R2_HOST: ${{ vars.COWPLAY_R2_HOST }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.COWPLAY_R2_API_TOKEN }}
+        run: |
+          test "$R2_HOST" = cowplay-dev.hellowood.dev
+          make r2-upload R2_RELEASE_DIR=target/r2-stage
