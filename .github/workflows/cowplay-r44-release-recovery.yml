@@ -1,0 +1,179 @@
+name: Publish CowPlay r44 from the verified b18a84c build
+on:
+  push:
+    branches: [codex/cowplay-r44-verified-release-20261205]
+    paths: [.github/workflows/cowplay-r44-release-recovery.yml]
+permissions:
+  contents: read
+concurrency:
+  group: cowplay-Build and release CowPlay-refs/tags/v0.0.2-r44
+  cancel-in-progress: false
+env:
+  APPROVED_SHA: b18a84ce9d6c5d7d1b22dc7878f0bd9329f3b81a
+  APPROVED_TAG: v0.0.2-r44
+  SOURCE_RUN: '47375524279'
+jobs:
+  verify-source:
+    if: github.repository == 'helloworlde/cowplay'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - &checkout
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          ref: b18a84ce9d6c5d7d1b22dc7878f0bd9329f3b81a
+          fetch-depth: 0
+          persist-credentials: false
+      - &check-tag
+        name: Require the approved tag, commit and development channel
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$APPROVED_SHA"
+          ref="refs/tags/$APPROVED_TAG"
+          test "$(git ls-remote --tags origin "$ref^{}" | cut -f1)" = "$APPROVED_SHA"
+          jq -e '.repository == "helloworlde/cowplay" and .channel == "dev"' packaging/release-policy.json
+          GITHUB_SHA="$APPROVED_SHA" GITHUB_REF="$ref" GITHUB_REF_NAME="$APPROVED_TAG" make check-release
+      - &restore
+        name: Verify and restore the exact official build archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from hashlib import file_digest
+          from json import loads
+          from os import environ
+          from pathlib import Path
+          from shutil import copyfileobj
+          from subprocess import check_output, run
+          from tempfile import TemporaryDirectory
+          from zipfile import ZipFile
+
+          api = 'repos/helloworlde/cowplay/actions/'
+          source = f'runs/{environ["SOURCE_RUN"]}'
+          expected_sha = environ['APPROVED_SHA']
+
+          def get(path):
+              return loads(check_output(['gh', 'api', api + path]))
+
+          build = get(source)
+          assert build['repository']['full_name'] == 'helloworlde/cowplay'
+          assert (build['head_sha'], build['head_branch'], build['event'], build['path']) == (
+              expected_sha, 'main', 'push', '.github/workflows/release.yml'
+          )
+          assert (build['run_attempt'], build['status'], build['conclusion']) == (1, 'completed', 'success')
+          jobs = get(f'{source}/attempts/1/jobs')['jobs']
+          assert {job['name'] for job in jobs if job['conclusion'] == 'success'} == {
+              'build (x86_64, ubuntu-24.04)', 'build (arm64, ubuntu-24.04-arm)', 'verify-release'
+          }
+
+          archives = {
+              'cowplay-apk': (
+                  15863140226, '82f60e08a8ae538c29ef470883afaa960e30fd2df339a90a1fc8a7e169bd5fd3',
+                  Path('target/apk'), {'cowplay-0.0.2-r44.apk', 'luci-app-cowplay-0.0.2-r44.apk'},
+              ),
+              'cowplay-linux-arm64': (
+                  15862485700, 'f958a6199ef5ab1c386cda38b21441ac5b054e9adcd03743c5e9b91b6383b086',
+                  Path('target/linux-dist'), {'cowplay-0.0.2-r44-linux-arm64.tar.gz'},
+              ),
+              'cowplay-linux-x86_64': (
+                  15861043976, '34c7ae47d918a877e6e61fbdf8cc5d8e72a069d98dadfff6cd1211e609f62b17',
+                  Path('target/linux-dist'), {'cowplay-0.0.2-r44-linux-x86_64.tar.gz'},
+              ),
+          }
+          listed = get(f'{source}/artifacts')
+          assert listed['total_count'] == len(archives)
+          artifacts = listed['artifacts']
+          assert len(artifacts) == len(archives) and {item['name'] for item in artifacts} == archives.keys()
+
+          with TemporaryDirectory(prefix='cowplay-r44-verified-') as work:
+              for artifact in artifacts:
+                  name = artifact['name']
+                  artifact_id, expected_digest, destination, expected_filenames = archives[name]
+                  assert artifact['id'] == artifact_id and artifact['expired'] is False
+                  assert artifact['workflow_run']['head_sha'] == expected_sha
+                  assert artifact['digest'] == 'sha256:' + expected_digest
+                  raw_archive = Path(work) / f'{artifact_id}.zip'
+                  with raw_archive.open('wb') as output:
+                      run(['gh', 'api', f'{api}artifacts/{artifact_id}/zip'], stdout=output, check=True)
+                  assert raw_archive.stat().st_size == artifact['size_in_bytes']
+                  with raw_archive.open('rb') as archive_file:
+                      assert file_digest(archive_file, 'sha256').hexdigest() == expected_digest
+                  destination.mkdir(parents=True, exist_ok=True)
+                  with ZipFile(raw_archive) as archive:
+                      assert sorted(archive.namelist()) == sorted(expected_filenames)
+                      for filename in sorted(expected_filenames):
+                          with archive.open(filename) as source_file, (destination / filename).open('xb') as output:
+                              copyfileobj(source_file, output)
+                  print(f'Verified original ZIP SHA-256: {name} {expected_digest}')
+          PY
+      - name: Re-run the canonical release packaging and verification
+        run: make release-test
+
+  release:
+    needs: verify-source
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      actions: read
+      contents: write
+    env:
+      RELEASE_DIR: target/r2-stage/assets
+      RELEASE_MIRROR_LATEST: target/r2-stage/latest.json
+    steps:
+      - *checkout
+      - *check-tag
+      - *restore
+      - name: Require the configured development mirror
+        env:
+          MIRROR_HOST: ${{ vars.COWPLAY_R2_HOST }}
+          MIRROR_TOKEN_CONFIGURED: ${{ secrets.COWPLAY_R2_API_TOKEN != '' }}
+        run: |
+          test "$MIRROR_HOST" = cowplay-dev.hellowood.dev
+          test "$MIRROR_TOKEN_CONFIGURED" = true
+      - name: Sign assets with the pinned production key
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.COWPLAY_RELEASE_SIGNING_KEY }}
+          EXPECTED_PUBLIC_KEY_SHA256: ${{ vars.COWPLAY_RELEASE_PUBLIC_KEY_SHA256 }}
+        run: make release-sign
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cowplay-signed-r2
+          path: target/r2-stage/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - *check-tag
+      - name: Upload, verify and publish the development release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: GITHUB_REF_NAME="$APPROVED_TAG" make release-publish
+
+  publish-r2:
+    needs: release
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    environment: release
+    steps:
+      - *checkout
+      - *check-tag
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cowplay-signed-r2
+          path: target/r2-stage
+      - uses: actions/setup-node@101b3474143230c3562bd21f0b3c3f8254784571
+        with:
+          node-version: '24'
+      - run: npm install --global cf@1.0.0-beta.12
+      - run: python3 scripts/test-r2-release.py
+      - name: Provision, publish and verify the development R2 mirror
+        env:
+          R2_HOST: ${{ vars.COWPLAY_R2_HOST }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.COWPLAY_R2_API_TOKEN }}
+        run: |
+          test "$R2_HOST" = cowplay-dev.hellowood.dev
+          make r2-upload R2_RELEASE_DIR=target/r2-stage
