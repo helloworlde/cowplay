@@ -1,0 +1,27 @@
+{
+  "attachments": {
+    "SHA256SUMS": "4b513f44979aa27bd93a1ca46d2b4ae8037cc28ec8542b693bd961c0e6750545",
+    "SHA256SUMS.sig": "6d170dda1d592a9765212d177d580518f5b890fcf8773ecca8554eedcd13312a",
+    "cowplay-0.0.2-r44-aarch64_generic.apk": "7fc257eb3141c63a6413a2a2050ebfedba530a77dba6d41917af43f6808150ad",
+    "cowplay-0.0.2-r44-linux-arm64.tar.gz": "a6208b4f2636831b89f3ce127b12c6bb54388fb8599f6498df431fbda14beb2d",
+    "cowplay-0.0.2-r44-linux-x86_64.tar.gz": "1ce238814d8d1831b3225b112b098dc7435797a0cf498ab64f24bf5cc5264904",
+    "cowplay-latest.sig": "5f02670e91f99271dc49dc83c91bd59d9e4e88ee445c66dcda1ea95131899e09",
+    "cowplay-release.json": "18e350f9dac123e36b54d91f476c21f96492d9b6370bfff400a86a918466e6ed",
+    "cowplay-release.sig": "351f650fbb0e7d355fae0aa8e1c24143b048a0783a46ed7795261f48c10217ad",
+    "cowplay-updater-aarch64": "cb08fcc96664ddc3923f31ea8f7182eda64f2b1e194278270e201444e701cc93",
+    "install-linux-from-github.sh": "28dd3ed9c93e7a289f18ad12da313b68770dc8d8c8a533ba138dee278baf7683",
+    "install-openwrt-from-github.sh": "3c769e8f19997486650e1684fb83e811d2c0093111fe09fadfef7baad7219256",
+    "luci-app-cowplay-0.0.2-r44-noarch.apk": "9a6db441aba147e88b67b42c777af06d73415812cdec6eebf8ccd0d4f78b766f",
+    "packages.adb": "e588167a747bcaa0f4238741aa3e6673ee2c4a52b20541f43cbecb5ec32cf358",
+    "release-key.pem": "5f926239adc2029a33ed58c6e7e2107dcc424fb7e8133cdbdcb777e5f1a8b40f"
+  },
+  "host": "cowplay-dev.hellowood.dev",
+  "new_catalog_sha256": "03365fcf9755ba68b84a9ae3719d3f0616e343b7cab7cd3c23e708b88705d5ef",
+  "predecessor": "0.0.2-r43",
+  "previous_catalog_etag": "\"50dbf7e0a0eba0bcc3b24d04f5a5feb6\"",
+  "previous_catalog_sha256": "d376dd013f98c15edac0625ed95a479ffa6a21c10f85a20eab79904c46d3049b",
+  "public_verified": true,
+  "signed_artifact_sha256": "4257894548ff9ea1599c79860e769fafdec8cb2945de283555fb86186483ef5c",
+  "source_commit": "b18a84ce9d6c5d7d1b22dc7878f0bd9329f3b81a",
+  "version": "0.0.2-r44"
+}
